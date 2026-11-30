@@ -25,6 +25,8 @@ pub const SRC_PWM0: usize = 31;
 pub const SRC_PWM1: usize = 32;
 pub const SRC_LEDC: usize = 35;
 pub const SRC_PCNT: usize = 41;
+/// ETS_TWAI_INTR_SOURCE (ESP32-S3 TRM 1.8, interrupt matrix source 37).
+pub const SRC_TWAI: usize = 37;
 pub const SRC_AES: usize = 77;
 pub const SRC_LCD_CAM: usize = 24;
 pub const SRC_I2S0: usize = 25;
@@ -135,6 +137,122 @@ impl Pcnt {
         if conf0 & (1 << 11) != 0 && new == 0 && old != 0 { ev |= if delta > 0 { 1 } else { 2 }; }             // zero (mode: 1 from negative, 2 from positive)
         self.cnt[u] = new as i16; self.events += 1;
         if ev != 0 { self.status[u] = ev; self.int_raw |= 1 << u; }
+    }
+}
+
+// ------------------------------------------------------------------ TWAI (ESP32-S3, SJA1000-compatible register interface)
+/// Register-level TWAI subset. Self-test plus self-reception loopback is supported; normal
+/// two-node signalling is intentionally not fabricated until the CAN wire engine is integrated.
+/// Register offsets and bit positions follow ESP32-S3 TRM v1.8, chapter 31.
+pub struct Twai {
+    mode: u32, timing0: u32, timing1: u32, warning_limit: u32,
+    tx: [u8; 13], rx: [u8; 13], rx_full: bool, overrun: bool, tx_complete: bool,
+    int_raw: u32, int_ena: u32, rx_err: u8, tx_err: u8, rx_count: u8,
+    arb_lost: u32, err_code: u32, clock_divider: u32,
+    pending_tx: bool, pending_self_rx: bool, pending_delay: u64,
+}
+impl Default for Twai { fn default() -> Self { Self::new() } }
+impl Twai {
+    pub fn new() -> Self { Self { mode: 1 << 1, timing0: 0, timing1: 0, warning_limit: 0x60,
+        tx: [0; 13], rx: [0; 13], rx_full: false, overrun: false, tx_complete: false,
+        int_raw: 0, int_ena: 0, rx_err: 0, tx_err: 0, rx_count: 0,
+        arb_lost: 0, err_code: 0, clock_divider: 0,
+        pending_tx: false, pending_self_rx: false, pending_delay: 0 } }
+    pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
+    pub fn read(&mut self, off: u32) -> u32 {
+        match off {
+            0x00 => self.mode,
+            0x08 => (self.rx_full as u32) << 1 | (self.overrun as u32) << 2 | ((!self.pending_tx) as u32) << 3 |
+                (self.tx_complete as u32) << 4 | ((self.tx_err >= self.warning_limit as u8 || self.rx_err >= self.warning_limit as u8) as u32) << 7,
+            0x0c => self.int_raw, 0x10 => self.int_ena, 0x18 => self.timing0, 0x1c => self.timing1,
+            0x2c => self.arb_lost, 0x30 => self.err_code, 0x34 => self.warning_limit,
+            0x38 => self.rx_err as u32, 0x3c => self.tx_err as u32,
+            0x40..=0x70 if off & 3 == 0 => {
+                let i = ((off - 0x40) / 4) as usize;
+                if self.rx_full { self.rx[i] as u32 } else { self.tx[i] as u32 }
+            }
+            0x74 => self.rx_count as u32, 0x7c => self.clock_divider, _ => 0,
+        }
+    }
+    pub fn write(&mut self, off: u32, v: u32) {
+        match off {
+            0x00 => {
+                let was_reset = self.mode & (1 << 1) != 0;
+                self.mode = v & 0x1f;
+                if self.mode & (1 << 1) != 0 && !was_reset { self.tx_err = 0; self.rx_err = 0; }
+            }
+            0x04 => {
+                // SJA1000-compatible command bits: SRR=4, CDO=3, RRB=2, AT=1, TR=0.
+                if v & (1 << 3) != 0 { self.overrun = false; self.int_raw &= !(1 << 3); }
+                if v & (1 << 2) != 0 { self.rx_full = false; self.rx_count = 0; self.int_raw &= !1; }
+                if v & (1 << 1) != 0 { self.tx_complete = false; }
+                // SRR requests an immediate self-transmission and reception; TR requests normal TX.
+                if v & 1 != 0 || v & (1 << 4) != 0 { self.transmit(v & (1 << 4) != 0); }
+            }
+            0x0c => self.int_raw &= !v, 0x10 => self.int_ena = v & 0x3ff,
+            0x18 if self.mode & (1 << 1) != 0 => self.timing0 = v & 0xffff,
+            0x1c if self.mode & (1 << 1) != 0 => self.timing1 = v & 0xff,
+            0x34 if self.mode & (1 << 1) != 0 => self.warning_limit = v & 0xff,
+            0x38 => self.rx_err = v as u8, 0x3c => self.tx_err = v as u8,
+            0x40..=0x70 if off & 3 == 0 && self.mode & (1 << 1) == 0 => self.tx[((off - 0x40) / 4) as usize] = v as u8,
+            0x7c => self.clock_divider = v & 0x1ff, _ => {}
+        }
+    }
+    fn transmit(&mut self, self_rx: bool) {
+        self.pending_tx = true;
+        self.pending_self_rx = self_rx;
+        self.pending_delay = 64;
+    }
+    fn complete_tx(&mut self) {
+        self.pending_tx = false;
+        self.tx_complete = true;
+        if self.mode & (1 << 3) != 0 && self.pending_self_rx {
+            if self.rx_full { self.overrun = true; self.int_raw |= 1 << 3; }
+            else { self.rx = self.tx; self.rx_full = true; self.rx_count = 1; self.int_raw |= 1; }
+        }
+    }
+}
+
+#[cfg(test)]
+mod twai_tests {
+    use super::Twai;
+    use esp_periph::Device;
+
+    #[test]
+    fn reset_mode_configures_timing_and_operating_mode_transmits_self_reception() {
+        let mut t = Twai::new();
+        t.write(0x18, 0x0000_0007);
+        t.write(0x1c, 0x0000_001c);
+        t.write(0x10, 0x03);
+        t.write(0x00, 1 << 3); // self-test + operating mode
+        for (i, b) in [0x12u32, 0x34, 0x24, 0xde, 0xad, 0xbe, 0xef].into_iter().enumerate() {
+            t.write(0x40 + i as u32 * 4, b);
+        }
+        t.write(0x04, (1 << 4) | 1); // SELF_RX_REQ | TX_REQ
+        t.tick(64);
+
+        assert_eq!(t.read(0x18), 7);
+        assert_eq!(t.read(0x1c), 0x1c);
+        assert_eq!(t.read(0x08) & ((1 << 1) | (1 << 3) | (1 << 4)), (1 << 1) | (1 << 3) | (1 << 4));
+        assert_eq!(t.read(0x74), 1);
+        assert_eq!((0..7).map(|i| t.read(0x40 + i * 4)).collect::<Vec<_>>(), [0x12, 0x34, 0x24, 0xde, 0xad, 0xbe, 0xef]);
+        assert!(t.irq());
+        t.write(0x04, 1 << 2); // release receive buffer
+        assert_eq!(t.read(0x74), 0);
+        assert_eq!(t.read(0x08) & (1 << 1), 0);
+    }
+
+    #[test]
+    fn receive_overrun_is_latched_and_write_one_to_clear() {
+        let mut t = Twai::new();
+        t.write(0x00, 1 << 3);
+        t.write(0x04, (1 << 4) | 1);
+        t.tick(64);
+        t.write(0x04, (1 << 4) | 1);
+        t.tick(64);
+        assert_ne!(t.read(0x08) & (1 << 2), 0);
+        t.write(0x04, 1 << 3);
+        assert_eq!(t.read(0x08) & (1 << 2), 0);
     }
 }
 
@@ -277,6 +395,18 @@ impl Device for Pcnt {
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { Pcnt::write(self, off, v); WriteEffect::NONE }
     fn irq_sources(&self) -> u64 { self.irq() as u64 }
 }
+impl Device for Twai {
+    fn read(&mut self, off: u32) -> u32 { Twai::read(self, off) }
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect { Twai::write(self, off, v); WriteEffect::NONE }
+    fn irq_sources(&self) -> u64 { self.irq() as u64 }
+    fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::Apb) }
+    fn tick(&mut self, ticks: u64) {
+        if self.pending_tx {
+            self.pending_delay = self.pending_delay.saturating_sub(ticks);
+            if self.pending_delay == 0 { self.complete_tx(); }
+        }
+    }
+}
 impl Device for LcdCam {
     fn read(&mut self, off: u32) -> u32 { LcdCam::read(self, off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { LcdCam::write(self, off, v); WriteEffect::NONE }
@@ -327,6 +457,7 @@ pub struct Peripherals {
     /// (IDF v5.5.5 components/soc/esp32s3/register/soc/reg_base.h:39; v4.4.8 soc.h:74).
     pub spi3: GpSpi,
     pub pcnt: Pcnt,
+    pub twai: Twai,
     pub wifi: WifiMac,
     pub fe: FeIq,
     pub aes: Aes,
@@ -386,6 +517,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), 
     0x24 "SPI2" (spi2) => [SRC_SPI2];
     0x25 "SPI3" (spi3) => [SRC_SPI3];
     0x17 "PCNT" (pcnt) => [SRC_PCNT];
+    0x2b "TWAI" (twai) => [SRC_TWAI];
     0x33 "WIFI_MAC" (wifi) => [SRC_WIFI_MAC];
     0x34 "WIFI_MAC" alias (wifi) delta 0x1000 => [];
     // block 0x35 is the MAC's third block for a few registers (TSF, interrupts) and WDEV otherwise
@@ -423,7 +555,7 @@ impl Peripherals {
             timg: [TimerGroup::new(), TimerGroup::new()], intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: RtcCntl::new(),
             efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
             i2c: [crate::i2c::I2c::new(), crate::i2c::I2c::new()], lcd_cam: LcdCam::new(), spi2: GpSpi::new(), spi3: GpSpi::with_host(3), pcnt: Pcnt::new(), wifi: WifiMac::new(CPU_HZ), fe: FeIq { word: 0 },
-            aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),
+            aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ), twai: Twai::new(),
             io_mux: RegRam::new(), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
             clock: Self::new_clock(),
             spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
