@@ -1023,7 +1023,9 @@ impl SocBus {
         if self.board_edges { self.board.advance_to(self.cycles); }
         // Reads may flush before the periodic backstop. Refresh for either edge
         // of a clocked source, without breaking every block that polls MMIO.
+        let fading = self.pwm_tap.is_some() && self.periph.ledc.fading();
         self.irq_dirty |= self.periph.tick(cycles as u64);
+        if fading { self.note_pwm(); }   // Jumperly patch J4: a hardware fade's steps and its end reach the host
         if self.periph.twai.take_sync_request() {
             self.note_pin_write();
             self.slice_yield = true;

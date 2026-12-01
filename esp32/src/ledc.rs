@@ -47,6 +47,8 @@ impl ClassicLedc {
         let hz = Self::source(group == 0 || self.regs.read(0x190) & 1 != 0, self.groups[group].timer_conf(timer));
         self.groups[group].tap_output(channel % 8, hz)
     }
+    /// Jumperly patch J28: a channel of either speed group runs a hardware fade.
+    pub fn fading(&self) -> bool { self.groups.iter().any(|g| g.fading()) }
     /// Jumperly patch J28: CHn_CONF0 IDLE_LV of `channel` (HS 0..7, LS 8..15).
     pub fn channel_idle_high(&self, channel: usize) -> bool { self.groups[channel / 8].channel_idle_high(channel % 8) }
 }

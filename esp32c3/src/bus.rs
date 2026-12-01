@@ -563,7 +563,9 @@ impl SocBus {
     #[inline(always)]
     fn devices(&mut self, cycles: u32) {
         if self.periph.work_pending { self.pending_work(cycles); }
+        let fading = self.pwm_tap.is_some() && self.periph.ledc.fading();
         self.periph.tick(cycles as u64);
+        if fading { self.note_pwm(); }   // Jumperly patch J9: a hardware fade's steps and its end reach the host
         if self.uart_busy { self.pace_uart_input(cycles); }
     }
 

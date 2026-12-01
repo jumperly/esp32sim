@@ -778,7 +778,9 @@ impl Bus for SocBus {
             self.deliver_board_inputs();
             for input in self.board.uart_rx(self.cycles) { self.periph.uart_pin_input(&input); self.irq_dirty = true; }
         }
+        let fading = self.pwm_tap.is_some() && self.periph.ledc.fading();
         let irq_changed = self.periph.tick(elapsed);
+        if fading { self.note_pwm(); }   // Jumperly patch J28: a hardware fade's steps and its end reach the host
         self.irq_dirty |= irq_changed;
         if self.deep_sleep { self.timer_wake(); }
         self.i2s_step(elapsed);

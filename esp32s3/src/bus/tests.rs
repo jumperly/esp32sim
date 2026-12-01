@@ -1704,6 +1704,28 @@ fn reboot_reports_running_pwm_outputs_as_disabled() {
     assert!(bus.slice_yield);
 }
 
+/// Jumperly patch J4: a hardware fade moves the duty at the timer's wraps with no register write;
+/// the tap follows each step down to the fade's end.
+#[test]
+fn the_pwm_tap_follows_a_hardware_fade_to_its_end() {
+    const LEDC: u32 = 0x6001_9000;   // through the bus, so the optional block is ticked
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.pwm_tap = Some(Default::default());
+    bus.write32(LEDC + 0xd0, 1).unwrap();                            // APB clock
+    bus.write32(LEDC + 0xa0, 8 | (256 << 4) | (1 << 25)).unwrap();   // timer 0: 8 bits, divider 1.0
+    bus.write32(LEDC + 0x08, 128 << 4).unwrap();                     // start at duty 128
+    bus.write32(LEDC + 0x0c, (1 << 31) | (4 << 20) | 1).unwrap();    // four steps of 1 down, one per wrap
+    bus.write32(LEDC, (1 << 2) | (1 << 4)).unwrap();                 // CH0_CONF0 PARA_UP: the tap reports at once
+    bus.pwm_tap.as_mut().unwrap().events.clear();
+    for _ in 0..40 { bus.tick_impl(768); }                           // a wrap: 256 APB ticks, 768 CPU cycles
+    assert!(!bus.periph.ledc.fading(), "the fade has ended");
+    let duties: Vec<f64> = bus.pwm_tap.as_mut().unwrap().events.drain(..).filter(|(_, o)| o.signal == 73).map(|(_, o)| o.duty).collect();
+    assert_eq!(duties, [128.0, 127.0, 126.0, 125.0, 124.0].map(|d| d / 256.0), "the start, then each step");
+    // nothing more once it has ended
+    for _ in 0..4 { bus.tick_impl(768); }
+    assert!(bus.pwm_tap.as_ref().unwrap().events.is_empty());
+}
+
 #[test]
 fn reboot_keeps_the_linear_adc_and_the_bus_bridges() {
     let mut bus = SocBus::new(1024, 1024, [0; 6]);

@@ -85,6 +85,9 @@ impl Ledc {
         if hz == 0 { return None; }
         Some(self.tap_wave(channel, timer, hz))
     }
+    /// Jumperly patch J4: a channel runs a hardware fade (its duty steps at the timer's wraps
+    /// with no register write the host tap would see).
+    pub fn fading(&self) -> bool { self.fading != 0 }
 }
 
 /// Classic speed groups: their source clock and matrix signals are chosen by the classic adapter.
