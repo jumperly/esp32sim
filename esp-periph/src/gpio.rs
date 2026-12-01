@@ -137,6 +137,7 @@ impl Gpio {
             0x3c => self.input as u32, 0x40 => (self.input >> 32) as u32,
             0x44 | 0x5c => self.status_now() as u32, 0x50 | 0x68 => (self.status_now() >> 32) as u32,   // STATUS, and PCPU_INT: the status seen by core 0
             0x74..=0x134 => self.pin[((off - 0x74) / 4) as usize],
+            // 256 input selectors: 0x154 + 4 * signal. ESP32-S3 TWAI RX signal 116 is 0x324.
             0x154..=0x550 => self.func_in_sel[((off - 0x154) / 4) as usize],
             0x554..=0x614 => self.func_out_sel[((off - 0x554) / 4) as usize],
             0x6fc => 0x2006130,

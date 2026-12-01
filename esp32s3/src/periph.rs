@@ -2,6 +2,7 @@
 //! S3-only blocks (interrupt matrix, WiFi MAC, PCNT, GP-SPI, LCD_CAM, EXTMEM, WDEV, regi2c) and
 //! the `Peripherals` set whose one table (`ENTRIES`) drives dispatch, sources, ticks and deadlines.
 use emu_core::{ClockDomain, ClockTree};
+pub use crate::twai::Twai;
 use esp_periph::{GpSpi, Ledc, LedcLayout, Mcpwm};
 use esp_periph::{device_set, mmio, Device, DeviceSet, Dispatch, Misc, WriteEffect};
 pub use esp_periph::rmt::RmtDma as Rmt;
@@ -25,6 +26,8 @@ pub const SRC_PWM0: usize = 31;
 pub const SRC_PWM1: usize = 32;
 pub const SRC_LEDC: usize = 35;
 pub const SRC_PCNT: usize = 41;
+/// ETS_TWAI_INTR_SOURCE (ESP32-S3 TRM 1.8, interrupt matrix source 37).
+pub const SRC_TWAI: usize = 37;
 pub const SRC_AES: usize = 77;
 pub const SRC_LCD_CAM: usize = 24;
 pub const SRC_I2S0: usize = 25;
@@ -327,6 +330,7 @@ pub struct Peripherals {
     /// (IDF v5.5.5 components/soc/esp32s3/register/soc/reg_base.h:39; v4.4.8 soc.h:74).
     pub spi3: GpSpi,
     pub pcnt: Pcnt,
+    pub twai: Twai,
     pub wifi: WifiMac,
     pub fe: FeIq,
     pub aes: Aes,
@@ -349,6 +353,7 @@ pub struct Peripherals {
     pub intmatrix_dirty: bool,
     pub ledc: Ledc,
     pub mcpwm: [Mcpwm; 2],
+    twai_pin_state: [Option<(bool, bool)>; 49],
 }
 
 // Every peripheral, where it sits, and its interrupt source numbers. Entries for one block are
@@ -386,6 +391,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), 
     0x24 "SPI2" (spi2) => [SRC_SPI2];
     0x25 "SPI3" (spi3) => [SRC_SPI3];
     0x17 "PCNT" (pcnt) => [SRC_PCNT];
+    0x2b "TWAI" (twai) => [SRC_TWAI];
     0x33 "WIFI_MAC" (wifi) => [SRC_WIFI_MAC];
     0x34 "WIFI_MAC" alias (wifi) delta 0x1000 => [];
     // block 0x35 is the MAC's third block for a few registers (TSF, interrupts) and WDEV otherwise
@@ -423,10 +429,11 @@ impl Peripherals {
             timg: [TimerGroup::new(), TimerGroup::new()], intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: RtcCntl::new(),
             efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
             i2c: [crate::i2c::I2c::new(), crate::i2c::I2c::new()], lcd_cam: LcdCam::new(), spi2: GpSpi::new(), spi3: GpSpi::with_host(3), pcnt: Pcnt::new(), wifi: WifiMac::new(CPU_HZ), fe: FeIq { word: 0 },
-            aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),
+            aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ), twai: Twai::new(),
             io_mux: RegRam::new(), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
             clock: Self::new_clock(),
             spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
+            twai_pin_state: [None; 49],
         }
     }
 
@@ -481,6 +488,12 @@ impl Peripherals {
             for (group, bit) in [17, 20].iter().enumerate() { if v & (1 << bit) != 0 { self.mcpwm[group] = Mcpwm::new(160 + group as u32 * 6, 9); } }
         }
         let fx = mmio::write32(self, addr, v);
+        let block = addr.wrapping_sub(PERIPH_BASE) >> 12;
+        if matches!(block, 0x04 | 0x09 | 0x2b) {
+            let rx_level = self.twai_rx_level();
+            self.twai.on_rx_level(rx_level);
+            self.sync_twai_gpio();
+        }
         if fx.contains(WriteEffect::SPI_EXEC) { self.spi_exec = true; }
         if fx.contains(WriteEffect::INTMAP) { self.intmatrix_dirty = true; }
         // ESP-IDF v5.5.4 soc/system_reg.h: PERIP_CLK_EN1/RST_EN1 LCD_CAM bit 8.
@@ -515,22 +528,104 @@ impl Peripherals {
     /// Advance device time by `cycles` CPU cycles (every clocked device gets its own clock's
     /// ticks), then route GPIO input edges to the pulse counters.
     pub fn tick(&mut self, cycles: u64) -> bool {
-        let mut irq_changed = Dispatch::tick(self, cycles);
+        let mut irq_changed = false;
         if !self.gpio.input_changes.is_empty() {
             let before = self.pcnt.irq();
-            let gpio = &mut self.gpio;
-            let input = gpio.input;
-            let selections = &gpio.func_in_sel;
+            let input_changes = self.gpio.input_changes.drain(..).collect::<Vec<_>>();
+            let input = self.gpio.input;
+            let selections = self.gpio.func_in_sel.clone();
+            let rx_route = self.twai_rx_route();
             let sig = |idx: u32| -> Option<(u8, bool)> {
                 let sel = *selections.get(idx as usize)?;
                 if sel & 0x80 == 0 { return None; }                       // not routed through the matrix
                 let pin = (sel & 0x3f) as u8; if pin >= 49 { return None; }
                 let lvl = (input >> pin) & 1 != 0; Some((pin, lvl ^ (sel & 0x40 != 0)))
             };
-            for (pin, level) in gpio.input_changes.drain(..) { self.pcnt.gpio_edge(pin, level, &sig); }
+            for (pin, level) in input_changes {
+                self.pcnt.gpio_edge(pin, level, &sig);
+                if let Some((rx_pin, inverted)) = rx_route {
+                    if pin == rx_pin { self.twai.input_changed(level ^ inverted); }
+                }
+            }
             irq_changed |= before != self.pcnt.irq();
         }
+        if self.twai.take_sample_pending() {
+            let rx_level = self.twai_rx_level();
+            self.twai.sample_bus(rx_level);
+        }
+        let twai_irq_before = self.twai.irq();
+        irq_changed |= Dispatch::tick(self, cycles);
+        irq_changed |= twai_irq_before != self.twai.irq();
+        self.sync_twai_gpio();
         irq_changed
+    }
+
+    pub fn twai_rx_route(&self) -> Option<(u8, bool)> {
+        let sel = *self.gpio.func_in_sel.get(116)?;
+        if sel & 0x80 == 0 { return None; }
+        let pin = (sel & 0x3f) as u8;
+        if pin >= 49 { return None; }
+        Some((pin, sel & 0x40 != 0))
+    }
+
+    fn twai_rx_level(&self) -> bool {
+        let Some((pin, inverted)) = self.twai_rx_route() else { return true; };
+        (((self.gpio.input >> pin) & 1) != 0) ^ inverted
+    }
+
+    /// Deliver a host-resolved edge on the routed TWAI RX pad at its actual
+    /// simulation timestamp, rather than waiting for the next deferred peripheral
+    /// tick. The queued GPIO edge is still consumed later by PCNT and other units;
+    /// TWAI sees it immediately and the duplicate level is harmless.
+    pub fn on_gpio_input_changed(&mut self, pin: u8) -> bool {
+        if !self.twai_rx_route().is_some_and(|(rx_pin, _)| rx_pin == pin) {
+            return false;
+        }
+        let level = self.twai_rx_level();
+        self.twai.input_changed(level);
+        self.sync_twai_gpio();
+        self.twai.take_sync_request()
+    }
+
+    /// Effective output state for a GPIO routed from the ESP32-S3 TWAI TX signal.
+    /// `None` means the pad is not currently routed to TWAI signal 116.
+    pub fn twai_output_state(&self, pin: usize) -> Option<(bool, bool)> {
+        if pin >= 49 { return None; }
+        let cfg = *self.gpio.func_out_sel.get(pin)?;
+        if cfg & 0x1ff != 116 { return None; }
+        let routes = esp_soc::pins::ChipPins::S3.routes(&self.gpio, &self.io_mux);
+        if !routes.function(pin, 1) { return None; }
+        let (signal_level, signal_enable) = self.twai.tx_output();
+        let out_inverted = cfg & (1 << 9) != 0;
+        let oen_selected_from_gpio = cfg & (1 << 10) != 0;
+        let oen_inverted = cfg & (1 << 11) != 0;
+        let gpio_enable = self.gpio.enable & (1u64 << pin) != 0;
+        let mut enabled = if oen_selected_from_gpio { gpio_enable } else { signal_enable };
+        if oen_inverted { enabled = !enabled; }
+        Some((signal_level ^ out_inverted, enabled))
+    }
+
+    /// Keep the GPIO pin-watch and board event stream in step with TWAI TXD.
+    pub fn sync_twai_gpio(&mut self) {
+        let mut changed = false;
+        for pin in 0..49 {
+            let state = self.twai_output_state(pin);
+            if state != self.twai_pin_state[pin] {
+                let bit = 1u64 << pin;
+                let level = state.map(|(out, _)| out).unwrap_or(self.gpio.input & bit != 0);
+                self.gpio.changes.push((pin as u8, level));
+                self.twai_pin_state[pin] = state;
+                changed = true;
+            }
+        }
+        if changed { self.twai.request_sync(); }
+    }
+
+    /// GPIO state as observed at the pad, including the TWAI matrix output when selected.
+    pub fn gpio_output_state(&self, pin: usize) -> (bool, bool) {
+        if let Some(state) = self.twai_output_state(pin) { return state; }
+        let bit = 1u64 << pin;
+        (self.gpio.out & bit != 0, self.gpio.enable & bit != 0)
     }
 
     /// Raw per-source interrupt status (4 × 32 bits).

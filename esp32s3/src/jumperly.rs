@@ -30,7 +30,9 @@ pub fn pin_state(p: &Peripherals, pin: usize) -> u32 {
     // only with ENABLE). Any other pad reports the raw latch and enable, as the IO_MUX reset value
     // is not modelled (0) and IDF's `gpio_set_direction` enables an output without touching it.
     let routes = esp_soc::pins::ChipPins::S3.routes(g, &p.io_mux);
-    let (out, enable) = if signal == 0x100 && routes.function(pin, 1) {
+    let (out, enable) = if let Some((out, enable)) = p.twai_output_state(pin) {
+        (out, enable)
+    } else if signal == 0x100 && routes.function(pin, 1) {
         routes.software_output(pin as u8).map_or((g.out & bit != 0, false), |level| (level, true))
     } else { (g.out & bit != 0, g.enable & bit != 0) };
     let mut s = 0;
