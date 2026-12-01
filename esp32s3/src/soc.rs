@@ -231,13 +231,31 @@ impl esp_soc::SocBus for SocBus {
         ((1..=20).contains(&pin)).then(|| self.periph.rtc.analog.observation(pin))
     }
     fn gpio_release_input(&mut self, pin: u8) {
+        // A routed TWAI RX edge is a bit-timing reference. Deliver prior peripheral
+        // cycles before changing that pad, without changing deferred cadence on
+        // unrelated GPIO inputs.
+        if self.periph.twai_rx_route().is_some_and(|(rx_pin, _)| rx_pin == pin) {
+            self.flush_ticks();
+        }
         self.irq_dirty |= esp_soc::gpio::release_and_report(&mut self.periph.gpio, &mut self.gpio_events, self.cycles, pin);
+        if self.periph.on_gpio_input_changed(pin) {
+            self.note_pin_write();
+            self.slice_yield = true;
+        }
         self.refresh_tick_budget();
     }
     fn gpio_set_input(&mut self, pin: u8, level: bool) {
+        // TWAI RX start/sampling deadlines are relative to the actual host edge,
+        // not the previous deferred-tick boundary. Preserve the existing deferred
+        // cadence for GPIOs that are not routed to TWAI RX.
+        if self.periph.twai_rx_route().is_some_and(|(rx_pin, _)| rx_pin == pin) {
+            self.flush_ticks();
+        }
         self.irq_dirty |= self.periph.gpio.set_input(pin, level);
-        // Host edges queue PCNT work without going through the MMIO refresh hook.
-        // Recompute the threshold without dropping cycles already pending.
+        if self.periph.on_gpio_input_changed(pin) {
+            self.note_pin_write();
+            self.slice_yield = true;
+        }
         self.refresh_tick_budget();
         if let Some(ev) = &mut self.gpio_events { ev.push((self.cycles, pin, level)); }
     }
@@ -280,9 +298,12 @@ impl esp_soc::SocBus for SocBus {
     fn gpio_state(&self, pin: u8) -> Option<esp_soc::GpioState> {
         if pin > 48 || (22..=25).contains(&pin) { return None; }
         let mux = self.periph.io_mux.read(4 + u32::from(pin) * 4);
+        let bit = 1u64 << pin;
+        let (out, enable) = self.periph.twai_output_state(pin as usize)
+            .unwrap_or((self.periph.gpio.out & bit != 0, self.periph.gpio.enable & bit != 0));
         Some(esp_soc::GpioState::new(
-            self.periph.gpio.out & (1u64 << pin) != 0,
-            self.periph.gpio.enable & (1u64 << pin) != 0,
+            out,
+            enable,
             mux & (1 << 8) != 0,
             mux & (1 << 7) != 0,
         ))
@@ -304,7 +325,9 @@ impl esp_soc::SocBus for SocBus {
 
 #[cfg(test)]
 mod tests {
+    use esp_periph::Device;
     use super::*;
+    use emu_core::Bus;
 
     #[test]
     fn matrix_routes_sampled_edges_and_nmi_to_machine_cores() {
@@ -336,5 +359,35 @@ mod tests {
         let bus = SocBus::new(8 << 20, 2 << 20, [0; 6]);
         assert_eq!(S3::core_state(&bus, 0), CoreState::Running);
         assert_eq!(S3::core_state(&bus, 1), CoreState::Held);
+    }
+
+    #[test]
+    fn host_gpio_edges_flush_deferred_device_time_before_changing_the_pad() {
+        let mut bus = SocBus::new(8 << 20, 2 << 20, [0; 6]);
+        bus.gpio_events = Some(Vec::new());
+        bus.write32(0x6000_4324, 0x85)
+            .expect("configure TWAI RX input matrix"); // GPIO5 -> signal 116.
+        bus.tick(100);
+        assert_eq!(bus.pending_cycles(), 100);
+
+        esp_soc::SocBus::gpio_set_input(&mut bus, 5, false);
+
+        assert_eq!(bus.pending_cycles(), 0);
+        assert_eq!(bus.gpio_events.as_ref().unwrap().last(), Some(&(100, 5, false)));
+    }
+
+    #[test]
+    fn routed_twai_rx_edge_starts_the_receiver_at_the_host_event_timestamp() {
+        let mut bus = SocBus::new(8 << 20, 2 << 20, [0; 6]);
+        bus.write32(0x6002_b000, 0).expect("enable TWAI normal mode");
+        bus.write32(0x6000_4324, 0x85)
+            .expect("route GPIO5 to TWAI RX signal 116");
+
+        esp_soc::SocBus::gpio_set_input(&mut bus, 5, true);
+        assert!(!bus.periph.twai.has_deadline());
+        esp_soc::SocBus::gpio_set_input(&mut bus, 5, false);
+
+        assert!(bus.periph.twai.has_deadline());
+        assert!(bus.periph.twai.next_deadline().is_some());
     }
 }

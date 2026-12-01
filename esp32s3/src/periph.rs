@@ -2,6 +2,7 @@
 //! S3-only blocks (interrupt matrix, WiFi MAC, PCNT, GP-SPI, LCD_CAM, EXTMEM, WDEV, regi2c) and
 //! the `Peripherals` set whose one table (`ENTRIES`) drives dispatch, sources, ticks and deadlines.
 use emu_core::{ClockDomain, ClockTree};
+pub use crate::twai::Twai;
 use esp_periph::{GpSpi, Ledc, LedcLayout, Mcpwm};
 use esp_periph::{device_set, mmio, Device, DeviceSet, Dispatch, Misc, WriteEffect};
 pub use esp_periph::rmt::RmtDma as Rmt;
@@ -137,122 +138,6 @@ impl Pcnt {
         if conf0 & (1 << 11) != 0 && new == 0 && old != 0 { ev |= if delta > 0 { 1 } else { 2 }; }             // zero (mode: 1 from negative, 2 from positive)
         self.cnt[u] = new as i16; self.events += 1;
         if ev != 0 { self.status[u] = ev; self.int_raw |= 1 << u; }
-    }
-}
-
-// ------------------------------------------------------------------ TWAI (ESP32-S3, SJA1000-compatible register interface)
-/// Register-level TWAI subset. Self-test plus self-reception loopback is supported; normal
-/// two-node signalling is intentionally not fabricated until the CAN wire engine is integrated.
-/// Register offsets and bit positions follow ESP32-S3 TRM v1.8, chapter 31.
-pub struct Twai {
-    mode: u32, timing0: u32, timing1: u32, warning_limit: u32,
-    tx: [u8; 13], rx: [u8; 13], rx_full: bool, overrun: bool, tx_complete: bool,
-    int_raw: u32, int_ena: u32, rx_err: u8, tx_err: u8, rx_count: u8,
-    arb_lost: u32, err_code: u32, clock_divider: u32,
-    pending_tx: bool, pending_self_rx: bool, pending_delay: u64,
-}
-impl Default for Twai { fn default() -> Self { Self::new() } }
-impl Twai {
-    pub fn new() -> Self { Self { mode: 1 << 1, timing0: 0, timing1: 0, warning_limit: 0x60,
-        tx: [0; 13], rx: [0; 13], rx_full: false, overrun: false, tx_complete: false,
-        int_raw: 0, int_ena: 0, rx_err: 0, tx_err: 0, rx_count: 0,
-        arb_lost: 0, err_code: 0, clock_divider: 0,
-        pending_tx: false, pending_self_rx: false, pending_delay: 0 } }
-    pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
-    pub fn read(&mut self, off: u32) -> u32 {
-        match off {
-            0x00 => self.mode,
-            0x08 => (self.rx_full as u32) << 1 | (self.overrun as u32) << 2 | ((!self.pending_tx) as u32) << 3 |
-                (self.tx_complete as u32) << 4 | ((self.tx_err >= self.warning_limit as u8 || self.rx_err >= self.warning_limit as u8) as u32) << 7,
-            0x0c => self.int_raw, 0x10 => self.int_ena, 0x18 => self.timing0, 0x1c => self.timing1,
-            0x2c => self.arb_lost, 0x30 => self.err_code, 0x34 => self.warning_limit,
-            0x38 => self.rx_err as u32, 0x3c => self.tx_err as u32,
-            0x40..=0x70 if off & 3 == 0 => {
-                let i = ((off - 0x40) / 4) as usize;
-                if self.rx_full { self.rx[i] as u32 } else { self.tx[i] as u32 }
-            }
-            0x74 => self.rx_count as u32, 0x7c => self.clock_divider, _ => 0,
-        }
-    }
-    pub fn write(&mut self, off: u32, v: u32) {
-        match off {
-            0x00 => {
-                let was_reset = self.mode & (1 << 1) != 0;
-                self.mode = v & 0x1f;
-                if self.mode & (1 << 1) != 0 && !was_reset { self.tx_err = 0; self.rx_err = 0; }
-            }
-            0x04 => {
-                // SJA1000-compatible command bits: SRR=4, CDO=3, RRB=2, AT=1, TR=0.
-                if v & (1 << 3) != 0 { self.overrun = false; self.int_raw &= !(1 << 3); }
-                if v & (1 << 2) != 0 { self.rx_full = false; self.rx_count = 0; self.int_raw &= !1; }
-                if v & (1 << 1) != 0 { self.tx_complete = false; }
-                // SRR requests an immediate self-transmission and reception; TR requests normal TX.
-                if v & 1 != 0 || v & (1 << 4) != 0 { self.transmit(v & (1 << 4) != 0); }
-            }
-            0x0c => self.int_raw &= !v, 0x10 => self.int_ena = v & 0x3ff,
-            0x18 if self.mode & (1 << 1) != 0 => self.timing0 = v & 0xffff,
-            0x1c if self.mode & (1 << 1) != 0 => self.timing1 = v & 0xff,
-            0x34 if self.mode & (1 << 1) != 0 => self.warning_limit = v & 0xff,
-            0x38 => self.rx_err = v as u8, 0x3c => self.tx_err = v as u8,
-            0x40..=0x70 if off & 3 == 0 && self.mode & (1 << 1) == 0 => self.tx[((off - 0x40) / 4) as usize] = v as u8,
-            0x7c => self.clock_divider = v & 0x1ff, _ => {}
-        }
-    }
-    fn transmit(&mut self, self_rx: bool) {
-        self.pending_tx = true;
-        self.pending_self_rx = self_rx;
-        self.pending_delay = 64;
-    }
-    fn complete_tx(&mut self) {
-        self.pending_tx = false;
-        self.tx_complete = true;
-        if self.mode & (1 << 3) != 0 && self.pending_self_rx {
-            if self.rx_full { self.overrun = true; self.int_raw |= 1 << 3; }
-            else { self.rx = self.tx; self.rx_full = true; self.rx_count = 1; self.int_raw |= 1; }
-        }
-    }
-}
-
-#[cfg(test)]
-mod twai_tests {
-    use super::Twai;
-    use esp_periph::Device;
-
-    #[test]
-    fn reset_mode_configures_timing_and_operating_mode_transmits_self_reception() {
-        let mut t = Twai::new();
-        t.write(0x18, 0x0000_0007);
-        t.write(0x1c, 0x0000_001c);
-        t.write(0x10, 0x03);
-        t.write(0x00, 1 << 3); // self-test + operating mode
-        for (i, b) in [0x12u32, 0x34, 0x24, 0xde, 0xad, 0xbe, 0xef].into_iter().enumerate() {
-            t.write(0x40 + i as u32 * 4, b);
-        }
-        t.write(0x04, (1 << 4) | 1); // SELF_RX_REQ | TX_REQ
-        t.tick(64);
-
-        assert_eq!(t.read(0x18), 7);
-        assert_eq!(t.read(0x1c), 0x1c);
-        assert_eq!(t.read(0x08) & ((1 << 1) | (1 << 3) | (1 << 4)), (1 << 1) | (1 << 3) | (1 << 4));
-        assert_eq!(t.read(0x74), 1);
-        assert_eq!((0..7).map(|i| t.read(0x40 + i * 4)).collect::<Vec<_>>(), [0x12, 0x34, 0x24, 0xde, 0xad, 0xbe, 0xef]);
-        assert!(t.irq());
-        t.write(0x04, 1 << 2); // release receive buffer
-        assert_eq!(t.read(0x74), 0);
-        assert_eq!(t.read(0x08) & (1 << 1), 0);
-    }
-
-    #[test]
-    fn receive_overrun_is_latched_and_write_one_to_clear() {
-        let mut t = Twai::new();
-        t.write(0x00, 1 << 3);
-        t.write(0x04, (1 << 4) | 1);
-        t.tick(64);
-        t.write(0x04, (1 << 4) | 1);
-        t.tick(64);
-        assert_ne!(t.read(0x08) & (1 << 2), 0);
-        t.write(0x04, 1 << 3);
-        assert_eq!(t.read(0x08) & (1 << 2), 0);
     }
 }
 
@@ -395,18 +280,6 @@ impl Device for Pcnt {
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { Pcnt::write(self, off, v); WriteEffect::NONE }
     fn irq_sources(&self) -> u64 { self.irq() as u64 }
 }
-impl Device for Twai {
-    fn read(&mut self, off: u32) -> u32 { Twai::read(self, off) }
-    fn write(&mut self, off: u32, v: u32) -> WriteEffect { Twai::write(self, off, v); WriteEffect::NONE }
-    fn irq_sources(&self) -> u64 { self.irq() as u64 }
-    fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::Apb) }
-    fn tick(&mut self, ticks: u64) {
-        if self.pending_tx {
-            self.pending_delay = self.pending_delay.saturating_sub(ticks);
-            if self.pending_delay == 0 { self.complete_tx(); }
-        }
-    }
-}
 impl Device for LcdCam {
     fn read(&mut self, off: u32) -> u32 { LcdCam::read(self, off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { LcdCam::write(self, off, v); WriteEffect::NONE }
@@ -480,6 +353,7 @@ pub struct Peripherals {
     pub intmatrix_dirty: bool,
     pub ledc: Ledc,
     pub mcpwm: [Mcpwm; 2],
+    twai_pin_state: [Option<(bool, bool)>; 49],
 }
 
 // Every peripheral, where it sits, and its interrupt source numbers. Entries for one block are
@@ -559,6 +433,7 @@ impl Peripherals {
             io_mux: RegRam::new(), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
             clock: Self::new_clock(),
             spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
+            twai_pin_state: [None; 49],
         }
     }
 
@@ -613,6 +488,12 @@ impl Peripherals {
             for (group, bit) in [17, 20].iter().enumerate() { if v & (1 << bit) != 0 { self.mcpwm[group] = Mcpwm::new(160 + group as u32 * 6, 9); } }
         }
         let fx = mmio::write32(self, addr, v);
+        let block = addr.wrapping_sub(PERIPH_BASE) >> 12;
+        if matches!(block, 0x04 | 0x09 | 0x2b) {
+            let rx_level = self.twai_rx_level();
+            self.twai.on_rx_level(rx_level);
+            self.sync_twai_gpio();
+        }
         if fx.contains(WriteEffect::SPI_EXEC) { self.spi_exec = true; }
         if fx.contains(WriteEffect::INTMAP) { self.intmatrix_dirty = true; }
         // ESP-IDF v5.5.4 soc/system_reg.h: PERIP_CLK_EN1/RST_EN1 LCD_CAM bit 8.
@@ -647,22 +528,104 @@ impl Peripherals {
     /// Advance device time by `cycles` CPU cycles (every clocked device gets its own clock's
     /// ticks), then route GPIO input edges to the pulse counters.
     pub fn tick(&mut self, cycles: u64) -> bool {
-        let mut irq_changed = Dispatch::tick(self, cycles);
+        let mut irq_changed = false;
         if !self.gpio.input_changes.is_empty() {
             let before = self.pcnt.irq();
-            let gpio = &mut self.gpio;
-            let input = gpio.input;
-            let selections = &gpio.func_in_sel;
+            let input_changes = self.gpio.input_changes.drain(..).collect::<Vec<_>>();
+            let input = self.gpio.input;
+            let selections = self.gpio.func_in_sel.clone();
+            let rx_route = self.twai_rx_route();
             let sig = |idx: u32| -> Option<(u8, bool)> {
                 let sel = *selections.get(idx as usize)?;
                 if sel & 0x80 == 0 { return None; }                       // not routed through the matrix
                 let pin = (sel & 0x3f) as u8; if pin >= 49 { return None; }
                 let lvl = (input >> pin) & 1 != 0; Some((pin, lvl ^ (sel & 0x40 != 0)))
             };
-            for (pin, level) in gpio.input_changes.drain(..) { self.pcnt.gpio_edge(pin, level, &sig); }
+            for (pin, level) in input_changes {
+                self.pcnt.gpio_edge(pin, level, &sig);
+                if let Some((rx_pin, inverted)) = rx_route {
+                    if pin == rx_pin { self.twai.input_changed(level ^ inverted); }
+                }
+            }
             irq_changed |= before != self.pcnt.irq();
         }
+        if self.twai.take_sample_pending() {
+            let rx_level = self.twai_rx_level();
+            self.twai.sample_bus(rx_level);
+        }
+        let twai_irq_before = self.twai.irq();
+        irq_changed |= Dispatch::tick(self, cycles);
+        irq_changed |= twai_irq_before != self.twai.irq();
+        self.sync_twai_gpio();
         irq_changed
+    }
+
+    pub fn twai_rx_route(&self) -> Option<(u8, bool)> {
+        let sel = *self.gpio.func_in_sel.get(116)?;
+        if sel & 0x80 == 0 { return None; }
+        let pin = (sel & 0x3f) as u8;
+        if pin >= 49 { return None; }
+        Some((pin, sel & 0x40 != 0))
+    }
+
+    fn twai_rx_level(&self) -> bool {
+        let Some((pin, inverted)) = self.twai_rx_route() else { return true; };
+        (((self.gpio.input >> pin) & 1) != 0) ^ inverted
+    }
+
+    /// Deliver a host-resolved edge on the routed TWAI RX pad at its actual
+    /// simulation timestamp, rather than waiting for the next deferred peripheral
+    /// tick. The queued GPIO edge is still consumed later by PCNT and other units;
+    /// TWAI sees it immediately and the duplicate level is harmless.
+    pub fn on_gpio_input_changed(&mut self, pin: u8) -> bool {
+        if !self.twai_rx_route().is_some_and(|(rx_pin, _)| rx_pin == pin) {
+            return false;
+        }
+        let level = self.twai_rx_level();
+        self.twai.input_changed(level);
+        self.sync_twai_gpio();
+        self.twai.take_sync_request()
+    }
+
+    /// Effective output state for a GPIO routed from the ESP32-S3 TWAI TX signal.
+    /// `None` means the pad is not currently routed to TWAI signal 116.
+    pub fn twai_output_state(&self, pin: usize) -> Option<(bool, bool)> {
+        if pin >= 49 { return None; }
+        let cfg = *self.gpio.func_out_sel.get(pin)?;
+        if cfg & 0x1ff != 116 { return None; }
+        let routes = esp_soc::pins::ChipPins::S3.routes(&self.gpio, &self.io_mux);
+        if !routes.function(pin, 1) { return None; }
+        let (signal_level, signal_enable) = self.twai.tx_output();
+        let out_inverted = cfg & (1 << 9) != 0;
+        let oen_selected_from_gpio = cfg & (1 << 10) != 0;
+        let oen_inverted = cfg & (1 << 11) != 0;
+        let gpio_enable = self.gpio.enable & (1u64 << pin) != 0;
+        let mut enabled = if oen_selected_from_gpio { gpio_enable } else { signal_enable };
+        if oen_inverted { enabled = !enabled; }
+        Some((signal_level ^ out_inverted, enabled))
+    }
+
+    /// Keep the GPIO pin-watch and board event stream in step with TWAI TXD.
+    pub fn sync_twai_gpio(&mut self) {
+        let mut changed = false;
+        for pin in 0..49 {
+            let state = self.twai_output_state(pin);
+            if state != self.twai_pin_state[pin] {
+                let bit = 1u64 << pin;
+                let level = state.map(|(out, _)| out).unwrap_or(self.gpio.input & bit != 0);
+                self.gpio.changes.push((pin as u8, level));
+                self.twai_pin_state[pin] = state;
+                changed = true;
+            }
+        }
+        if changed { self.twai.request_sync(); }
+    }
+
+    /// GPIO state as observed at the pad, including the TWAI matrix output when selected.
+    pub fn gpio_output_state(&self, pin: usize) -> (bool, bool) {
+        if let Some(state) = self.twai_output_state(pin) { return state; }
+        let bit = 1u64 << pin;
+        (self.gpio.out & bit != 0, self.gpio.enable & bit != 0)
     }
 
     /// Raw per-source interrupt status (4 × 32 bits).

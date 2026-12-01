@@ -560,10 +560,11 @@ impl SocBus {
             self.spi3_pins = self.board.uses_spi_pins().then(|| self.periph.spi3_pins());
         }
         self.periph.write32(a, v);
+        let twai_sync = self.periph.twai.take_sync_request();
         if matches!(a & !0xfff, 0x6000_4000 | 0x6000_9000) && self.board.uses_gpio_waveform() {
             self.board.gpio_waveform_at(self.cycles, esp_soc::pins::ChipPins::S3.routes(&self.periph.gpio, &self.periph.io_mux));
         }
-        if old_gpio_out != self.periph.gpio.out || old_gpio_enable != self.periph.gpio.enable {
+        if old_gpio_out != self.periph.gpio.out || old_gpio_enable != self.periph.gpio.enable || !self.periph.gpio.changes.is_empty() {
             let changes = &self.periph.gpio.changes;
             if let Some(events) = &mut self.gpio_events {
                 for &(pin, level) in changes { events.push((self.cycles, pin, level)); }
@@ -575,6 +576,7 @@ impl SocBus {
             if self.uart_pins { self.board.uart_tx(self.cycles, self.periph.uart_route(port), v as u8); }
         }
         if matches!(a >> 12, 0x60004 | 0x60009) { self.note_pin_write(); }   // Jumperly patch J2: GPIO, IO_MUX
+        if twai_sync { self.note_pin_write(); self.slice_yield = true; }
         if self.pwm_tap.is_some() && pwm_commit(a, v) { self.note_pwm(); }   // Jumperly patch J4
         if self.periph.i2c.iter().any(|c| c.deferred) { self.slice_yield = true; }   // Jumperly patch J6
         self.complete_spi2_dma();
@@ -993,6 +995,10 @@ impl SocBus {
         // Reads may flush before the periodic backstop. Refresh for either edge
         // of a clocked source, without breaking every block that polls MMIO.
         self.irq_dirty |= self.periph.tick(cycles as u64);
+        if self.periph.twai.take_sync_request() {
+            self.note_pin_write();
+            self.slice_yield = true;
+        }
         if self.periph.uart.iter().any(|u| u.has_queued()) { self.pace_uart_input(cycles); }
         if self.uart_pins {
             for input in self.board.uart_rx(self.cycles) {
