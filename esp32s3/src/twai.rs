@@ -871,12 +871,10 @@ impl Twai {
         let enabled = self.operational() && !self.listen_only();
         let level = if self.tx_active {
             self.tx_bits.get(self.tx_index).copied().unwrap_or(true)
-        } else if self.rx_ack_active || matches!(self.rx_phase, RxPhase::AckSlot) {
-            false
-        } else if matches!(self.rx_phase, RxPhase::ErrorFlag(_)) && self.error_flag_dominant {
-            false
         } else {
-            true
+            // dominant in the ACK slot of a frame it receives and while its active error flag goes out
+            !(self.rx_ack_active || matches!(self.rx_phase, RxPhase::AckSlot)
+                || (matches!(self.rx_phase, RxPhase::ErrorFlag(_)) && self.error_flag_dominant))
         };
         if self.tx_level != level || self.tx_enabled != enabled {
             self.tx_level = level;
