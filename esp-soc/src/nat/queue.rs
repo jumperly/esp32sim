@@ -781,7 +781,8 @@ mod tests {
     fn a_nat_over_the_queue_opens_a_host_flow_to_the_guest() {
         let (t, h) = QueueTransport::new();
         let mut nat = super::super::Nat::with_transport(false, Box::new(t));
-        nat.set_station(Some(([2; 6], [10, 0, 2, 15])), [10, 0, 2, 2]);
+        nat.set_station([2; 6]);
+        nat.set_station_ip([10, 0, 2, 15]);
         h.event(HostEvent::Incoming { id: HOST_ID, port: 7000, from: PEER });
         h.event(HostEvent::TcpData { id: HOST_ID, data: b"ping\n" });
         let syn = nat.poll(0);

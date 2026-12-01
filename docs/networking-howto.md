@@ -41,6 +41,40 @@ the firmware calls `listen()`, the guest answers with RST and the host client se
 `hostfwd` behaves the same), so connect once the firmware is listening, or retry. Such a refusal
 counts as failed in the `[emu] nat:` report line. Requires `--wifi` and `--net nat`.
 
+`--hostfwd udp:127.0.0.1:5353-:3333` does the same for UDP: a datagram sent to the host port reaches
+the station's port 3333 from 10.0.2.2, from a gateway port (50000 up) of that sender's own, and what
+the guest sends back to that port goes to the sender from 5353, so a UDP echo or request/response
+server in the guest answers `nc -u 127.0.0.1 5353`. Datagrams wait in the host's socket until the
+station's MAC is known; one that reaches the guest before its server binds the port is lost, as on
+a real network (in a manual run, ESP-IDF v5.5.4's `protocols/sockets/udp_server` on the C3 echoed
+what came after it bound). A sender silent for 120 s loses its gateway port and gets a new one with
+its next datagram. The `[emu] nat:` line counts these flows as UDP inbound. Each poll of the NAT
+takes at most 16 new senders; the rest wait in the host socket. Senders share the 64-flow UDP table
+with the guest's own flows but never push those out: on a full table a new sender takes the slot of
+the least recently active sender the guest has never answered, or, with none, is turned away and
+its datagram lost (`inbound turned away` in the `[emu] nat:` line).
+
+With the guest as the access point (`--wifi-sta`), `--hostfwd` reaches the guest's servers through
+the virtual station: `--wifi-sta ssid=yourAP,psk=yourPassword --hostfwd tcp:127.0.0.1:8080-:80`,
+and a browser on the host opens the firmware's own pages at `http://127.0.0.1:8080/`, a captive
+portal included. The SYN, or the datagram, comes from the address the guest's DHCP server leased
+the station (192.168.4.2 with ESP-IDF's SoftAP) and goes to that server's address (192.168.4.1),
+or to the GUEST address given. Connections and datagrams wait until the station has a lease; when
+it loses the lease (it left the access point, the guest rebooted or stopped its access point) the
+forwarded connections are closed, and new ones wait for the next. A GUEST address given is used as
+it is: `--wifi`'s 10.0.2.15 is not on the guest's network, so leave it empty. There is no gateway behind a
+station: the guest's own connections to the station are not relayed to the host, and `--net` does
+not apply. In a manual run Arduino-ESP32's `WiFiAccessPoint` example, unmodified, served its page
+to `curl` this way on the classic ESP32, S3, C3 and C6.
+
+A guest that is both (`WIFI_MODE_APSTA`, a provisioning portal beside its uplink, say) takes both
+flags: `--wifi ssid=esp32sim,psk=esp32sim-pass --wifi-sta ssid=yourAP,psk=yourPassword --hostfwd
+tcp:127.0.0.1:8080-:80`. Its station joins `--wifi`'s access point and reaches the host through
+the NAT behind it (`--net nat`, the default) as with `--wifi` alone, and the forwards go through
+the virtual station to its access point, whatever `--net` says. The end-of-run report then has a
+line for each NAT: `[emu] nat (wifi-sta):` for the virtual station's, with the forwards, and
+`[emu] nat:` after `[emu] net:` for the one behind `--wifi`.
+
 The same `--wifi` and `--net` work on the **ESP32-C6** (`esp32sim-c6`): the access point and the
 network are the same code, the MAC model is the C6's own ([wifi-c6-plan.md](wifi-c6-plan.md)). What
 has been tried is one station on one open or WPA2 network; `examples/c6-wifi-station` has the full command. The C3 also supports `--wifi` with open/WPA2 station mode and the same network backend.
@@ -85,7 +119,11 @@ has been tried is one station on one open or WPA2 network; `examples/c6-wifi-sta
 
 ## Known limits
 
-- **UDP inbound** is not forwarded. `--hostfwd` is TCP only; multicast and mDNS still do not cross.
+- **UDP inbound** reaches only ports published with `--hostfwd udp:`; multicast and mDNS still do
+  not cross.
+- **UDP datagrams over 1472 bytes**, more than one 1500-byte IP packet holds, are dropped in either
+  direction and counted in the `[emu] nat:` line (`datagrams over the MTU dropped`); the NAT does
+  not fragment.
 - **Multicast and mDNS** do not cross the NAT: `something.local` will not resolve, and Home
   Assistant / ESP-IDF discovery protocols will not see anything. Use IP addresses.
 - **UDP reply peers** must match the destination IP and port of the outgoing datagram. The

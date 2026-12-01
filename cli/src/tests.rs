@@ -15,6 +15,81 @@ fn stopwatch_memory_defaults_preserve_other_boards_and_explicit_overrides() {
 }
 
 #[test]
+fn custom_board_wires_devices_from_flags() {
+    let args = [
+        "esp32sim", "--board", "custom",
+        "--device", "0:0x76:bmp280",
+        "--device", "1:0x38:ft5x06",
+    ].map(String::from);
+    let options = parse(&args, "esp32s3");
+    let machine = setup_s3(&options);
+    assert_eq!(machine.bus.board.name(), "custom");
+    assert!(machine.bus.periph.i2c[0].has_device(0x76), "BMP280 not attached on I2C0");
+    assert!(machine.bus.periph.i2c[1].has_device(0x38), "FT5X06 not attached on I2C1");
+    assert!(!machine.bus.periph.i2c[0].has_device(0x38), "nothing should be on I2C0:0x38");
+}
+
+#[test]
+fn custom_board_wires_spi_and_gpio_without_i2c_addresses() {
+    let args = [
+        "esp32sim", "--board", "custom",
+        "--device", "8:12:ws2812",
+        "--device", "2:1:41:40:st7735",
+        "--device", "2:368:448:16:co5300",
+    ].map(String::from);
+    let options = parse(&args, "esp32s3");
+    let machine = setup_s3(&options);
+    assert_eq!(machine.bus.board.name(), "custom");
+    assert!(!machine.bus.periph.i2c[0].has_device(0x76), "SPI/GPIO specs must not land on I2C");
+    assert!(machine.bus.board.leds().is_some(), "the WS2812 strip is attached");
+    assert!(machine.bus.board.display().is_some(), "a panel is attached");
+}
+
+#[test]
+fn custom_board_wires_aht20_and_lsm6ds3_on_their_buses() {
+    let args = [
+        "esp32sim", "--board", "custom",
+        "--device", "0:0x38:aht20",
+        "--device", "1:0x6a:lsm6ds3",
+    ].map(String::from);
+    let options = parse(&args, "esp32s3");
+    let machine = setup_s3(&options);
+    assert_eq!(machine.bus.board.name(), "custom");
+    assert!(machine.bus.periph.i2c[0].has_device(0x38), "AHT20 not attached on I2C0");
+    assert!(machine.bus.periph.i2c[1].has_device(0x6a), "LSM6DS3 not attached on I2C1");
+    assert!(!machine.bus.periph.i2c[0].has_device(0x6a), "LSM6DS3 belongs on I2C1");
+}
+
+#[test]
+fn custom_board_accepts_scripted_sensor_motion() {
+    let args = [
+        "esp32sim", "--board", "custom",
+        "--device", "0:0x38:aht20",
+        "--device", "1:0x6a:lsm6ds3",
+        "--imu-motion", "1",
+    ].map(String::from);
+    let options = parse(&args, "esp32s3");
+    let mut machine = setup_s3(&options);
+    assert_eq!(machine.bus.board.imu_motion(), 1, "--imu-motion 1 must reach a custom board");
+    assert!(machine.bus.board.set_imu_motion(0));
+    assert_eq!(machine.bus.board.imu_motion(), 0);
+    assert!(!machine.bus.board.set_imu_motion(9), "only modes 0 and 1 exist");
+}
+
+#[test]
+fn custom_board_wires_the_two_mono_panels() {
+    let args = [
+        "esp32sim", "--board", "custom",
+        "--device", "0:0x3c:sh1106",
+        "--device", "2:1:41:40:nt7534",
+    ].map(String::from);
+    let options = parse(&args, "esp32s3");
+    let machine = setup_s3(&options);
+    assert!(machine.bus.periph.i2c[0].has_device(0x3c), "SH1106 not attached on I2C0");
+    assert_eq!(machine.bus.board.display().map(|d| (d.0, d.1)), Some((128, 64)));
+}
+
+#[test]
 fn ble_is_opt_in_and_requires_a_supported_adapter_and_symbols() {
     assert!(!parse(&["esp32sim".into()], "esp32s3").ble);
     assert!(parse(&["esp32sim".into(), "--ble".into()], "esp32s3").ble);
@@ -229,4 +304,29 @@ fn imu_motion_reaches_the_s3_and_s31_imu_boards() {
     // without the flag the IMU stays at rest
     let o = parse(&["esp32sim", "--board", "mosaico"].map(String::from), "esp32s31");
     assert_eq!(setup_s31(&o).bus.board.imu_motion(), 0);
+}
+
+#[test]
+fn timeout_durations_and_inject_escapes_parse_as_documented() {
+    use std::time::Duration;
+    assert_eq!(duration("500ms").unwrap(), Duration::from_millis(500));
+    assert_eq!(duration("6.5s").unwrap(), Duration::from_millis(6500));
+    assert_eq!(duration("2m").unwrap(), Duration::from_secs(120));
+    assert_eq!(duration("3").unwrap(), Duration::from_secs(3));
+    assert!(duration("soon").is_err() && duration("-1s").is_err() && duration("").is_err());
+    assert_eq!(unescape(r"ot state\r\n").unwrap(), "ot state\r\n");
+    assert_eq!(unescape(r"a\tb\\c\x41\q").unwrap(), "a\tb\\cA\\q");
+    assert!(unescape(r"\x80").is_err() && unescape(r"\x4").is_err() && unescape(r"\x+1").is_err());
+}
+
+#[test]
+fn inject_pairs_go_on_the_script_timeline_untriggered_first() {
+    let o = parse(&["esp32sim".into(), "--inject".into(), "a\\n".into(), "--inject-on".into(), "login:".into(), "--inject".into(), "b".into()], "c3");
+    assert_eq!((o.injects.clone(), o.inject_ons.clone()), (vec!["a\n".to_string(), "b".to_string()], vec!["login:".to_string()]));
+    let mut m = esp32c3::machine([0; 6], 4 << 20);
+    m.add_injections(&inject_plan(&o));
+    use esp_soc::ScriptAction::{Uart, WaitUart0};
+    let ev: Vec<_> = m.script.events.iter().map(|e| format!("{:?}", e.1)).collect();
+    // the first --inject pairs with the only --inject-on; the second has no trigger and goes in at the start
+    assert!(matches!(&m.script.events[..], [(0, Uart(0, b)), (0, WaitUart0(t, u64::MAX, 0)), (0, Uart(0, a))] if t == "login:" && a == "a\n" && b == "b"), "{ev:?}");
 }

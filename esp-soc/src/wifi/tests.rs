@@ -1034,3 +1034,916 @@ fn station_link_counts_relayed_frames_a_leaving_station_drops() {
     assert_eq!((link.relay_lost(), link.tx_dropped()), (1, 0));
     assert!(link.report().contains("1 relayed frames lost as the station had left"), "{}", link.report());
 }
+
+// ------------------------------------------------------------------ keep-alive and lease renewal
+/// The guest's side for the keep-alive and lease tests: `VirtualAp` as its access point and
+/// `VirtualNet`'s DHCP server behind it.
+struct Guest { ap: VirtualAp, net: crate::net::VirtualNet }
+
+impl Guest {
+    fn new() -> Self { Guest { ap: VirtualAp::new(config(), false), net: crate::net::VirtualNet::new(false) } }
+
+    /// Run the station against the guest from `from_us` to `to_us` in 1 ms steps. `ap_edit` may
+    /// change each frame the access point sends; `reply` may rewrite or drop each Ethernet frame
+    /// the network sends the station. Returns what the station sent, with when.
+    fn run(&mut self, sta: &mut sta::VirtualSta, from_us: u64, to_us: u64, ap_edit: &dyn Fn(&mut Vec<u8>),
+           reply: &mut dyn FnMut(Vec<u8>) -> Option<Vec<u8>>) -> Vec<(u64, Vec<u8>)> {
+        let mut sent = Vec::new();
+        for now in (from_us..to_us).step_by(1_000) {
+            for a in self.ap.step(now) {
+                let mut f = a.frame;
+                ap_edit(&mut f);
+                if let Some(eth) = sta.on_ap_tx(&with_fcs_slot(f), now) { sta.host_rx(&eth, now); }
+            }
+            for a in sta.step(now) {
+                sent.push((now, a.frame.clone()));
+                // a protected frame's CCMP header off: the payload behind it is in the clear
+                let clear = |d: Vec<u8>| if d.len() >= 32 && d[1] & 0x40 != 0 { [&d[..24], &d[32..]].concat() } else { d };
+                let Some(eth) = self.ap.on_station_tx(&with_fcs_slot(a.frame), now).and_then(|d| data_to_eth(&clear(d))) else { continue };
+                self.net.sta_mac = Some(sta.cfg.mac);   // Jumperly patch J14: an Option here
+                for r in self.net.handle(&eth, now) {
+                    let Some(r) = reply(r) else { continue };
+                    if let Some(f) = self.ap.data_from_ds(&r) { self.ap.queue.push(AirFrame { at_us: now, frame: f }); }
+                }
+            }
+        }
+        sent
+    }
+
+    /// Join with an open network and take the lease, with `reply` applied as in `run`: the time
+    /// the station has the lease, and what it sent.
+    fn lease(&mut self, sta: &mut sta::VirtualSta, reply: &mut dyn FnMut(Vec<u8>) -> Option<Vec<u8>>) -> u64 {
+        for t in (0..2_000_000).step_by(1_000) {
+            self.run(sta, t, t + 1_000, &|_| {}, reply);
+            if sta.lease.is_some() { return t + 1_000; }
+        }
+        panic!("no lease: {}", sta.report())
+    }
+}
+
+fn no_edit(r: Vec<u8>) -> Option<Vec<u8>> { Some(r) }
+
+/// A null data frame to the DS: frame control 0x0148.
+fn is_null(f: &[u8]) -> bool { f.len() >= 24 && f[..2] == [0x48, 0x01] }
+
+/// What a DHCP message from the station says: the Ethernet and IP destinations, the IP source,
+/// the broadcast flag, `ciaddr`, the message type and the options it carries.
+#[derive(Debug)]
+struct DhcpOut { eth_dst: [u8; 6], ip_src: [u8; 4], ip_dst: [u8; 4], broadcast: bool, ciaddr: [u8; 4], kind: u8, options: Vec<u8> }
+
+fn dhcp_out(f: &[u8]) -> Option<DhcpOut> {
+    // an open network's data frame to the DS: the header, LLC/SNAP, IPv4, UDP, BOOTP
+    if f.len() < 24 + 8 + 28 + 240 || f[..2] != [0x08, 0x01] || f[30..32] != [0x08, 0x00] { return None; }
+    let (ip, m) = (&f[32..], &f[60..]);
+    if ip[9] != 17 || ip[22..24] != [0, 67] { return None; }
+    let (mut kind, mut options, mut i) = (0, Vec::new(), 240);
+    while i + 1 < m.len() && m[i] != 255 {
+        if m[i] == 53 { kind = m[i + 2]; }
+        options.push(m[i]);
+        i += 2 + m[i + 1] as usize;
+    }
+    let a = |s: &[u8]| -> [u8; 4] { s[..4].try_into().unwrap() };
+    Some(DhcpOut { eth_dst: f[16..22].try_into().unwrap(), ip_src: a(&ip[12..]), ip_dst: a(&ip[16..]), broadcast: m[10] & 0x80 != 0,
+                   ciaddr: a(&m[12..]), kind, options })
+}
+
+/// `VirtualNet`'s ACK with its 86400 s lease (option 51) given as `lease_s`, and options 58 and 59
+/// added when given; other frames as they are.
+fn ack_with(lease_s: u32, t1_t2: Option<(u32, u32)>) -> impl FnMut(Vec<u8>) -> Option<Vec<u8>> {
+    move |mut r: Vec<u8>| {
+        let Some(i) = r.windows(6).position(|w| w == [51, 4, 0, 1, 0x51, 0x80]) else { return Some(r) };
+        r[i + 2..i + 6].copy_from_slice(&lease_s.to_be_bytes());
+        if let Some((t1, t2)) = t1_t2 {
+            let extra = [&[58, 4][..], &t1.to_be_bytes(), &[59, 4], &t2.to_be_bytes()].concat();
+            r.splice(i + 6..i + 6, extra);
+            // the IP total length and UDP length grow by the 12 bytes; IPv4's checksum is not checked
+            for at in [16, 38] { let n = u16::from_be_bytes([r[at], r[at + 1]]) + 12; r[at..at + 2].copy_from_slice(&n.to_be_bytes()); }
+        }
+        Some(r)
+    }
+}
+
+#[test]
+fn station_sends_no_keepalive_before_it_has_joined() {
+    // the wrong passphrase: beacons, authentication, association and handshakes, never joined
+    let (mut sta, mut g) = (station("ssid=esp32sim,psk=not-the-pass"), Guest::new());
+    g.ap = VirtualAp::new(ApConfig { psk: Some("esp32sim-pass".into()), ..config() }, false);
+    let sent = g.run(&mut sta, 0, 30_000_000, &|_| {}, &mut no_edit);
+    assert!(sta.attempts >= 5 && sta.stats.0 == 0, "{}", sta.report());
+    assert!(!sent.iter().any(|(_, f)| is_null(f)), "a keep-alive before the join");
+    assert_eq!(sta.keepalives, 0);
+    // nothing on the air: the station sends nothing at all, and is idle throughout
+    let mut sta = station("ssid=esp32sim");
+    for t in (0..30_000_000).step_by(1_000) { assert!(sta.idle_at(t) && sta.step(t).is_empty(), "at {t}"); }
+    // a station that left an access point which then went silent
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let leased = g.lease(&mut sta, &mut no_edit);
+    let mut deauth = g.ap.beacon_like(12, &sta.cfg.mac, 0)[..24].to_vec();
+    deauth.extend_from_slice(&3u16.to_le_bytes());
+    sta.on_ap_tx(&with_fcs_slot(deauth), leased);
+    for t in (leased..leased + 30_000_000).step_by(1_000) { assert!(sta.step(t).is_empty(), "at {t}"); }
+    assert_eq!((sta.state, sta.keepalives), (sta::StaLink::Listening, 0));
+}
+
+#[test]
+fn a_joined_station_sends_a_keepalive_after_the_interval_with_nothing_else_sent() {
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let leased = g.lease(&mut sta, &mut no_edit);
+    let sent = g.run(&mut sta, leased, leased + 10_000_000, &|_| {}, &mut no_edit);
+    // the REQUEST went out just before the lease; nothing then until the keep-alive, 8 s after it
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let (due, null) = &sent[0];
+    assert!(is_null(null), "{null:02x?}");
+    assert_eq!((&null[4..10], &null[10..16], &null[16..22], null.len()), (&config().bssid[..], &sta.cfg.mac[..], &config().bssid[..], 24));
+    assert!(*due > leased + 7_000_000 && *due <= leased + 8_000_000, "the keep-alive at {due}, the lease at {leased}");
+    assert!(sta.report().contains(", 1 keep-alives"), "{}", sta.report());
+    // the next one 8 s after it, as nothing else went out
+    let sent = g.run(&mut sta, due + 1_000, due + 9_000_000, &|_| {}, &mut no_edit);
+    assert_eq!(sent.iter().map(|(t, f)| (*t - due, is_null(f))).collect::<Vec<_>>(), [(8_000_000, true)]);
+}
+
+#[test]
+fn idle_at_is_false_exactly_when_a_keepalive_is_due() {
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let leased = g.lease(&mut sta, &mut no_edit);
+    let at = g.run(&mut sta, leased, leased + 9_000_000, &|_| {}, &mut no_edit)[0].0;
+    // the same run again, stopped 1 ms before the 1-ms step that sent it
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let leased = g.lease(&mut sta, &mut no_edit);
+    assert!(g.run(&mut sta, leased, at - 1_000, &|_| {}, &mut no_edit).is_empty());
+    let due = (at - 1_000..=at).find(|&t| !sta.idle_at(t)).expect("idle_at true through the step that sent it");
+    assert!(sta.step(due - 1).is_empty() && sta.keepalives == 0, "idle just before");
+    let f = sta.step(due);
+    assert!(f.len() == 1 && is_null(&f[0].frame) && sta.keepalives == 1, "{} frames", f.len());
+    assert!(sta.idle_at(due), "and idle again once sent");
+}
+
+#[test]
+fn a_station_whose_relay_carries_frames_sends_no_keepalive() {
+    let mut link = StationLink::default();
+    link.set_relay(true);
+    link.attach_station(station("ssid=esp32sim")).unwrap();
+    let mut ap = VirtualAp::new(config(), false);
+    let mac = link.station().unwrap().cfg.mac;
+    let eth = [vec![0xff; 6], mac.to_vec(), vec![0x08, 0x06], vec![0; 28]].concat();
+    let mut nulls = Vec::new();
+    for now in (0..60_000_000u64).step_by(1_000) {
+        for a in ap.step(now) { link.station_tx(&with_fcs_slot(a.frame), now); }
+        // the host program sends every 5 s for 30 s, then stops
+        if now < 30_000_000 && now % 5_000_000 == 0 && link.station().unwrap().state == sta::StaLink::Joined { link.receive_relay_frame(&eth).unwrap(); }
+        if let Some(f) = link.next_rx(now, false) {
+            if is_null(&f) { nulls.push(now); }
+            ap.on_station_tx(&with_fcs_slot(f), now);
+        }
+        link.take_relay_frames();
+    }
+    // the relay's last frame at 25 s: keep-alives at 33, 41, 49 and 57 s, none while it talked
+    assert_eq!(nulls, [33_000_000, 41_000_000, 49_000_000, 57_000_000]);
+    assert!(link.report().contains(", 4 keep-alives"), "{}", link.report());
+}
+
+/// A BSS Max Idle Period element (ID 90) of `period` units of 1000 TU, appended to the access
+/// point's association response.
+fn max_idle(period: u16, options: u8) -> impl Fn(&mut Vec<u8>) {
+    move |f: &mut Vec<u8>| if f[0] == 0x10 { f.extend_from_slice(&[90, 3]); f.extend_from_slice(&period.to_le_bytes()); f.push(options); }
+}
+
+#[test]
+fn a_bss_max_idle_period_shortens_the_keepalive_interval() {
+    // 4 units: 4.096 s, so a keep-alive every 2.048 s
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let sent = g.run(&mut sta, 0, 12_000_000, &max_idle(4, 0), &mut no_edit);
+    let nulls: Vec<u64> = sent.iter().filter(|(_, f)| is_null(f)).map(|(t, _)| *t).collect();
+    assert!(nulls.len() >= 4, "{nulls:?}");
+    assert!(nulls.windows(2).all(|w| w[1] - w[0] == 2_048_000), "{nulls:?}");
+    // a long period leaves the station's own interval: the access point may also have a shorter
+    // inactive time of its own
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let sent = g.run(&mut sta, 0, 20_000_000, &max_idle(100, 0), &mut no_edit);
+    let nulls: Vec<u64> = sent.iter().filter(|(_, f)| is_null(f)).map(|(t, _)| *t).collect();
+    assert!(nulls.windows(2).all(|w| w[1] - w[0] == 8_000_000) && !nulls.is_empty(), "{nulls:?}");
+}
+
+#[test]
+fn the_keepalive_timer_starts_again_after_leaving_and_joining() {
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let leased = g.lease(&mut sta, &mut no_edit);
+    // 5 s in, the access point deauthenticates the station, which listens and joins again
+    g.run(&mut sta, leased, leased + 5_000_000, &|_| {}, &mut no_edit);
+    let mut deauth = g.ap.beacon_like(12, &sta.cfg.mac, 0)[..24].to_vec();
+    deauth.extend_from_slice(&3u16.to_le_bytes());
+    sta.on_ap_tx(&with_fcs_slot(deauth), leased + 5_000_000);
+    assert_eq!(sta.state, sta::StaLink::Listening);
+    let sent = g.run(&mut sta, leased + 5_000_000, leased + 20_000_000, &|_| {}, &mut no_edit);
+    assert_eq!((sta.stats.0, sta.state), (2, sta::StaLink::Joined), "joined again: {}", sta.report());
+    let last = sent.iter().filter(|(_, f)| !is_null(f)).map(|(t, _)| *t).max().unwrap();
+    let nulls: Vec<u64> = sent.iter().filter(|(_, f)| is_null(f)).map(|(t, _)| *t).collect();
+    // none at the first join's 8 s, none while listening: the first one 8 s after the second
+    // join's last frame (which went out up to 1 ms before the step that sent it)
+    assert!(!nulls.is_empty() && nulls[0] > last + 7_999_000 && nulls[0] <= last + 8_000_000, "{nulls:?}, the last frame at {last}");
+    assert!(nulls.windows(2).all(|w| w[1] - w[0] == 8_000_000), "{nulls:?}");
+}
+
+/// The DHCP messages among what the station sent, with when, relative to `since`.
+fn dhcp_sent(sent: &[(u64, Vec<u8>)], since: u64) -> Vec<(u64, DhcpOut)> {
+    sent.iter().filter_map(|(t, f)| dhcp_out(f).map(|d| (t - since, d))).collect()
+}
+
+/// Every ACK dropped, as a server that does not answer.
+fn no_ack(r: Vec<u8>) -> Option<Vec<u8>> { if r.windows(3).any(|w| w == [53, 1, 5]) { None } else { Some(r) } }
+
+/// An ARP request for `ip` from the gateway, as the network would send it.
+fn arp_for(ip: [u8; 4]) -> Vec<u8> {
+    let gw = crate::net::VirtualNet::new(false).gw_mac;
+    [&[0xff; 6][..], &gw, &[0x08, 0x06], &[0, 1, 8, 0, 6, 4, 0, 1], &gw, &[10, 0, 2, 2], &[0; 6], &ip].concat()
+}
+
+#[test]
+fn the_lease_renews_at_t1_unicast_and_rebinds_at_t2_broadcast() {
+    // options 58 and 59: T1 20 s, T2 40 s of a 100 s lease; then the server stops answering
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let leased = g.lease(&mut sta, &mut ack_with(100, Some((20, 40))));
+    let sent = g.run(&mut sta, leased, leased + 60_000_000, &|_| {}, &mut no_ack);
+    let d = dhcp_sent(&sent, leased);
+    assert_eq!(d.len(), 2, "{d:?}");
+    let (gw, me) = (crate::net::VirtualNet::new(false).gw_mac, [10, 0, 2, 15]);
+    // RENEWING: a REQUEST to the server, unicast, from the address held, `ciaddr` set, no 50 or 54
+    let (t, r) = &d[0];
+    assert!((19_998_000..=20_000_000).contains(t), "renewing at {t}");
+    assert_eq!((r.kind, r.eth_dst, r.ip_src, r.ip_dst, r.ciaddr, r.broadcast), (3, gw, me, [10, 0, 2, 2], me, false));
+    assert!(!r.options.contains(&50) && !r.options.contains(&54), "{:?}", r.options);
+    // REBINDING: the same REQUEST to every server; no retransmission between, as the 60 s minimum is past T2
+    let (t, r) = &d[1];
+    assert!((39_998_000..=40_000_000).contains(t), "rebinding at {t}");
+    assert_eq!((r.kind, r.eth_dst, r.ip_src, r.ip_dst, r.ciaddr, r.broadcast), (3, [0xff; 6], me, [255; 4], me, false));
+    assert!(!r.options.contains(&50) && !r.options.contains(&54), "{:?}", r.options);
+    assert_eq!(sta.lease, Some(me), "still held until its end");
+}
+
+#[test]
+fn without_options_58_and_59_t1_and_t2_are_half_and_seven_eighths_of_the_lease() {
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let leased = g.lease(&mut sta, &mut ack_with(80, None));
+    let sent = g.run(&mut sta, leased, leased + 79_000_000, &|_| {}, &mut no_ack);
+    let at: Vec<(u64, bool)> = dhcp_sent(&sent, leased).iter().map(|(t, r)| (t.div_ceil(1_000_000), r.eth_dst == [0xff; 6])).collect();
+    assert_eq!(at, [(40, false), (70, true)], "renewing at T1 = 40 s, rebinding at T2 = 70 s");
+}
+
+#[test]
+fn an_ack_while_renewing_binds_again_with_its_new_times() {
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let leased = g.lease(&mut sta, &mut ack_with(100, Some((20, 40))));
+    let sent = g.run(&mut sta, leased, leased + 50_000_000, &|_| {}, &mut ack_with(100, Some((20, 40))));
+    let at: Vec<u64> = dhcp_sent(&sent, leased).iter().map(|(t, r)| { assert_eq!(r.eth_dst, crate::net::VirtualNet::new(false).gw_mac); *t }).collect();
+    // each ACK starts T1 again from its REQUEST: the second renewal 20 s after the first one, in
+    // the 1 ms step after; counted from the ACK, it would be a round trip later
+    assert!(at.len() == 2 && at[0] <= 20_000_000 && (20_000_000..20_002_000).contains(&(at[1] - at[0])), "{at:?}");
+    assert_eq!((sta.lease, sta.renewals), (Some([10, 0, 2, 15]), 2));
+    assert!(sta.report().contains(", 2 lease renewals"), "{}", sta.report());
+}
+
+/// When the station sent each DHCP REQUEST since the last `take_sent`, to the microsecond.
+fn requests_sent(sta: &mut sta::VirtualSta) -> Vec<u64> {
+    sta.take_sent().into_iter().filter(|(_, e)| e.windows(3).any(|w| w == [53, 1, 3])).map(|(t, _)| t).collect()
+}
+
+#[test]
+fn the_lease_counts_from_the_first_request_not_from_the_ack() {
+    // RFC 2131 4.4.1 and 4.4.5: T1, T2 and the end count from when the original REQUEST was sent.
+    // A 100 s lease, so T1 50 s and T2 87.5 s after it, whenever the ACK comes
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let times = |at: u64| (at + 50_000_000, at + 87_500_000, at + 100_000_000);
+    let mut lease_100 = ack_with(100, None);
+    // the first lease: every ACK held back for 1.5 s, so the REQUEST goes again after 1 s with the
+    // same xid; the last ACK, to the retransmission, still counts from the first
+    let mut held = Vec::new();
+    g.run(&mut sta, 0, 1_500_000, &|_| {}, &mut |r| { let r = lease_100(r)?; if r.windows(3).any(|w| w == [53, 1, 5]) { held.push(r); None } else { Some(r) } });
+    let sent = requests_sent(&mut sta);
+    assert!(sta.lease.is_none() && sent.len() == 2 && sent[1] - sent[0] == 1_000_000 && held.len() == 2, "{sent:?}, {} ACKs", held.len());
+    let f = g.ap.data_from_ds(&held[1]).unwrap();
+    g.ap.queue.push(AirFrame { at_us: 1_500_000, frame: f });
+    g.run(&mut sta, 1_500_000, 1_502_000, &|_| {}, &mut no_edit);
+    assert_eq!((sta.lease, sta.lease_times()), (Some([10, 0, 2, 15]), times(sent[0])));
+    // the renewal at T1: its ACK held back 300 ms
+    let mut held = Vec::new();
+    let t1 = times(sent[0]).0;
+    g.run(&mut sta, 1_502_000, t1 + 2_000, &|_| {}, &mut |r| { let r = lease_100(r)?; if r.windows(3).any(|w| w == [53, 1, 5]) { held.push(r); None } else { Some(r) } });
+    let renewal = requests_sent(&mut sta);
+    assert!(renewal.len() == 1 && (t1..t1 + 2_000).contains(&renewal[0]) && held.len() == 1, "{renewal:?}, {} ACKs", held.len());
+    let f = g.ap.data_from_ds(&held[0]).unwrap();
+    g.ap.queue.push(AirFrame { at_us: t1 + 300_000, frame: f });
+    g.run(&mut sta, t1 + 2_000, t1 + 302_000, &|_| {}, &mut no_edit);
+    assert_eq!((sta.renewals, sta.lease_times()), (1, times(renewal[0])));
+}
+
+#[test]
+fn a_rebinding_ack_counts_from_its_own_request_and_a_late_renewing_ack_is_discarded() {
+    // 100 s with T1 20 s and T2 40 s. Every ACK withheld: the renewal at T1 and the rebinding at
+    // T2 go unanswered, each in an exchange with an xid of its own (RFC 2131 4.4.5)
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let leased = g.lease(&mut sta, &mut ack_with(100, Some((20, 40))));
+    sta.take_sent();
+    let mut held = Vec::new();
+    g.run(&mut sta, leased, leased + 41_000_000, &|_| {}, &mut |r| if r.windows(3).any(|w| w == [53, 1, 5]) { held.push(r); None } else { Some(r) });
+    let sent = requests_sent(&mut sta);
+    assert!(sent.len() == 2 && held.len() == 2, "{sent:?}, {} ACKs", held.len());
+    let before = sta.lease_times();
+    let deliver = |g: &mut Guest, sta: &mut sta::VirtualSta, ack: Vec<u8>, at: u64| {
+        let f = g.ap.data_from_ds(&ack).unwrap();
+        g.ap.queue.push(AirFrame { at_us: at, frame: f });
+        g.run(sta, at, at + 2_000, &|_| {}, &mut no_edit);
+    };
+    // the renewing REQUEST's ACK, late: its xid is the renewal's, so the rebinding station drops it
+    let t = leased + 41_000_000;
+    deliver(&mut g, &mut sta, ack_with(100, Some((20, 40)))(held[0].clone()).unwrap(), t);
+    assert_eq!((sta.renewals, sta.lease_times()), (0, before), "a late renewing ACK taken");
+    // the rebinding REQUEST's ACK, shortening the lease to 10 s: it counts from the rebinding
+    // REQUEST, so the lease is held to 50 s; counted from T1 it would have ended at 30 s, before it came
+    deliver(&mut g, &mut sta, ack_with(10, None)(held[1].clone()).unwrap(), t + 2_000);
+    let r = sent[1];
+    assert_eq!((sta.lease, sta.renewals, sta.lease_times()), (Some([10, 0, 2, 15]), 1, (r + 5_000_000, r + 8_750_000, r + 10_000_000)));
+    assert!(requests_sent(&mut sta).is_empty(), "no DHCP after the ACK");
+}
+
+#[test]
+fn a_reboot_keeps_the_keepalive_and_renewal_counts() {
+    // 30 s with T1 at 20 s: keep-alives in the silences, one renewal. The guest reboots: the
+    // station joins again from nothing, and the end-of-run line still counts the whole run
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    g.run(&mut sta, 0, 30_000_000, &|_| {}, &mut ack_with(100, Some((20, 40))));
+    let (keepalives, renewals) = (sta.keepalives, sta.renewals);
+    assert!(keepalives > 0 && renewals == 1, "{}", sta.report());
+    sta.restart();
+    assert_eq!((sta.state, sta.lease, sta.keepalives, sta.renewals), (sta::StaLink::Listening, None, keepalives, renewals));
+    let report = sta.report();
+    assert!(report.contains(&format!(", {keepalives} keep-alives")) && report.contains(", 1 lease renewals"), "{report}");
+}
+
+#[test]
+fn a_nak_while_renewing_gives_the_address_up_and_starts_again_with_discover() {
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let leased = g.lease(&mut sta, &mut ack_with(100, Some((20, 40))));
+    let (mut nak_once, mut lease_100) = (true, ack_with(100, Some((20, 40))));
+    let mut nak = |r: Vec<u8>| {
+        let mut r = lease_100(r)?;
+        if let Some(i) = r.windows(3).position(|w| w == [53, 1, 5]).filter(|_| nak_once) { r[i + 2] = 6; nak_once = false; }
+        Some(r)
+    };
+    sta.take_sent();
+    let sent = g.run(&mut sta, leased, leased + 21_000_000, &|_| {}, &mut nak);
+    let kinds: Vec<(u8, bool)> = dhcp_sent(&sent, leased).iter().map(|(_, r)| (r.kind, r.ciaddr == [0; 4])).collect();
+    // the renewal, then DISCOVER and REQUEST from nothing, and the address leased again
+    assert_eq!(kinds, [(3, false), (1, true), (3, true)]);
+    assert_eq!((sta.lease, sta.renewals), (Some([10, 0, 2, 15]), 0));
+    // the DISCOVER ended the refused exchange: the new lease counts from its own REQUEST, not the renewal's
+    let requests = requests_sent(&mut sta);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(sta.lease_times().0, requests[1] + 20_000_000, "{requests:?}");
+}
+
+#[test]
+fn at_the_leases_end_arp_stops_answering_and_the_station_discovers_again() {
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let leased = g.lease(&mut sta, &mut ack_with(100, Some((20, 40))));
+    g.run(&mut sta, leased, leased + 99_000_000, &|_| {}, &mut no_ack);
+    // still held: ARP answers
+    sta.take_sent();
+    sta.host_rx(&arp_for([10, 0, 2, 15]), leased + 99_000_000);
+    assert_eq!(sta.take_sent().len(), 1, "an ARP reply before the end");
+    sta.step(leased + 99_001_000);
+    // to half a second past the end, before the DISCOVER's retransmission 1 s after it
+    let sent = g.run(&mut sta, leased + 99_002_000, leased + 100_500_000, &|_| {}, &mut |_| None);
+    let d = dhcp_sent(&sent, leased);
+    assert_eq!(d.iter().map(|(t, r)| (t.div_ceil(1_000_000), r.kind, r.ciaddr)).collect::<Vec<_>>(), [(100, 1, [0; 4])], "DISCOVER at the end");
+    assert_eq!(sta.lease, None);
+    sta.take_sent();
+    sta.host_rx(&arp_for([10, 0, 2, 15]), leased + 101_000_000);
+    assert!(!sta.take_sent().iter().any(|(_, e)| e[12..14] == [0x08, 0x06]), "no ARP reply for the address given up");
+    assert!(sta.report().contains("lease none"), "{}", sta.report());
+}
+
+#[test]
+fn a_lease_without_a_lease_time_is_never_renewed() {
+    // option 51 taken out (its six bytes as padding), and 0xffffffff, the infinite lease
+    for lease in [None, Some(u32::MAX)] {
+        let edit = move |mut r: Vec<u8>| {
+            if let Some(i) = r.windows(6).position(|w| w == [51, 4, 0, 1, 0x51, 0x80]) {
+                match lease { Some(l) => r[i + 2..i + 6].copy_from_slice(&l.to_be_bytes()), None => r[i..i + 6].fill(0) }
+            }
+            Some(r)
+        };
+        let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+        let mut edit = edit;
+        let leased = g.lease(&mut sta, &mut edit);
+        let sent = g.run(&mut sta, leased, leased + 200_000_000, &|_| {}, &mut edit);
+        assert!(dhcp_sent(&sent, leased).is_empty(), "{lease:?}");
+        assert_eq!(sta.lease, Some([10, 0, 2, 15]));
+    }
+}
+
+#[test]
+fn where_the_access_point_requires_protected_keepalives_the_station_sends_protected_data() {
+    // WPA2, period 4 with "protected keep-alive required"; no host on the station, so nothing but
+    // keep-alives once joined
+    for (options, protected) in [(1, true), (0, false)] {
+        let (mut sta, mut g) = (station("ssid=esp32sim,psk=esp32sim-pass"), Guest::new());
+        g.ap = VirtualAp::new(ApConfig { psk: Some("esp32sim-pass".into()), ..config() }, false);
+        sta.host = false;
+        let sent = g.run(&mut sta, 0, 10_000_000, &max_idle(4, options), &mut no_edit);
+        assert_eq!(sta.state, sta::StaLink::Joined, "{}", sta.report());
+        let (eapol_out, rest): (Vec<_>, Vec<_>) = sent.iter().filter(|(_, f)| f[0] & 0x0c == 0x08).partition(|(_, f)| f.windows(2).any(|w| w == [0x88, 0x8e]));
+        assert_eq!(eapol_out.len(), 2, "messages 2 and 4");
+        assert!(rest.len() >= 3 && rest.windows(2).all(|w| w[1].0 - w[0].0 == 2_048_000), "{:?}", rest.iter().map(|r| r.0).collect::<Vec<_>>());
+        for (_, f) in &rest {
+            if protected {
+                // data, to-DS, protected; the CCMP header, LLC/SNAP for IPv4, no payload, the MIC
+                assert_eq!((&f[..2], f.len(), &f[32..38], &f[38..40]), (&[0x08, 0x41][..], 24 + 8 + 8 + 8, &[0xaa, 0xaa, 3, 0, 0, 0][..], &[0x08, 0x00][..]));
+            } else { assert!(is_null(f), "{f:02x?}"); }
+        }
+        assert_eq!(sta.keepalives as usize, rest.len());
+    }
+}
+
+#[test]
+fn a_protected_keepalive_is_not_captured_and_an_open_network_gets_null_frames() {
+    // WPA2 with protected keep-alives, the station the host: a lease, then keep-alives that are
+    // protected data frames and stay out of the capture, which holds what the guest's network sees
+    let (mut sta, mut g) = (station("ssid=esp32sim,psk=esp32sim-pass"), Guest::new());
+    g.ap = VirtualAp::new(ApConfig { psk: Some("esp32sim-pass".into()), ..config() }, false);
+    let mut t = 0;
+    while sta.lease.is_none() { g.run(&mut sta, t, t + 1_000, &max_idle(4, 1), &mut no_edit); t += 1_000; assert!(t < 3_000_000, "{}", sta.report()); }
+    sta.take_sent();
+    let sent = g.run(&mut sta, t, t + 10_000_000, &max_idle(4, 1), &mut no_edit);
+    assert!(sent.len() >= 4 && sent.iter().all(|(_, f)| f[..2] == [0x08, 0x41]), "protected data frames only");
+    assert!(sta.take_sent().is_empty(), "keep-alives in the capture");
+    // an open network has no key to protect one with: null frames
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    sta.host = false;
+    let sent = g.run(&mut sta, 0, 10_000_000, &max_idle(4, 1), &mut no_edit);
+    let after_join: Vec<_> = sent.iter().filter(|(_, f)| f[0] & 0x0c == 0x08).collect();
+    assert!(after_join.len() >= 4 && after_join.iter().all(|(_, f)| is_null(f)), "{:?}", after_join.iter().map(|(_, f)| &f[..2]).collect::<Vec<_>>());
+}
+
+#[test]
+fn with_the_relay_switched_on_the_station_gives_up_its_own_dhcp() {
+    // a lease with T1 at 20 s, then the station stops being the host
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let leased = g.lease(&mut sta, &mut ack_with(100, Some((20, 40))));
+    sta.set_host(false);
+    assert_eq!(sta.lease, None);
+    let sent = g.run(&mut sta, leased, leased + 200_000_000, &|_| {}, &mut ack_with(100, Some((20, 40))));
+    assert!(dhcp_sent(&sent, leased).is_empty(), "DHCP under the host program's MAC");
+    assert_eq!(sta.state, sta::StaLink::Joined, "still carrying the relay");
+    // the relay off again: the station is the host once more and takes a lease
+    sta.set_host(true);
+    g.run(&mut sta, leased + 200_000_000, leased + 201_000_000, &|_| {}, &mut no_edit);
+    assert_eq!(sta.lease, Some([10, 0, 2, 15]));
+    // and through `StationLink`, as the relay is switched
+    let mut link = StationLink::default();
+    link.attach_station(station("ssid=esp32sim")).unwrap();
+    let (mut ap, mut net) = (VirtualAp::new(config(), false), crate::net::VirtualNet::new(false));
+    for now in (0..1_000_000).step_by(100) {
+        for a in ap.step(now) { link.station_tx(&with_fcs_slot(a.frame), now); }
+        let Some(f) = link.next_rx(now, false) else { continue };
+        let Some(eth) = ap.on_station_tx(&with_fcs_slot(f), now).and_then(|d| data_to_eth(&d)) else { continue };
+        net.sta_mac = Some(link.station().unwrap().cfg.mac);   // Jumperly patch J14: an Option here
+        for reply in net.handle(&eth, now) { if let Some(f) = ap.data_from_ds(&reply) { ap.queue.push(AirFrame { at_us: now, frame: f }); } }
+    }
+    assert!(link.station().unwrap().lease.is_some());
+    link.set_relay(true);
+    assert_eq!(link.station().unwrap().lease, None);
+}
+
+#[test]
+fn a_lease_of_0_s_is_taken_as_1_s() {
+    // a server that leases for 0 s: the station renews twice a second, not in every round
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let leased = g.lease(&mut sta, &mut ack_with(0, None));
+    let sent = g.run(&mut sta, leased, leased + 10_000_000, &|_| {}, &mut ack_with(0, None));
+    let n = dhcp_sent(&sent, leased).len();
+    assert!((18..=22).contains(&n), "{n} DHCP messages in 10 s");
+    assert_eq!(sta.lease, Some([10, 0, 2, 15]));
+}
+
+#[test]
+fn a_t1_or_t2_of_0_s_is_taken_as_1_s() {
+    // options 58 and 59 of 0 s with a 100 s lease: one renewal a second, not one in every round
+    for (t1, t2) in [(0, 50), (0, 0), (100, 0)] {
+        let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+        let leased = g.lease(&mut sta, &mut ack_with(100, Some((t1, t2))));
+        let sent = g.run(&mut sta, leased, leased + 10_000_000, &|_| {}, &mut ack_with(100, Some((t1, t2))));
+        let n = dhcp_sent(&sent, leased).len();
+        assert!((9..=11).contains(&n), "T1 {t1}, T2 {t2}: {n} DHCP messages in 10 s");
+        assert_eq!(sta.lease, Some([10, 0, 2, 15]));
+    }
+}
+
+#[test]
+fn a_renewal_without_an_answer_is_sent_again_after_half_the_time_left_at_least_60_s() {
+    // ESP-IDF's default lease, 7200 s: T1 3600 s, T2 6300 s. The server stops answering. Time goes
+    // on in 1 s steps with a beacon each, which `idle_at` makes exact for the station
+    let (mut sta, mut g) = (station("ssid=esp32sim"), Guest::new());
+    let leased = g.lease(&mut sta, &mut ack_with(7200, None));
+    let mut at = Vec::new();
+    for s in 1..=7300u64 {
+        let now = leased + s * 1_000_000;
+        sta.on_ap_tx(&with_fcs_slot(g.ap.beacon_like(8, &[0xff; 6], now)), now);
+        for a in sta.step(now) { if let Some(d) = dhcp_out(&a.frame) { at.push((s, d.kind, d.eth_dst == [0xff; 6])); } }
+    }
+    // renewing: 3600, then half of what is left to T2, at least 60 s (4950, 5625, 5962.5, 6131.25,
+    // 6215.6, 6275.6); rebinding at T2, 6300, then half of what is left to the end (6750, 6975,
+    // 7087.5, 7147.5); DISCOVER at the end, 7200. Each goes out 200 us after its time, so in the
+    // 1 s step after it
+    let renewing: Vec<u64> = at.iter().filter(|a| a.1 == 3 && !a.2).map(|a| a.0).collect();
+    let rebinding: Vec<u64> = at.iter().filter(|a| a.1 == 3 && a.2).map(|a| a.0).collect();
+    assert_eq!(renewing, [3601, 4951, 5626, 5964, 6133, 6217, 6277]);
+    assert_eq!(rebinding, [6301, 6751, 6976, 7089, 7149]);
+    assert_eq!(at.iter().find(|a| a.1 == 1).map(|a| a.0), Some(7201));
+    assert_eq!(sta.lease, None);
+}
+
+// ------------------------------------------------------- `--hostfwd` through the virtual station
+/// The guest's side for the forwarding tests: `VirtualAp` as its access point, `VirtualNet`'s DHCP
+/// server behind it (10.0.2.2, which leases the station 10.0.2.15), and a web server on port 80 at
+/// the server's address that answers one request with `RESPONSE` and its FIN.
+struct WebGuest { ap: VirtualAp, net: crate::net::VirtualNet, request: Vec<u8>, our_seq: u32, syns: Vec<Vec<u8>> }
+
+const RESPONSE: &[u8] = b"HTTP/1.0 200 OK\r\n\r\nfrom the guest";
+
+impl WebGuest {
+    fn new() -> Self { WebGuest { ap: VirtualAp::new(config(), false), net: crate::net::VirtualNet::new(false), request: Vec::new(), our_seq: 7000, syns: Vec::new() } }
+
+    /// `link` and the guest from `from_us` to `to_us` in 100 us steps, as a chip's bus drives the
+    /// link: the guest's frames to the station, the network step, the station's frames to the guest.
+    fn run(&mut self, link: &mut StationLink, from_us: u64, to_us: u64) {
+        for now in (from_us..to_us).step_by(100) {
+            for a in self.ap.step(now) { link.station_tx(&with_fcs_slot(a.frame), now); }
+            link.net_step(now);
+            let Some(f) = link.next_rx(now, false) else { continue };
+            let Some(eth) = self.ap.on_station_tx(&with_fcs_slot(f), now).and_then(|d| data_to_eth(&d)) else { continue };
+            let replies = if eth.len() >= 54 && eth[12..14] == [0x08, 0x00] && eth[23] == 6 { self.tcp(&eth) } else { self.net.handle(&eth, now) };
+            for r in replies { if let Some(f) = self.ap.data_from_ds(&r) { self.ap.queue.push(AirFrame { at_us: now, frame: f }); } }
+        }
+    }
+
+    /// The web server: a SYN gets a SYN-ACK, the request the response and a FIN.
+    fn tcp(&mut self, eth: &[u8]) -> Vec<Vec<u8>> {
+        // the IP total length, as the frame still ends in the FCS slot's 4 bytes
+        let (ip, seg) = (&eth[14..34], &eth[34..14 + u16::from_be_bytes([eth[16], eth[17]]) as usize]);
+        let (src, sport, seq, flags) = ([ip[12], ip[13], ip[14], ip[15]], u16::from_be_bytes([seg[0], seg[1]]), u32::from_be_bytes(seg[4..8].try_into().unwrap()), seg[13]);
+        let data = &seg[(seg[12] >> 4) as usize * 4..];
+        let reply = |flags: u8, seq: u32, ack: u32, data: &[u8], net: &crate::net::VirtualNet| {
+            let mut t = [&80u16.to_be_bytes()[..], &sport.to_be_bytes(), &seq.to_be_bytes(), &ack.to_be_bytes(), &[0x50, flags, 0x16, 0xd0, 0, 0, 0, 0], data].concat();
+            let c = crate::net::packet::transport_checksum(&net.gw_ip, &src, 6, &t);
+            t[16..18].copy_from_slice(&c.to_be_bytes());
+            crate::net::packet::ethernet(&eth[6..12].try_into().unwrap(), &net.gw_mac, 0x0800, &crate::net::packet::ip_packet(6, &net.gw_ip, &src, &t))
+        };
+        if flags & 0x02 != 0 {
+            self.syns.push(eth.to_vec());
+            return vec![reply(0x12, self.our_seq, seq.wrapping_add(1), &[], &self.net)];
+        }
+        if data.is_empty() || !self.request.is_empty() { return Vec::new(); }
+        self.request = data.to_vec();
+        vec![reply(0x19, self.our_seq + 1, seq.wrapping_add(data.len() as u32), RESPONSE, &self.net)]   // FIN, PSH, ACK
+    }
+}
+
+/// A station link with a NAT listening for `--hostfwd tcp:127.0.0.1:0-:80` to the guest's access
+/// point, and the address it bound.
+fn forwarding_link() -> (StationLink, std::net::SocketAddr) {
+    let mut link = StationLink::default();
+    link.attach_station(station("ssid=esp32sim")).unwrap();
+    let mut transport = crate::nat::StdTransport::new();
+    let bound = transport.listen(&crate::nat::HostFwdSpec::parse_to("tcp:127.0.0.1:0-:80", crate::nat::HostFwdSpec::TO_ACCESS_POINT).unwrap()).unwrap();
+    let mut nat = crate::nat::Nat::with_transport(false, Box::new(transport));
+    nat.hostfwd = 1;
+    link.set_nat(Some(nat), false).unwrap();
+    (link, bound)
+}
+
+/// A host connection made before the station joins waits for its lease, then reaches the guest's
+/// web server from the station's address: the request in, the response and the FIN out.
+#[test]
+fn hostfwd_through_the_station_reaches_the_guests_server_from_its_lease() {
+    use std::io::{Read, Write};
+    let (mut link, bound) = forwarding_link();
+    assert!(link.has_net());
+    let mut host = std::net::TcpStream::connect(bound).unwrap();
+    host.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    host.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    let mut g = WebGuest::new();
+    g.run(&mut link, 0, 1_500_000);
+    let sta = link.station().unwrap();
+    assert_eq!((sta.state, sta.lease), (sta::StaLink::Joined, Some([10, 0, 2, 15])));
+    assert_eq!(g.syns.len(), 1, "one SYN, once the station had its lease");
+    let syn = &g.syns[0];
+    assert_eq!((&syn[0..6], &syn[6..12]), (&g.net.gw_mac[..], &sta.cfg.mac[..]), "to the DHCP server's MAC, from the station's");
+    assert_eq!((&syn[26..30], &syn[30..34], &syn[36..38]), (&[10u8, 0, 2, 15][..], &g.net.gw_ip[..], &[0u8, 80][..]));
+    assert_eq!(g.request, b"GET / HTTP/1.0\r\n\r\n");
+    let mut got = Vec::new();
+    host.read_to_end(&mut got).unwrap();
+    assert_eq!(got, RESPONSE);
+    let report = link.report();
+    // the forward and nothing else: the guest's DHCP and ARP opened no flow of their own
+    assert!(report.contains("[emu] nat: 1 TCP connections (0 failed, 1 inbound, 1 hostfwd), 0 UDP flows (0 evicted, 0 send errors)"), "{report}");
+}
+
+/// The station leaving the access point ends its lease, and with it the forwarded connections:
+/// the host's is closed. A connection made while the station has no lease opens no flow; the next
+/// lease takes it.
+#[test]
+fn hostfwd_through_the_station_closes_its_connections_when_the_lease_goes() {
+    use std::io::{Read, Write};
+    let (mut link, bound) = forwarding_link();
+    let mut g = WebGuest::new();
+    g.run(&mut link, 0, 1_000_000);
+    let mut host = std::net::TcpStream::connect(bound).unwrap();
+    host.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    g.run(&mut link, 1_000_000, 1_100_000);
+    assert_eq!(g.syns.len(), 1, "the connection is through");
+    let mac = link.station().unwrap().cfg.mac;
+    let mut deauth = g.ap.beacon_like(12, &mac, 0)[..24].to_vec();
+    deauth.extend_from_slice(&3u16.to_le_bytes());
+    link.station_tx(&with_fcs_slot(deauth), 1_100_000);
+    link.net_step(1_100_100);
+    let mut buf = [0; 16];
+    match host.read(&mut buf) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        r => panic!("the host's connection should be closed: {r:?}"),
+    }
+    // the station joins again from the next beacon and takes its lease; a new connection goes through
+    g.ap = VirtualAp::new(config(), false);
+    let mut again = std::net::TcpStream::connect(bound).unwrap();
+    again.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    again.write_all(b"GET /again").unwrap();
+    g.request.clear();
+    // the station listens again 1 s after leaving: until it has a lease the connection waits
+    g.run(&mut link, 1_100_200, 1_900_000);
+    assert!(link.station().unwrap().lease.is_none());
+    assert_eq!(link.sta_nat.as_ref().unwrap().tcp_flow_counts().active, 0, "no flow without a lease");
+    g.run(&mut link, 1_900_000, 4_000_000);
+    assert_eq!(g.request, b"GET /again");
+    let mut got = Vec::new();
+    again.read_to_end(&mut got).unwrap();
+    assert_eq!(got, RESPONSE);
+}
+
+/// What the NAT sends from a poll goes into the capture at once, so a frame from the guest that
+/// comes up before the next one is received lands after it: the capture stays in time order.
+#[test]
+fn hostfwd_through_the_station_captures_the_nats_frames_in_time_order() {
+    use std::io::Write;
+    let (mut link, bound) = forwarding_link();
+    let tap = live_tap();
+    link.set_tap(tap.clone());
+    let mut g = WebGuest::new();
+    g.run(&mut link, 0, 1_000_000);
+    let mut host = std::net::TcpStream::connect(bound).unwrap();
+    g.run(&mut link, 1_000_000, 1_100_000);
+    assert_eq!(g.syns.len(), 1, "the connection is through");
+    tap.lock().unwrap().take_live();
+    // the host's bytes go out at the NAT's next poll; the guest sends the station a frame (an ARP
+    // request for its address) before anything is received
+    host.write_all(b"GET /").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    link.net_step(1_200_000);
+    let arp = g.ap.data_from_ds(&arp_for([10, 0, 2, 15])).unwrap();
+    link.station_tx(&with_fcs_slot(arp), 1_200_050);
+    let got: Vec<(u8, u64)> = tap.lock().unwrap().take_live().iter().map(|m| (m[1], u64::from_le_bytes(m[2..10].try_into().unwrap()))).collect();
+    let to_guest = crate::netcap::Dir::ToStation as u8;
+    assert_eq!(got.first(), Some(&(to_guest, 1_200_000)), "the NAT's segment first: {got:?}");
+    assert!(got.windows(2).all(|w| w[0].1 <= w[1].1), "{got:?}");
+}
+
+/// Without `--hostfwd` the station has no NAT: no network to step and no `[emu] nat:` line. A NAT
+/// survives a guest reboot, waiting for the next lease.
+#[test]
+fn the_station_has_a_network_only_with_a_nat_and_keeps_it_across_a_reboot() {
+    let mut link = StationLink::default();
+    link.attach_station(station("ssid=esp32sim")).unwrap();
+    assert!(!link.has_net());
+    let mut g = WebGuest::new();
+    g.run(&mut link, 0, 1_000_000);
+    assert!(link.station().unwrap().lease.is_some() && !link.report().contains("[emu] nat:"), "{}", link.report());
+    let (link, _) = forwarding_link();
+    let link = link.surviving_reboot();
+    assert!(link.has_net() && link.report().contains("[emu] nat:"), "{}", link.report());
+    let mut plain = StationLink::default();
+    plain.attach(Some(VirtualAp::new(config(), false)), Some(crate::net::VirtualNet::new(false)));
+    assert!(plain.has_net(), "the access point's network");
+    plain.attach(None, None);
+    assert!(!plain.has_net());
+}
+
+// ------------------------------------------------------------------ AP+STA: the guest is both
+
+/// The guest's own access point in AP+STA: open, at the classic's SoftAP address, so its BSSID is
+/// not `--wifi`'s.
+const GUEST_AP: [u8; 6] = [0x24, 0x6f, 0x28, 0x00, 0x11, 0x23];
+
+/// `--wifi`'s access point and network (`config()`) with a virtual station for the guest's own
+/// access point beside them, as `--wifi ssid=esp32sim --wifi-sta ssid=esp32sim-ap` attaches them,
+/// and the guest's web server and DHCP at `GUEST_AP` (`WebGuest`).
+fn apsta() -> (StationLink, WebGuest) {
+    let mut l = StationLink::default();
+    l.attach(Some(VirtualAp::new(config(), false)), Some(crate::net::VirtualNet::new(false)));
+    l.attach_station(station("ssid=esp32sim-ap")).unwrap();
+    let mut g = WebGuest::new();
+    g.ap = VirtualAp::new(ApConfig { ssid: "esp32sim-ap".into(), bssid: GUEST_AP, ..config() }, false);
+    (l, g)
+}
+
+/// The guest's station in `apsta_run`: the time and the frame the air brought it, if any, in; what it sends out.
+type GuestStation<'a> = dyn FnMut(u64, Option<&[u8]>) -> Vec<Vec<u8>> + 'a;
+
+/// The guest in AP+STA against `l` from `from_us` to `to_us` in 100 us steps, as a chip's bus
+/// drives the link: its access point (`g`) sends through `station_tx` and takes what the air
+/// brings for its BSSID; everything else the air brings goes to its station, which `station`
+/// plays: it gets the time and that frame, and returns what the station sends. Each delivered
+/// frame comes back with the flags `rx_match` gives it. Wherever `nothing_due` says so, the air
+/// brings nothing.
+fn apsta_run(l: &mut StationLink, g: &mut WebGuest, from_us: u64, to_us: u64, station: &mut GuestStation) -> Vec<(Vec<u8>, u32)> {
+    let mut got = Vec::new();
+    for now in (from_us..to_us).step_by(100) {
+        for a in g.ap.step(now) { l.station_tx(&with_fcs_slot(a.frame), now); }
+        l.net_step(now);
+        let quiet = l.nothing_due(now);
+        let f = l.next_rx(now, false);
+        assert!(!(quiet && f.is_some()), "nothing_due at {now} but a frame came");
+        let mut for_station = None;
+        if let Some(f) = f {
+            l.rx_delivered(0x1000);
+            got.push((f.clone(), l.rx_match(&f)));
+            if f[4..10] == GUEST_AP {
+                if let Some(eth) = g.ap.on_station_tx(&with_fcs_slot(f), now).and_then(|d| data_to_eth(&d)) {
+                    let replies = if eth.len() >= 54 && eth[12..14] == [0x08, 0x00] && eth[23] == 6 { g.tcp(&eth) } else { g.net.handle(&eth, now) };
+                    for r in replies { if let Some(f) = g.ap.data_from_ds(&r) { g.ap.queue.push(AirFrame { at_us: now, frame: f }); } }
+                }
+            } else { for_station = Some(f); }
+        }
+        for f in station(now, for_station.as_deref()) { l.station_tx(&f, now); }
+    }
+    got
+}
+
+/// The guest's station (`STA`): authentication and association with `--wifi`'s open access point,
+/// then a DHCP discover; it counts the offers it hears.
+fn guest_station(offers: &mut u32) -> impl FnMut(u64, Option<&[u8]>) -> Vec<Vec<u8>> + '_ {
+    let bssid = config().bssid;
+    move |now, f| {
+        if f.is_some_and(|f| f[0] == 0x08 && f[1] & 3 == 2 && f[4..10] == STA && f[10..16] == bssid) { *offers += 1; }
+        match now {
+            10_000 => vec![frame_to(11 << 4, bssid, &[0, 0, 1, 0, 0, 0])],
+            11_000 => vec![frame_to(0, bssid, &[1, 0, 0, 0])],
+            60_000 => vec![frame_to(0x0108, bssid, &dhcp_discover())],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Both sides of the guest at once: its station joins `--wifi`'s access point and hears its
+/// network's DHCP offer while the virtual station joins the guest's access point and takes a
+/// lease from it. Frames for the guest's access point carry bit 29 alone and every other frame,
+/// unicast to the guest's station too, bit 28 alone, as silicon flags them in AP+STA.
+#[test]
+fn ap_sta_each_side_of_the_guest_reaches_its_own_peer_with_its_own_flag() {
+    let (mut l, mut g) = apsta();
+    let mut offers = 0;
+    let got = apsta_run(&mut l, &mut g, 0, 1_500_000, &mut guest_station(&mut offers));
+    let sta = l.station().unwrap();
+    assert_eq!((sta.state, sta.lease), (sta::StaLink::Joined, Some([10, 0, 2, 15])), "{}", l.report());
+    assert_eq!(l.aps()[0].state, StaState::Associated, "the guest's station joined --wifi's access point");
+    assert!(offers >= 1, "the guest's station heard its network's DHCP offer: {}", l.report());
+    let (to_ap, to_sta): (Vec<_>, Vec<_>) = got.iter().partition(|(f, _)| f[4..10] == GUEST_AP);
+    assert!(!to_ap.is_empty() && to_ap.iter().all(|(_, m)| *m == 1 << 29), "frames to the guest's access point: bit 29 alone");
+    assert!(to_sta.iter().any(|(f, _)| f[4..10] == STA), "unicast to the guest's station came");
+    assert!(to_sta.iter().all(|(_, m)| *m == 1 << 28), "frames to the guest's station: bit 28 alone");
+    let report = l.report();
+    assert!(report.contains("frames sent by the guest's station and access point") && report.contains("state Associated") && report.contains("[emu] wifi-sta: 'esp32sim-ap' Joined"), "{report}");
+}
+
+/// A broadcast deauthentication from the guest's access point is the virtual station's: it
+/// leaves, and `--wifi`'s access point keeps the guest's station. The guest's station leaving
+/// `--wifi`'s access point leaves the virtual station joined.
+#[test]
+fn ap_sta_a_deauthentication_reaches_only_the_side_it_is_from() {
+    let (mut l, mut g) = apsta();
+    let mut offers = 0;
+    apsta_run(&mut l, &mut g, 0, 1_500_000, &mut guest_station(&mut offers));
+    assert_eq!((l.station().unwrap().state, l.aps()[0].state), (sta::StaLink::Joined, StaState::Associated));
+    let mut deauth = vec![0xc0, 0, 0, 0];
+    deauth.extend_from_slice(&[0xff; 6]); deauth.extend_from_slice(&GUEST_AP); deauth.extend_from_slice(&GUEST_AP);
+    deauth.extend_from_slice(&[0, 0, 3, 0]);
+    l.station_tx(&with_fcs_slot(deauth), 1_500_000);
+    assert_eq!((l.station().unwrap().state, l.aps()[0].state), (sta::StaLink::Listening, StaState::Associated));
+    let (mut l, mut g) = apsta();
+    apsta_run(&mut l, &mut g, 0, 1_500_000, &mut guest_station(&mut offers));
+    l.station_tx(&frame_to(0xc0, config().bssid, &[3, 0]), 1_500_000);
+    assert_eq!((l.station().unwrap().state, l.aps()[0].state), (sta::StaLink::Joined, StaState::Idle));
+}
+
+/// `--hostfwd` through the virtual station reaches the guest's web server on its access point
+/// while its station is on `--wifi`'s network, whose own polling does not hold the forward back.
+#[test]
+fn ap_sta_hostfwd_reaches_the_guests_access_point_beside_the_virtual_access_point() {
+    use std::io::{Read, Write};
+    let (mut l, mut g) = apsta();
+    let mut transport = crate::nat::StdTransport::new();
+    let bound = transport.listen(&crate::nat::HostFwdSpec::parse_to("tcp:127.0.0.1:0-:80", crate::nat::HostFwdSpec::TO_ACCESS_POINT).unwrap()).unwrap();
+    let mut nat = crate::nat::Nat::with_transport(false, Box::new(transport));
+    nat.hostfwd = 1;
+    l.set_nat(Some(nat), false).unwrap();
+    assert!(l.has_net() && l.net().is_some(), "both networks");
+    let (ap_transport, _ap_handle) = crate::nat::QueueTransport::new();
+    l.net_mut().unwrap().nat = Some(crate::nat::Nat::with_transport(false, Box::new(ap_transport)));
+    let mut host = std::net::TcpStream::connect(bound).unwrap();
+    host.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    host.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    let mut offers = 0;
+    apsta_run(&mut l, &mut g, 0, 1_500_000, &mut guest_station(&mut offers));
+    assert_eq!(g.syns.len(), 1, "one SYN, once the station had its lease");
+    assert_eq!(g.request, b"GET / HTTP/1.0\r\n\r\n");
+    let mut got = Vec::new();
+    host.read_to_end(&mut got).unwrap();
+    assert_eq!(got, RESPONSE);
+    assert_eq!(l.aps()[0].state, StaState::Associated);
+    assert!(offers >= 1);
+    // Each NAT's end-of-run line says whose it is: the virtual station's is labelled, the access
+    // points' keeps the plain label, after its network's line.
+    let report = l.report();
+    let lines: Vec<&str> = report.lines().filter(|s| s.starts_with("[emu] nat") || s.starts_with("[emu] net:")).collect();
+    assert_eq!(lines.len(), 3, "{report}");
+    assert!(lines[0].starts_with("[emu] nat (wifi-sta): 1 TCP connections (0 failed, 1 inbound, 1 hostfwd)"), "{report}");
+    assert!(lines[1].starts_with("[emu] net:") && lines[2].starts_with("[emu] nat: 0 TCP connections"), "{report}");
+}
+
+/// A reboot keeps both sides: `--wifi`'s access point and network, and the virtual station, which
+/// listens for the guest's access point again.
+#[test]
+fn ap_sta_a_reboot_keeps_both_sides() {
+    let (mut l, mut g) = apsta();
+    let mut offers = 0;
+    apsta_run(&mut l, &mut g, 0, 1_500_000, &mut guest_station(&mut offers));
+    let l = l.surviving_reboot();
+    assert!(l.ap().is_some() && l.net().is_some() && l.has_net() && l.on_air());
+    assert_eq!(l.station().unwrap().state, sta::StaLink::Listening);
+}
+
+/// Frames due on both sides at once go out one airtime gap apart, the virtual station's and the
+/// access point's, none lost; each with its own side's channel (the virtual station's, from the
+/// guest's beacons, is still its first guess here, channel 1).
+#[test]
+fn ap_sta_frames_due_on_both_sides_all_go_out_on_their_own_channels() {
+    let (mut l, _) = apsta();
+    l.ap_mut().unwrap().next_beacon_us = u64::MAX;
+    let mac = l.station().unwrap().cfg.mac;
+    let mut ap_frame = vec![0x50, 0, 0, 0]; ap_frame.extend_from_slice(&STA); ap_frame.extend_from_slice(&config().bssid); ap_frame.extend_from_slice(&config().bssid); ap_frame.extend_from_slice(&[0; 2]);
+    let mut sta_frame = vec![0xb0, 0, 0, 0]; sta_frame.extend_from_slice(&GUEST_AP); sta_frame.extend_from_slice(&mac); sta_frame.extend_from_slice(&GUEST_AP); sta_frame.extend_from_slice(&[0; 2]);
+    l.ap_mut().unwrap().queue.push(AirFrame { at_us: 0, frame: ap_frame.clone() });
+    l.sta.as_mut().unwrap().queue.push(AirFrame { at_us: 0, frame: sta_frame.clone() });
+    let mut got = Vec::new();
+    for t in (1_000..20_000).step_by(100) { if let Some(f) = l.next_rx(t, false) { got.push(f); l.rx_delivered(0x1000); } }
+    assert_eq!(got.len(), 2, "{got:x?}");
+    assert!(got.contains(&ap_frame) && got.contains(&sta_frame));
+    assert_eq!((l.rx_meta(&ap_frame), l.rx_meta(&sta_frame)), ((6, -40), (1, -40)));
+}
+
+/// Each network reads the host's sockets on its own clock: in one step both do.
+#[test]
+fn ap_sta_both_networks_poll_in_the_same_step() {
+    let (mut l, _) = apsta();
+    l.set_nat(Some(crate::nat::Nat::new(false)), false).unwrap();
+    l.net_step(5_000);
+    assert_eq!((l.net_polled_us, l.sta_polled_us), (5_000, 5_000));
+    // and without the station's NAT the access point's network is still there to step
+    l.set_nat(None, false).unwrap();
+    assert!(l.has_net(), "the access point's network");
+}
+
+/// Beside access points, the virtual station has what the guest's own access point sends: its
+/// management frames from its BSSID (an action frame, a deauthentication) and its data from the
+/// DS alone. The guest station's frames, data to the DS and four-address (WDS) frames go to the
+/// access points; control frames to neither.
+#[test]
+fn ap_sta_the_guests_frames_go_to_the_side_they_are_from() {
+    let (l, _) = apsta();
+    let mac = l.station().unwrap().cfg.mac;
+    let frame = |fc: [u8; 2], a1: [u8; 6], a2: [u8; 6], a3: [u8; 6]| [&fc[..], &[0, 0], &a1, &a2, &a3, &[0; 2]].concat();
+    for (what, f, to_station) in [
+        ("an action frame from the guest's access point", frame([0xd0, 0], mac, GUEST_AP, GUEST_AP), true),
+        ("a broadcast deauthentication from it", frame([0xc0, 0], [0xff; 6], GUEST_AP, GUEST_AP), true),
+        ("its data from the DS", frame([0x08, 0x02], mac, GUEST_AP, GUEST_AP), true),
+        ("the guest station's authentication", frame([0xb0, 0], config().bssid, STA, config().bssid), false),
+        ("its probe request", frame([0x40, 0], [0xff; 6], STA, [0xff; 6]), false),
+        ("its data to the DS", frame([0x08, 0x01], config().bssid, STA, [0xff; 6]), false),
+        ("a four-address frame", frame([0x08, 0x03], config().bssid, STA, [0xff; 6]), false),
+        ("a control frame", frame([0xd4, 0], GUEST_AP, STA, [0; 6]), false),
+        ("a frame too short to tell", vec![0xc0, 0, 0, 0], false),
+    ] {
+        assert_eq!(l.for_station(&f), to_station, "{what}");
+    }
+    let (mut alone, _) = apsta();
+    alone.aps.clear();
+    assert!(alone.for_station(&[0xc0, 0, 0, 0]), "alone, the virtual station has every frame");
+}

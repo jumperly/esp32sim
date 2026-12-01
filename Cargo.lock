@@ -112,6 +112,7 @@ dependencies = [
  "esp32s31",
  "esp32sim-wasm-jit",
  "esp8266",
+ "riscv-rv32",
  "xtensa-lx7",
 ]
 

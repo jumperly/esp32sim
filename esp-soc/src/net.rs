@@ -276,9 +276,9 @@ impl VirtualNet {
     /// opens to the station come from the gateway, once the station's MAC is known.
     pub fn poll(&mut self, now_us: u64) -> Vec<Vec<u8>> {
         self.now_us = now_us;
-        let station = self.sta_mac.map(|mac| (mac, self.sta_ip));
+        let (mac, ip) = (self.sta_mac, self.sta_ip);
         match &mut self.nat {
-            Some(n) => { n.set_station(station, self.gw_ip); n.poll(now_us) }
+            Some(n) => { if let Some(mac) = mac { n.set_station(mac); } n.set_station_ip(ip); n.poll(now_us) }
             None => Vec::new(),
         }
     }
