@@ -2187,3 +2187,66 @@ fn esp8266_unmodelled_rom_entry_logs_a_note_naming_it() {
     assert_eq!(lines.len(), 1, "{log:?}");
     assert_eq!(lines[0], "[emu] rom: unimplemented ets_timer_arm (0x40002cc4) from 0x40100007: returns 0");
 }
+
+// ------------------------------------------------------------------ Jumperly patch J30: the die temperature
+
+/// The `temp=` values a chip-temp fixture printed, in order; the driver logged no error on the way
+/// (`E (..) temperature_sensor: Exceeding temperature measure range.` beyond -40..=125).
+fn temps(text: &str) -> Vec<String> {
+    assert!(!text.contains("E ("), "{text}");
+    text.lines().filter_map(|l| l.trim_end().strip_prefix("temp=")).map(str::to_string).collect()
+}
+
+/// The `temp=` values of `us` of device time on whichever chip `run` drives.
+type RunUs = fn(&mut Emu, u64) -> String;
+fn run_s3_us(e: &mut Emu, us: u64) -> String { e.run_for(us * MHZ).1 }
+fn run_c3_us(e: &mut Emu, us: u64) -> String { e.run_c3(us).2 }
+fn run_esp32_us(e: &mut Emu, us: u64) -> String { e.run_esp32(us).2 }
+
+/// A chip-temp fixture (`temp=%.2f` of `temperatureRead()` every 200 ms): the values without a host
+/// call, after `esp32sim_chip_temp_set` to each temperature of `steps` (hundredths of a degree), and
+/// after a host reset at the last one. Each list must end at its expected value; all are printed.
+fn chip_temp_steps(e: &mut Emu, run: RunUs, steps: &[(i32, &str)], default: &str) {
+    let (mut all, mut seen) = (Vec::new(), temps(&run(e, 800_000)));
+    assert!(!seen.is_empty() && seen.iter().all(|t| t == default), "before any call: {seen:?}");
+    all.push(("default".to_string(), seen));
+    for &(centi, want) in steps {
+        assert_eq!(unsafe { esp32sim_chip_temp_set(e.0, centi) }, 0, "{centi}");
+        seen = temps(&run(e, 1_000_000));
+        assert_eq!(seen.last().map(String::as_str), Some(want), "{centi}: {seen:?}");
+        all.push((centi.to_string(), seen));
+    }
+    unsafe { assert_eq!(esp32sim_reset(e.0), 0) };
+    seen = temps(&run(e, 1_000_000));
+    let last = steps.last().unwrap().1;
+    assert!(!seen.is_empty() && seen.iter().all(|t| t == last), "after a reset: {seen:?}");
+    all.push(("reset".to_string(), seen));
+    for t in [-4001, 12501] { assert_eq!(unsafe { esp32sim_chip_temp_set(e.0, t) }, 1, "{t}"); }
+    eprintln!("{all:?}");
+}
+
+/// Jumperly patch J30: the S3's `temperatureRead()` (ESP-IDF's driver, whole degrees) reads the
+/// host's temperature: 25 by default; across ranges the driver re-ranges by itself (125 after -40
+/// reads 91, then 119, then 125). Set before boot, the first line has it already.
+#[test]
+fn s3_temperature_read_follows_the_host_temperature() {
+    let mut e = Emu::boot("chip-temp");
+    chip_temp_steps(&mut e, run_s3_us, &[(6000, "60.00"), (-1050, "-10.00"), (-4000, "-40.00"), (12500, "125.00"), (3660, "37.00")], "25.00");
+    let mut e = Emu::boot_with("chip-temp", |e| assert_eq!(unsafe { esp32sim_chip_temp_set(e, 4000) }, 0));
+    assert_eq!(temps(&run_s3_us(&mut e, 600_000)).first().map(String::as_str), Some("40.00"));
+}
+
+/// Jumperly patch J30: the same on the C3 (APB_SARADC_APB_TSENS_CTRL, the same driver).
+#[test]
+fn c3_temperature_read_follows_the_host_temperature() {
+    let mut e = Emu::boot_c3("c3-chip-temp");
+    chip_temp_steps(&mut e, run_c3_us, &[(6000, "60.00"), (-1050, "-10.00"), (-4000, "-40.00"), (12500, "125.00"), (3660, "37.00")], "25.00");
+}
+
+/// Jumperly patch J30: the classic's `temperatureRead()` reads TSENS_OUT as whole degrees
+/// Fahrenheit, 0..=255 (-17.78..=123.89 °C), and never waits on a ready bit.
+#[test]
+fn esp32_temperature_read_follows_the_host_temperature_in_whole_fahrenheit() {
+    let mut e = Emu::boot_esp32("esp32-chip-temp");
+    chip_temp_steps(&mut e, run_esp32_us, &[(6000, "60.00"), (-1050, "-10.56"), (-4000, "-17.78"), (12500, "123.89"), (3660, "36.67")], "25.00");
+}

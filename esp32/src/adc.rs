@@ -60,6 +60,8 @@ pub struct ClassicAdc {
     pub adc_linear: bool,
     /// Jumperly patch J28: the DAC outputs (GPIO25, GPIO26) the host last heard of, mV.
     dac_last: [Option<u32>; 2],
+    /// Jumperly patch J30: the die temperature for SENS_SAR_SLAVE_ADDR3's TSENS_OUT (+0x44).
+    pub chip_temp: esp_periph::ChipTemp,
 }
 
 impl Default for ClassicAdc {
@@ -87,6 +89,7 @@ impl ClassicAdc {
             touched: [false; 10],
             touch_timer: false,
             adc_linear: false, dac_last: [None; 2],   // Jumperly patch J28
+            chip_temp: Default::default(),           // Jumperly patch J30
         }
     }
 
@@ -149,6 +152,13 @@ impl ClassicAdc {
             self.measure_touch();
         }
         match off {
+            // Jumperly patch J30: SENS_SAR_SLAVE_ADDR3 (IDF v5.5.5 soc/esp32/register/soc/sens_reg.h:344-356),
+            // with the model on: TSENS_RDY_OUT [30] set and TSENS_OUT [29:22] the code for the host's
+            // temperature, beside the I2C slave addresses [21:0]. `temprature_sens_read`
+            // (components/esp_phy/lib/esp32/librtc.a, rtc_analog.o) powers the sensor up in
+            // SENS_SAR_TSENS_CTRL (+0x4c), sets TSENS_DUMP_OUT, waits 100 + 2 us with ets_delay_us and
+            // reads TSENS_OUT; it polls no ready bit.
+            0x44 if self.chip_temp.on => (self.sens.read(off) & 0x3f_ffff) | (1 << 30) | (self.chip_temp.classic_code() << 22),
             // Preserve the existing boot temperature-ready stub.
             0x50 => (self.sens.read(off) & !0x1ff) | 0x180,
             _ => self.sens.read(off),
@@ -402,6 +412,37 @@ mod tests {
         assert!(adc.take_dac_changes().is_empty(), "the off state is reported once");
         adc.write_sens(0x9c, 1 << 25);                                       // DAC2 in cosine mode
         assert_eq!(adc.take_dac_changes(), vec![(26, u32::MAX)]);
+    }
+
+    /// Jumperly patch J30: TSENS_OUT reads back through Arduino-ESP32 3.3.12's `temperatureRead()`
+    /// on the classic, `(temprature_sens_read() - 32) / 1.8` (cores/esp32/esp32-hal-misc.c:80-82):
+    /// the code is the temperature in whole degrees Fahrenheit, so within half a degree F (0.28 °C)
+    /// of the set temperature between -17.78 and 123.89 °C, the ends of the 8-bit field, and stopping
+    /// at 0 / 255 beyond them; TSENS_RDY_OUT is set and the I2C slave addresses kept.
+    #[test]
+    fn tsens_out_reads_back_through_the_core_fahrenheit_formula() {
+        let arduino = |code: u32| (f64::from(code) - 32.0) / 1.8;
+        let mut adc = ClassicAdc::new();
+        assert_eq!(adc.read_sens(0x44), 0, "upstream's RAM until the host takes the sensor over");
+        adc.chip_temp.on = true;                                             // Jumperly mode
+        assert!((arduino((adc.read_sens(0x44) >> 22) & 0xff) - 25.0).abs() < 1e-9, "25 °C before the host sets one");
+        adc.write_sens(0x44, 0xffff_ffff);
+        for centi in (-4000..=12500).step_by(7) {
+            assert!(adc.chip_temp.set(centi));
+            let v = adc.read_sens(0x44);
+            assert_eq!(v & !(0xff << 22), (1 << 30) | 0x3f_ffff, "TSENS_RDY_OUT and the slave addresses");
+            let code = (v >> 22) & 0xff;
+            let want = f64::from(centi) / 100.0;
+            match code {
+                0 if want < -17.5 => {}
+                255 if want > 123.6 => {}
+                _ => assert!((arduino(code) - want).abs() <= 0.5 / 1.8 + 1e-9, "{centi} -> code {code} -> {}", arduino(code)),
+            }
+        }
+        for (centi, code) in [(6000, 140), (-1050, 13), (3660, 98), (-4000, 0), (12500, 255)] {
+            assert!(adc.chip_temp.set(centi));
+            assert_eq!((adc.read_sens(0x44) >> 22) & 0xff, code, "{centi}");
+        }
     }
 
     #[test]

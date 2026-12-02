@@ -18,7 +18,7 @@ pub(crate) trait JumperlyChip {
     /// The machine's console (`Console::raw` holds the bytes per port in Jumperly mode).
     fn booted_console(&mut self) -> &mut esp_soc::Console;
     /// Switch to Jumperly mode (no JSON outbox, raw console bytes, every pin watched, RMT and PWM
-    /// taps, the linear ADC). The export checks that the chip has not booted.
+    /// taps, the linear ADC, J30's temperature sensor). The export checks that the chip has not booted.
     fn jumperly_mode(&mut self);
     /// Watch only the pins in `mask`; false outside Jumperly mode.
     fn set_pin_watch(&mut self, mask: u64) -> bool;
@@ -85,6 +85,11 @@ pub(crate) trait JumperlyChip {
     /// chip plays the circuit's targets through `host_i2c` itself. False for a chip with I2C
     /// controllers (their bridge is `bus_host`) or pins it cannot take.
     fn soft_i2c(&mut self, sda: u8, scl: u8, on: bool) -> bool { let _ = (sda, scl, on); false }
+    /// Jumperly patch J30: the die temperature the internal temperature sensor reports, in
+    /// hundredths of a degree Celsius (25.00 until set), turning the sensor model on as Jumperly
+    /// mode does; false, and nothing changed, outside -40.00..=125.00 or for a chip without the
+    /// sensor (the ESP8266).
+    fn chip_temp_set(&mut self, centi: i32) -> bool { let _ = centi; false }
 }
 
 /// The station's MAC in efuse BLK1 words 0 and 1, as `Efuse::new` lays them out; the rest of
@@ -201,6 +206,17 @@ mod tests {
         assert!(c.take_dac().is_empty());
         unsafe { esp32sim_delete(classic) };
 
+        // Jumperly patch J30: the S3, C3 and classic take a die temperature in -40.00..=125.00 °C,
+        // before boot too; the ESP8266 has no sensor
+        for board in ["none", "esp32c3", "esp32"] {
+            let e = new(board);
+            // SAFETY: the test owns the live emulator until it deletes it.
+            let c = unsafe { &mut *e }.m.chip_mut().expect("a host ABI");
+            assert!(c.chip_temp_set(-4000) && c.chip_temp_set(12500) && c.chip_temp_set(2500), "{board}");
+            assert!(!c.chip_temp_set(-4001) && !c.chip_temp_set(12501), "{board}");
+            unsafe { esp32sim_delete(e) };
+        }
+
         // Jumperly patch J29: the ESP8266 has two UARTs (UART1 transmits only), no matrix, no
         // radio, the soft I2C decoder instead of controllers
         let esp8266 = new("esp8266");
@@ -214,6 +230,7 @@ mod tests {
         assert!(c.soft_i2c(4, 5, true) && !c.soft_i2c(16, 5, true));
         assert!(!c.soft_i2c(36, 5, true) && !c.soft_i2c(36, 5, false), "refused, no panic");
         assert!(!c.adc_set(17, 500), "outside Jumperly mode");
+        assert!(!c.chip_temp_set(2500), "the ESP8266 has no temperature sensor");
         unsafe { esp32sim_delete(esp8266) };
         for name in ["esp12f", "esp-12f"] {
             let e = new(name);

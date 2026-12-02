@@ -373,11 +373,14 @@ impl DeviceSet for Peripherals {
     fn misc(&self) -> &Misc { &self.misc }
     fn misc_mut(&mut self) -> &mut Misc { &mut self.misc }
     /// The three registers whose value depends on another device.
-    fn pre_access(&mut self, block: u32, _off: u32, write: bool) {
+    fn pre_access(&mut self, block: u32, off: u32, write: bool) {
         match block {
             0xc2 if !write => self.intmatrix.status = self.source_status(),   // INTERRUPT_*_STATUS reads the live sources
             0x35 => self.wifi.now_cycles = self.clock.cycles(),               // TSF timestamps
-            0x08 => self.rtc.now_cycles = self.clock.cycles(),                // SENS ADC samples analog sources at this time
+            0x08 => {
+                self.rtc.now_cycles = self.clock.cycles();                    // SENS ADC samples analog sources at this time
+                if off == 0x850 && !write && self.rtc.chip_temp.on { self.tsens_range(); }   // Jumperly patch J30
+            }
             SDMMC_BLOCK => self.sdmmc_pre_access(),
             _ => {}
         }
@@ -387,6 +390,16 @@ impl DeviceSet for Peripherals {
 impl Peripherals {
     /// CPU cycles since this peripheral set was built.
     pub(crate) fn clock_cycles(&self) -> u64 { self.clock.cycles() }
+    /// Jumperly patch J30: before a read of SENS_SAR_TSENS_CTRL, the measuring range the temperature
+    /// sensor driver set, I2C_SARADC_TSENS_DAC (`temperature_sensor_ll_set_range`, IDF v5.5.5
+    /// hal/esp32s3/include/hal/temperature_sensor_ll.h:91-94: block I2C_SAR_ADC 0x69, register 6,
+    /// soc/esp32s3/include/soc/regi2c_saradc.h:18, :73-75). IDF names host 1 (:19), but the ROM's
+    /// `rom_i2c_writeReg_Mask` picks the master from the block (`rom_get_i2c_hostid`, 0x400354bc in
+    /// the S3 ROM: blocks 0x62..=0x64 on I2C1, the others on I2C0), so it lands in I2C0_CTRL
+    /// (0x6000E000), host 0 of the model. Out of line: `pre_access` inlines into every access.
+    #[cold]
+    #[inline(never)]
+    fn tsens_range(&mut self) { self.rtc.chip_temp.dac = self.i2c_mst.ana.get(0, 0x69, 6); }
     pub fn new(mac: [u8; 6]) -> Self {
         Peripherals {
             usb: UsbSerialJtag::new(CPU_HZ), uart: [Uart::new(UartLayout::S3), Uart::new(UartLayout::S3), Uart::new(UartLayout::S3)], systimer: Systimer::new(),
@@ -700,4 +713,22 @@ impl Peripherals {
     }
     /// SYSTEM_CORE_1_CONTROL_0: (clkgate_en, reseting, runstall)
     pub fn core1_control(&self) -> (bool, bool, bool) { let v = self.system.ram.read(0); (v & 2 != 0, v & 4 != 0, v & 1 != 0) }
+}
+
+#[cfg(test)]
+mod chip_temp_tests {
+    use super::*;
+
+    /// Jumperly patch J30: the temperature sensor's code follows the range the driver writes through
+    /// the analog I2C master (ROM `rom_i2c_writeReg_Mask`: block 0x69, register 6 at 0x6000E000),
+    /// read at SENS_SAR_TSENS_CTRL (0x60008850).
+    #[test]
+    fn tsens_code_follows_the_range_dac_written_through_regi2c() {
+        let mut p = Peripherals::new([0; 6]);
+        assert!(p.rtc.chip_temp.set(12500));
+        assert_eq!(p.read32(0x6000_8850) & 0x1ff, 0x1ff, "middle range: 125 is above its highest code; READY");
+        p.write32(0x6000_e000, (1 << 26) | (1 << 24) | (5 << 16) | 0x0669);   // TSENS_DAC = 5: 50..125, offset -2
+        let code = p.read32(0x6000_8850) & 0xff;
+        assert_eq!((0.4386 * f64::from(code) + 27.88 * 2.0 - 20.52) as i32, 125, "code {code}");
+    }
 }

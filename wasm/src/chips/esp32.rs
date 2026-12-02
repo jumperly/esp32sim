@@ -27,6 +27,7 @@ impl JumperlyChip for ::esp32::Machine {
         self.bus.rmt_tap = Some(Vec::new());
         self.bus.pwm_tap = Some(Default::default());
         self.bus.periph.adc.adc_linear = true;
+        self.bus.periph.adc.chip_temp.on = true; // Jumperly patch J30: 25 °C until the host sets another
     }
 
     fn set_pin_watch(&mut self, mask: u64) -> bool {
@@ -169,6 +170,9 @@ impl JumperlyChip for ::esp32::Machine {
     fn take_notes(&mut self) -> Vec<String> {
         if self.bus.take_unmodelled_wake() { vec![DEEP_SLEEP_NOTE.into()] } else { Vec::new() }
     }
+
+    /// Jumperly patch J30: SENS_SAR_SLAVE_ADDR3's TSENS_OUT (the core reads it as degrees F).
+    fn chip_temp_set(&mut self, centi: i32) -> bool { self.bus.periph.adc.chip_temp.set(centi) }
 }
 
 #[cfg(test)]
@@ -286,6 +290,7 @@ mod tests {
         m.m.chip_mut().unwrap().jumperly_mode();
         let crate::machine::MachineKind::Esp32(machine) = &m.m else { panic!("the classic") };
         assert!(machine.bus.periph.adc.adc_linear);
+        assert!(machine.bus.periph.adc.chip_temp.on, "Jumperly patch J30");
         assert_eq!(machine.bus.pin_watch.as_ref().unwrap().mask, (1u64 << 40) - 1);
         assert!(machine.bus.rmt_tap.is_some() && machine.bus.pwm_tap.is_some() && machine.web.is_none());
         unsafe { esp32sim_delete(e) };

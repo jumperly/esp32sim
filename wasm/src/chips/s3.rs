@@ -20,6 +20,7 @@ impl JumperlyChip for esp32s3::Machine {
         self.bus.rmt_tap = Some(Vec::new());
         self.bus.pwm_tap = Some(Default::default());
         self.bus.periph.rtc.adc_linear = true;   // Jumperly patch J5
+        self.bus.periph.rtc.chip_temp.on = true; // Jumperly patch J30: 25 °C until the host sets another
     }
 
     fn set_pin_watch(&mut self, mask: u64) -> bool {
@@ -134,4 +135,7 @@ impl JumperlyChip for esp32s3::Machine {
         self.bus.set_flash_octal(on);
         true
     }
+
+    /// Jumperly patch J30: SENS_SAR_TSENS_CTRL's TSENS_OUT.
+    fn chip_temp_set(&mut self, centi: i32) -> bool { self.bus.periph.rtc.chip_temp.set(centi) }
 }

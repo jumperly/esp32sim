@@ -89,13 +89,16 @@ pub struct SarAdc {
     /// Jumperly patch J5 on the C3/C6 APB SAR: a straight line to the attenuation full scale
     /// (same codes as the S3), instead of the IDF curve. The host sets it in Jumperly mode.
     pub adc_linear: bool,
+    /// Jumperly patch J30: the C3's die temperature for APB_SARADC_APB_TSENS_CTRL (0x58); the chip
+    /// sets `chip_temp.dac` from its analog I2C master before a read.
+    pub chip_temp: crate::ChipTemp,
     c6: bool,
     ram: RegRam,
     raw: u32,
 }
 impl SarAdc {
     pub fn new(c6: bool, cpu_hz: u64) -> Self {
-        Self { analog: AnalogInputs::new(cpu_hz), now_cycles: 0, adc_linear: false, c6, ram: RegRam::new(), raw: 0 }
+        Self { analog: AnalogInputs::new(cpu_hz), now_cycles: 0, adc_linear: false, chip_temp: Default::default(), c6, ram: RegRam::new(), raw: 0 }
     }
 }
 impl Device for SarAdc {
@@ -104,6 +107,12 @@ impl Device for SarAdc {
             0x44 => self.raw,
             0x48 => self.raw & self.ram.read(0x40),
             0x4c => 0,
+            // Jumperly patch J30: APB_SARADC_APB_TSENS_CTRL (IDF v5.5.5
+            // soc/esp32c3/register/soc/apb_saradc_reg.h:549, :568-573): TSENS_OUT [7:0], which
+            // `temperature_sensor_ll_get_raw_value` reads without waiting for a ready bit
+            // (hal/esp32c3/include/hal/temperature_sensor_ll.h:116-119), with the model on. The C6, and the
+            // C3 until the host takes the sensor over, keep upstream's RAM.
+            0x58 if !self.c6 && self.chip_temp.on => (self.ram.read(off) & !0xff) | self.chip_temp.tsens_code(),
             _ => self.ram.read(off),
         }
     }
@@ -162,6 +171,43 @@ mod linear_tests {
         assert_eq!(read_gpio0(&mut adc), 4095);
         adc.analog.set(0, AnalogSource::Const(1.55));
         assert_eq!(read_gpio0(&mut adc), 1550 * 4095 / 3100);
+    }
+}
+
+/// Jumperly patch J30: in every range the C3 driver selects, APB_SARADC_APB_TSENS_CTRL's TSENS_OUT
+/// reads back through ESP-IDF's conversion as the set temperature to within its whole degree, with
+/// the control bits kept; at the ends of a range the code stops at 0 / 255.
+#[cfg(test)]
+mod chip_temp_tests {
+    use super::*;
+    use crate::chip_temp::idf;
+
+    #[test]
+    fn c3_tsens_out_reads_back_as_the_set_temperature() {
+        let mut adc = SarAdc::new(false, 160_000_000);
+        adc.write(0x58, 0x0040_ffff);                         // TSENS_PU, CLK_DIV, IN_INV and the low byte
+        assert_eq!(adc.read(0x58), 0x0040_ffff, "upstream's RAM until the host takes the sensor over");
+        adc.chip_temp.on = true;                              // Jumperly mode
+        assert_eq!(idf::celsius(adc.read(0x58) & 0xff, 0), 25, "25 °C before the host sets one");
+        for (dac, offset, min, max) in idf::RANGES {
+            adc.chip_temp.dac = Some(dac);
+            for centi in (min * 100..=max * 100).step_by(37) {
+                assert!(adc.chip_temp.set(centi));
+                let v = adc.read(0x58);
+                assert_eq!(v & !0xff, 0x0040_ff00, "the control bits");
+                let back = idf::celsius(v & 0xff, offset);
+                assert!((back * 100 - centi).abs() <= 50, "DAC {dac}: {centi} -> code {} -> {back}", v & 0xff);
+            }
+        }
+        adc.chip_temp.dac = Some(15);                         // the middle range, -10..80
+        assert!(adc.chip_temp.set(12500));
+        assert_eq!(adc.read(0x58) & 0xff, 255);
+        assert!(adc.chip_temp.set(-4000));
+        assert_eq!(adc.read(0x58) & 0xff, 0);
+        let mut c6 = SarAdc::new(true, 160_000_000);
+        assert!(c6.chip_temp.set(6000));
+        c6.write(0x58, 0x1234);
+        assert_eq!(c6.read(0x58), 0x1234, "the C6 keeps upstream's register");
     }
 }
 

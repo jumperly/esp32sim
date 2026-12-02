@@ -18,6 +18,11 @@ impl Regi2c {
             self.0.insert((host << 16) | (control & 0xffff), (control >> 16) as u8);
         }
     }
+    /// Jumperly patch J30: the byte last written to register `reg` of analog block `block` on
+    /// `host` (the control word's bits 7:0 and 15:8), None if it was never written.
+    pub fn get(&self, host: u32, block: u8, reg: u8) -> Option<u8> {
+        self.0.get(&((host << 16) | (u32::from(reg) << 8) | u32::from(block))).copied()
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -31,5 +36,13 @@ mod tests {
         r.write(4, 0x00ff0762);
         assert_eq!(r.read(4, 0x0762, |_| &0), 0x00a50762);
         assert_eq!(r.read(4, 0x03ff0762, |_| &0), 0x01ff0762);
+    }
+    /// Jumperly patch J30: `get` finds a written byte by host, block and register.
+    #[test]
+    fn get_returns_what_was_written_per_host_block_and_register() {
+        let mut r = Regi2c::default();
+        assert_eq!(r.get(0, 0x69, 6), None);
+        r.write(0, (1 << 26) | (1 << 24) | (0x0b << 16) | 0x0669);
+        assert_eq!((r.get(0, 0x69, 6), r.get(1, 0x69, 6), r.get(0, 0x69, 7), r.get(0, 0x68, 6)), (Some(0x0b), None, None, None));
     }
 }

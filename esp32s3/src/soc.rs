@@ -184,6 +184,7 @@ impl esp_soc::SocBus for SocBus {
         p.rtc.analog = old.rtc.analog;
         p.rtc.analog.set_stream_clock_offset(self.cycles); // ticks flushed; the new peripheral clock starts at zero
         p.rtc.adc_linear = old.rtc.adc_linear;   // Jumperly patch J5: the straight-line ADC survives a reset
+        p.rtc.chip_temp = old.rtc.chip_temp;     // Jumperly patch J30: the die does not cool down with a reset
         p.gpio.restore_external(&old.gpio);
         p.gpio.strap = old.gpio.strap;
         if self.pin_watch.is_some() { p.gpio.input = old.gpio.input; }   // Jumperly patch J2: the outside circuit is not reset with the chip

@@ -21,7 +21,10 @@ pub struct RtcCntl { pub ram: RegRam, pub slow_ticks: u64, pub time_latch: u64, 
                      pub sens_adc: bool, pub analog: crate::analog::AnalogInputs, pub now_cycles: u64,
                      /// Jumperly patch J5: convert pad voltages linearly against the attenuation's full scale instead of
                      /// upstream's calibrated curve, so a potentiometer swept 0..3.3 V reads 0..4095 (see `linear_adc_code`).
-                     pub adc_linear: bool }
+                     pub adc_linear: bool,
+                     /// Jumperly patch J30: the S3's die temperature for SENS_SAR_TSENS_CTRL (+0x850); the chip
+                     /// sets `chip_temp.dac` from its analog I2C master before a read.
+                     pub chip_temp: crate::ChipTemp }
 impl RtcCntl {
     pub fn preset_after_bootloader(&mut self) { self.ram.write(0xc0, 0xFFD7_0028); self.ram.write(0xc4, 0xFF0F_00F0); }
     fn request_reset(&mut self, cause: u32) { if !self.sw_reset { self.sw_reset = true; self.reset_cause = cause; } }
@@ -51,7 +54,8 @@ impl RtcCntl {
     pub fn new_c3() -> Self { Self::with_wdt_base(0x90) }
     pub fn with_wdt_base(wdt_base: u32) -> Self {
         let mut r = RtcCntl { ram: RegRam::new(), slow_ticks: 0, time_latch: 0, sw_reset: false, reset_cause: RST_POWERON, wdt_base, wdt_count: 0, wdt_stage: 0, wdt_unlocked: false,
-                              sens_adc: false, analog: crate::analog::AnalogInputs::new(240_000_000), now_cycles: 0, adc_linear: false };
+                              sens_adc: false, analog: crate::analog::AnalogInputs::new(240_000_000), now_cycles: 0, adc_linear: false,
+                              chip_temp: Default::default() };
         r.ram.write(0x38, 1 | (1 << 6));           // RESET_STATE: reset cause POWERON for both CPUs
         r.ram.write(0x74, 0);                        // CLK_CONF
         r
@@ -61,7 +65,11 @@ impl RtcCntl {
             0x10 => self.time_latch as u32, 0x14 => (self.time_latch >> 32) as u32,
             0xc => self.ram.read(off) | (1 << 30),  // TIME_UPDATE: valid
             0x1fc => 0x2007270,
-            0x850 => (self.ram.read(off) & !0x1ff) | (1 << 8) | 0x80,   // SENS_SAR_TSENS_CTRL (SENS block at +0x800): TSENS_READY, raw ~ room temperature
+            // SENS_SAR_TSENS_CTRL (SENS block at +0x800; IDF v5.5.5 soc/esp32s3/register/soc/sens_reg.h:475,
+            // :514-523): TSENS_READY (bit 8) always set, which `temperature_sensor_ll_get_raw_value` polls
+            // (hal/esp32s3/include/hal/temperature_sensor_ll.h:101-108). Jumperly patch J30: with the model on,
+            // TSENS_OUT [7:0] is the code for the host's temperature instead of upstream's 0x80 (35 °C).
+            0x850 => (self.ram.read(off) & !0x1ff) | (1 << 8) | if self.chip_temp.on { self.chip_temp.tsens_code() } else { 0x80 },
             _ => self.ram.read(off),
         }
     }
@@ -169,5 +177,38 @@ mod linear_adc_tests {
         r.analog.set(1, crate::analog::AnalogSource::Const(1.55));
         assert_eq!(read_ch0(&mut r), RtcCntl::s3_adc_code(1.55, 3));
         assert_ne!(read_ch0(&mut r), 1550 * 4095 / 3100);
+    }
+}
+
+#[cfg(test)]
+mod chip_temp_tests {
+    use super::*;
+    use crate::chip_temp::idf;
+
+    /// Jumperly patch J30: in every range the S3 driver selects, SENS_SAR_TSENS_CTRL's TSENS_OUT reads
+    /// back through ESP-IDF's conversion as the set temperature to within its whole degree, with
+    /// TSENS_READY set and the control bits kept; at the ends of a range the code stops at 0 / 255.
+    #[test]
+    fn s3_tsens_out_reads_back_as_the_set_temperature() {
+        let mut r = RtcCntl::new();
+        assert_eq!(r.read(0x850) & 0x1ff, 0x180, "upstream's fixed code until the host takes the sensor over");
+        r.chip_temp.on = true;                                // Jumperly mode
+        assert_eq!(idf::celsius(r.read(0x850) & 0xff, 0), 25, "25 °C before the host sets one");
+        r.write(0x850, 0x01ff_c000);                          // POWER_UP, POWER_UP_FORCE, DUMP_OUT, CLK_DIV
+        for (dac, offset, min, max) in idf::RANGES {
+            r.chip_temp.dac = Some(dac);
+            for centi in (min * 100..=max * 100).step_by(37) {
+                assert!(r.chip_temp.set(centi));
+                let v = r.read(0x850);
+                assert_eq!(v & !0xff, 0x01ff_c100, "READY and the control bits");
+                let back = idf::celsius(v & 0xff, offset);
+                assert!((back * 100 - centi).abs() <= 50, "DAC {dac}: {centi} -> code {} -> {back}", v & 0xff);
+            }
+        }
+        r.chip_temp.dac = Some(15);                           // the middle range, -10..80
+        assert!(r.chip_temp.set(12500));
+        assert_eq!(r.read(0x850) & 0xff, 255);
+        assert!(r.chip_temp.set(-4000));
+        assert_eq!(r.read(0x850) & 0xff, 0);
     }
 }

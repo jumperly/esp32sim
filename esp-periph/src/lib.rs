@@ -74,3 +74,6 @@ pub const RTC_SLOW_HZ: u64 = 150_000;
 mod clocked_queue;
 pub mod regi2c;
 pub use regi2c::Regi2c;
+/// Jumperly patch J30: the internal temperature sensors' die temperature.
+pub mod chip_temp;
+pub use chip_temp::ChipTemp;

@@ -283,6 +283,24 @@ pub unsafe extern "C" fn esp32sim_touch_set(e: *mut Emu, gpio: u32, touched: u32
     u32::from(!c.touch_set(gpio, touched != 0))
 }
 
+/// Jumperly patch J30: the die temperature the chip's internal temperature sensor reports, in
+/// hundredths of a degree Celsius (`temperatureRead()` of Arduino-ESP32 3.3.12). Jumperly mode turns
+/// the sensor model on at 25.00 °C, and so does the first call without it; until then the registers
+/// are upstream's. The S3 and C3 driver reads whole degrees nearest it (moving between its measuring
+/// ranges itself); the classic's core reads whole degrees Fahrenheit, 0..=255 °F (-17.78..=123.89 °C).
+/// It survives a chip reset and may be set before boot. Returns 0, or 1 outside -4000..=12500 or for
+/// a chip without the sensor (the ESP8266).
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_chip_temp_set(e: *mut Emu, centi_celsius: i32) -> u32 {
+    // SAFETY: the caller provides exclusive access to a live emulator.
+    let e = unsafe { &mut *e };
+    let Some(c) = e.m.chip_mut() else { return 1 };
+    u32::from(!c.chip_temp_set(centi_celsius))
+}
+
 /// Start of the result buffer of the last `*_take` call.
 ///
 /// # Safety

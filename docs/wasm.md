@@ -542,6 +542,41 @@ the `serial12` fixture (Serial1 RX 16 / TX 17, Serial2 RX 4 / TX 5) and `c3-seri
 TX 4): the bytes come out of console ports 1 and 2, the pads are found, and lines fed to the ports
 come back on UART0.
 
+## Chip temperature sensor
+
+Jumperly patch J30. The host sets the die temperature the internal temperature sensor reports.
+Jumperly mode turns the sensor model on at 25.00 °C (so does `esp32sim_chip_temp_set` without it);
+until then the registers stay upstream's, so the CLI and its goldens are unchanged (the S3's
+TSENS_OUT is a fixed 0x80, 35 °C; the C3's and the classic's read 0). Arduino-ESP32 3.3.12's
+`temperatureRead()` reads it back:
+
+- ESP32-S3 and ESP32-C3: ESP-IDF v5.5.5's `temperature_sensor` driver (the core installs it for
+  10..50 °C, which picks the -10..80 °C range) reads TSENS_OUT (S3: SENS_SAR_TSENS_CTRL, 0x60008850;
+  C3: APB_SARADC_APB_TSENS_CTRL, 0x60040058) and converts it in whole degrees, truncated:
+  `0.4386 * code - 27.88 * offset - 20.52`, `offset` being that of the measuring range it selected
+  through the analog register I2C_SARADC_TSENS_DAC (block 0x69, register 6). The model answers the
+  code whose conversion, in the range the guest selected last, is nearest the set temperature, so
+  the sketch reads the nearest whole degree (36.6 reads 37, -10.5 reads -10); the eFuse calibration
+  the driver subtracts is 0 in the emulator's eFuse. A temperature beyond the selected range stops
+  the code at 0 or 255 and the driver moves to the next range by itself, a range or two per reading:
+  a jump from -40 to 125 reads 91, then 119, then 125.
+- Classic ESP32: the core's `temperatureRead()` is `(temprature_sens_read() - 32) / 1.8`, TSENS_OUT
+  of SENS_SAR_SLAVE_ADDR3 (0x3ff48844) taken as degrees Fahrenheit, so the sketch reads the set
+  temperature rounded to whole degrees Fahrenheit (60 reads 60.00, -10.5 reads -10.56) within the
+  8-bit field, 0..255 °F: -17.78..123.89 °C. TSENS_RDY_OUT reads set; `temprature_sens_read`
+  (`librtc.a` of ESP-IDF's PHY libraries) waits a fixed 102 us and polls nothing.
+
+| Export | Contract |
+| --- | --- |
+| `esp32sim_chip_temp_set(e, centi_celsius)` | The die temperature in hundredths of a degree Celsius, -4000..=12500 (-40.00..125.00 °C). 0 ok; 1 outside that range or for a chip without the sensor (the ESP8266). The next sensor read takes it; it may be set before boot and survives a chip reset; Jumperly mode is not needed (the call turns the model on). |
+
+`wasm/tests/jumperly.rs` (`s3_temperature_read_follows_the_host_temperature`,
+`c3_temperature_read_follows_the_host_temperature`,
+`esp32_temperature_read_follows_the_host_temperature_in_whole_fahrenheit`) runs the `chip-temp`,
+`c3-chip-temp` and `esp32-chip-temp` fixtures (`temp=%.2f` every 200 ms): 25.00 without a call,
+then 60.00, -10.00, -40.00, 125.00 (after 91.00 and 119.00) and 37.00 for 36.60, which a host
+reset keeps; on the classic 25.00, 60.00, -10.56, -17.78, 123.89 and 36.67.
+
 ## Classic ESP32 in the browser
 
 Jumperly patch J28. `esp32sim_new("esp32", …)` builds the classic ESP32 (ESP32-D0WDQ6, two Xtensa

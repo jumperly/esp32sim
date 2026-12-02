@@ -249,7 +249,10 @@ impl DeviceSet for Peripherals {
                 && self.rtc.ram.read(0x88) & (1 << 11) == 0
                 && self.rtc.ram.read(0x8c) & (1 << 22) == 0;
         }
-        if block == 0x40 { self.adc.now_cycles = self.clock.cycles(); }
+        if block == 0x40 {
+            self.adc.now_cycles = self.clock.cycles();
+            if off == 0x58 && !write && self.adc.chip_temp.on { self.tsens_range(); }   // Jumperly patch J30
+        }
         if (0x33..=0x35).contains(&block) { self.wifi.now_cycles = self.clock.cycles(); }
         if block == 0x06 { self.fe_iq.now_cycles = self.clock.cycles(); }
         if block == 0x26 {
@@ -265,6 +268,15 @@ impl DeviceSet for Peripherals {
 }
 
 impl Peripherals {
+    /// Jumperly patch J30: before a read of APB_SARADC_APB_TSENS_CTRL, the measuring range the
+    /// temperature sensor driver set, I2C_SARADC_TSENS_DAC (`temperature_sensor_ll_set_range`,
+    /// IDF v5.5.5 hal/esp32c3/include/hal/temperature_sensor_ll.h:106-109: block I2C_SAR_ADC 0x69 on
+    /// host 0, register 6, soc/esp32c3/include/soc/regi2c_saradc.h:18-19, :77-79), as the analog I2C
+    /// master holds it. Out of line: `pre_access` inlines into every register access.
+    #[cold]
+    #[inline(never)]
+    fn tsens_range(&mut self) { self.adc.chip_temp.dac = self.i2c_mst.ana.get(0, 0x69, 6); }
+
     pub fn enable_ble_full(&mut self, observe: bool) {
         if !self.ble_lc.enabled() { self.ble_lc.enable(); }
         self.ble_lc.observe(observe);
@@ -425,6 +437,19 @@ impl Peripherals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Jumperly patch J30: the temperature sensor's code follows the range the driver writes through
+    /// the analog I2C master (ROM `rom_i2c_writeReg_Mask`: block 0x69, register 6 at 0x6000E000),
+    /// read at APB_SARADC_APB_TSENS_CTRL (0x60040058).
+    #[test]
+    fn tsens_code_follows_the_range_dac_written_through_regi2c() {
+        let mut p = Peripherals::new([0; 6]);
+        assert!(p.adc.chip_temp.set(-4000));
+        assert_eq!(p.read32(0x6004_0058) & 0xff, 0, "middle range: -40 is below its lowest code");
+        p.write32(0x6000_e000, (1 << 24) | (10 << 16) | 0x0669);   // TSENS_DAC = 10: -40..20, offset 2
+        let code = p.read32(0x6004_0058) & 0xff;
+        assert_eq!((0.4386 * f64::from(code) - 27.88 * 2.0 - 20.52) as i32, -40, "code {code}");
+    }
 
     #[test]
     fn wifi_and_pin_sources_survive_interrupt_refresh() {
