@@ -377,10 +377,17 @@ one frame (0, or 1 for a bad frame, logged). Frames start with their kind:
 | 5 | `[5][addr 6]` | to the board: the connection failed (LE Connection Complete, status 0x02, as after LE Create Connection Cancel) |
 | 6 | `[6][cid u16][payload]` | L2CAP frame of the link, either way |
 | 7 | `[7]` | the link ended (either way) |
+| 8 | `[8][addr 6]` | its guest gave up the connection it asked for (Jumperly patch J32) |
 
 The host routes them: advertising goes into the other boards' `esp32sim_ble_nearby` lists (their
-scans hear it); a connect request to an advertising board answers both with kind 4, otherwise the
-asker with kind 5; data and the disconnection go to the other board of the link. The log has
+scans hear it); a connect request to an advertising board answers both with kind 4. Jumperly patch
+J32: a request to a board that does not advertise yet waits, as an initiator does until it hears
+the device (Bluetooth Core v5.4 Vol 4 Part E 7.8.12): the host answers it with kind 4 once that
+board advertises, or with kind 5 when it cannot be made at all. Meanwhile the controller answers
+another LE Create Connection with Command Disallowed (0x0C); LE Create Connection Cancel (7.8.13)
+or HCI Reset ends the request: LE Connection Complete with Unknown Connection Identifier (0x02)
+after the Command Complete, and kind 8 tells the host to forget it. Data and the disconnection go to
+the other board of the link. The log has
 `remote connected guest=<central|peripheral> peer=<address>` and `remote connect failed addr=…`.
 
 ### C3 full BLE observation

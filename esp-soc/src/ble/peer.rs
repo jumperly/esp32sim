@@ -52,6 +52,9 @@ pub enum Air {
     /// peripheral); or: the connection this one asked for (to this address) is there.
     Connected { addr: [u8; 6], central: bool },
     ConnectFailed([u8; 6]),
+    /// Jumperly patch J32: out: this board's guest gave up the connection it asked for (to this
+    /// address); the host forgets the request.
+    ConnectCancelled([u8; 6]),
     /// An L2CAP frame on the connection (both ways).
     Data(u16, Vec<u8>),
     /// The connection ended (both ways).
@@ -61,7 +64,7 @@ pub enum Air {
 impl Air {
     /// `[kind][payload]`: 1 advertising `[adv_len][adv][rsp_len][rsp]`, 2 advertising stopped,
     /// 3 connect request `[addr 6]`, 4 connected `[addr 6][central]`, 5 connect failed `[addr 6]`,
-    /// 6 data `[cid u16][frame]`, 7 disconnected.
+    /// 6 data `[cid u16][frame]`, 7 disconnected, 8 connect cancelled `[addr 6]`.
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Air::Advertising(a, r) => [&[1, a.len() as u8][..], a, &[r.len() as u8], r].concat(),
@@ -71,6 +74,7 @@ impl Air {
             Air::ConnectFailed(addr) => [&[5u8][..], addr].concat(),
             Air::Data(cid, p) => [&[6u8][..], &cid.to_le_bytes(), p].concat(),
             Air::Disconnected => vec![7],
+            Air::ConnectCancelled(addr) => [&[8u8][..], addr].concat(),
         }
     }
     pub fn decode(d: &[u8]) -> Result<Air, String> {
@@ -88,6 +92,7 @@ impl Air {
             Some(5) => Air::ConnectFailed(addr(d)?),
             Some(6) if d.len() >= 3 => Air::Data(u16::from_le_bytes([d[1], d[2]]), d[3..].to_vec()),
             Some(7) => Air::Disconnected,
+            Some(8) => Air::ConnectCancelled(addr(d)?),
             _ => return Err("an unknown air frame".into()),
         })
     }
@@ -380,7 +385,7 @@ impl Peer {
                     self.link.borrow_mut().to_controller.push_back(LinkAction::Disconnect);
                 }
             }
-            Air::Advertising(..) | Air::AdvertisingStopped | Air::ConnectRequest(_) => {}
+            Air::Advertising(..) | Air::AdvertisingStopped | Air::ConnectRequest(_) | Air::ConnectCancelled(_) => {}
         }
     }
     /// Jumperly patch J26: what this board sent into the air since the last call.
@@ -499,6 +504,9 @@ impl Peer {
                     } else {
                         self.link.borrow_mut().to_controller.push_back(LinkAction::ConnectFailed(addr));
                     }
+                }
+                LinkEvent::ConnectCancelled(addr) => {
+                    if self.air { self.air_out.push_back(Air::ConnectCancelled(addr)); }
                 }
                 LinkEvent::Scan(active) => {
                     self.link.borrow_mut().to_controller.push_back(LinkAction::Advertisement(ADV.to_vec(), active));
@@ -1291,6 +1299,43 @@ mod tests {
         scan(&mut c, true);
         let kinds: Vec<u8> = reports(&mut c).iter().filter(|x| x.2 == thermo().addr).map(|x| x.0).collect();
         assert_eq!(kinds, [0, 4], "ADV_IND, then SCAN_RSP");
+    }
+
+    /// Jumperly patch J32: a connection to another board waits until the host answers (Core v5.4
+    /// Vol 4 Part E 7.8.12): no event meanwhile, a second request is Command Disallowed; LE
+    /// Create Connection Cancel ends it with LE Connection Complete 0x02 and tells the host
+    /// (7.8.13); a cancel with nothing pending only completes.
+    #[test]
+    fn a_connection_to_another_board_waits_until_the_host_answers_or_the_guest_cancels() {
+        let mut c = Session::default();
+        c.enable_air([2, 0, 0, 0x28, 0x6f, 0x24]);
+        let other = [1, 0, 0, 0x28, 0x6f, 0x24];
+        let mut p = [0; 25];
+        p[6..12].copy_from_slice(&other);
+        cmd(&mut c, 0x200d, &p);
+        assert_eq!(c.pop_packet().unwrap(), [4, 0x0f, 4, 0, 1, 0x0d, 0x20], "Command Status, success");
+        assert_eq!(c.take_air(), [Air::ConnectRequest(other)]);
+        assert!(c.pop_packet().is_none(), "pending: no LE Connection Complete");
+        cmd(&mut c, 0x200d, &p);
+        assert_eq!(c.pop_packet().unwrap(), [4, 0x0f, 4, 0x0c, 1, 0x0d, 0x20], "Command Disallowed");
+        assert!(c.take_air().is_empty());
+        cmd(&mut c, 0x200e, &[]);
+        assert_eq!(c.pop_packet().unwrap(), [4, 0x0e, 4, 1, 0x0e, 0x20, 0], "Command Complete");
+        let done = c.pop_packet().unwrap();
+        assert_eq!(&done[..6], &[4, 0x3e, 19, 1, 0x02, 0], "LE Connection Complete, 0x02");
+        assert_eq!(&done[9..15], &other);
+        assert_eq!(c.take_air(), [Air::ConnectCancelled(other)]);
+        cmd(&mut c, 0x200e, &[]);
+        assert_eq!(c.pop_packet().unwrap(), [4, 0x0e, 4, 1, 0x0e, 0x20, 0]);
+        assert!(c.pop_packet().is_none() && c.take_air().is_empty(), "nothing was pending");
+        // Asked again: the host connects it when the other board advertises.
+        cmd(&mut c, 0x200d, &p);
+        c.pop_packet();
+        assert_eq!(c.take_air(), [Air::ConnectRequest(other)]);
+        c.air_in(Air::Connected { addr: other, central: true });
+        let done = c.pop_packet().unwrap();
+        assert_eq!(&done[..5], &[4, 0x3e, 19, 1, 0], "LE Connection Complete, success");
+        assert_eq!(Air::decode(&Air::ConnectCancelled(other).encode()), Ok(Air::ConnectCancelled(other)));
     }
 
     #[test]

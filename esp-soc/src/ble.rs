@@ -47,6 +47,9 @@ pub enum LinkEvent {
     /// Jumperly patch J26: the guest asks to connect to a device that is not the peer (another
     /// board of the project, by its address).
     ConnectTo([u8; 6]),
+    /// Jumperly patch J32: the guest cancelled its pending `ConnectTo` (LE Create Connection
+    /// Cancel or HCI Reset).
+    ConnectCancelled([u8; 6]),
     Connected(bool),
     Disconnected,
     Reset,
@@ -106,6 +109,10 @@ pub struct Controller {
     /// Jumperly patch J27: the address type of the device the guest asked the host for (0 public:
     /// a board; 1 random: a device around the user, through the page).
     remote_peer_type: u8,
+    /// Jumperly patch J32: the address a LE Create Connection through the host waits for. The
+    /// initiator waits until it hears that device advertise or the guest cancels (Bluetooth Core
+    /// v5.4 Vol 4 Part E 7.8.12, 7.8.13): the host answers when the device advertises.
+    remote_pending: Option<[u8; 6]>,
     random: u64,
     local_name: [u8; 248],
     default_link_policy: u16,
@@ -129,6 +136,7 @@ impl Controller {
             address: ADDRESS,
             remote_connect: false,
             remote_peer_type: 0,
+            remote_pending: None,
             random: 0x3253_5045_424c_4531,
             local_name: [0; 248],
             default_link_policy: 0,
@@ -170,6 +178,15 @@ impl Controller {
         self.remote_connect = true;
     }
     fn connect(&mut self, guest_central: bool) { self.connect_with(guest_central, PEER, 0); }
+    /// LE Connection Complete with Unknown Connection Identifier (0x02), as after LE Create
+    /// Connection Cancel. Jumperly patch J27: not 0x3e (Connection Failed to be Established),
+    /// which the core's NimBLE does not expect and asserts on.
+    fn connection_failed(&mut self, addr: [u8; 6]) {
+        let mut e = vec![1, 0x02, 0, 0, 0, self.remote_peer_type];
+        e.extend_from_slice(&addr);
+        e.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+        self.event(0x3e, &e);
+    }
     fn connect_with(&mut self, guest_central: bool, peer: [u8; 6], peer_type: u8) {
         self.connected = true;
         self.advertising = false;
@@ -265,6 +282,7 @@ impl Controller {
                 self.advertising = false;
                 self.connected = false;
                 self.emit(LinkEvent::Reset);
+                if let Some(addr) = self.remote_pending.take() { self.emit(LinkEvent::ConnectCancelled(addr)); }
                 self.fragments.clear();
                 self.adv.clear();
                 self.scan_response.clear();
@@ -386,10 +404,19 @@ impl Controller {
                 // the host; its answer comes as `RemoteConnected` or `ConnectFailed`.
                 // Jumperly patch J27: a random address too (a device around the user, through the
                 // page).
+                // Jumperly patch J32: the connection stays pending until the host answers (the
+                // device advertises) or the guest cancels; a second one meanwhile is Command
+                // Disallowed (Core v5.4 Vol 4 Part E 7.8.12).
                 if self.remote_connect && p[4] == 0 && p[5] <= 1 && p[6..12] != PEER {
+                    if self.connected || self.remote_pending.is_some() {
+                        self.status(op, 0x0c);
+                        return;
+                    }
                     self.remote_peer_type = p[5];
-                    self.status(op, if self.connected { 0x0c } else { 0 });
-                    if !self.connected { self.emit(LinkEvent::ConnectTo(p[6..12].try_into().unwrap())); }
+                    self.status(op, 0);
+                    let addr: [u8; 6] = p[6..12].try_into().unwrap();
+                    self.remote_pending = Some(addr);
+                    self.emit(LinkEvent::ConnectTo(addr));
                     return;
                 }
                 if p[4] != 0 || p[5] != 0 || p[6..12] != PEER {
@@ -498,6 +525,16 @@ impl Controller {
                 let status = if p[7] > 1 { 0x12 } else if self.resolving.contains(&entry) { 0 } else { 2 };
                 self.complete(op, &[status]);
             }
+            LE_CREATE_CONNECTION_CANCEL => {
+                self.complete(op, &[0]);
+                // Jumperly patch J32: a pending connection through the host ends with LE Connection
+                // Complete, Unknown Connection Identifier (0x02), after the Command Complete (Core
+                // v5.4 Vol 4 Part E 7.8.13); the host forgets the request.
+                if let Some(addr) = self.remote_pending.take() {
+                    self.connection_failed(addr);
+                    self.emit(LinkEvent::ConnectCancelled(addr));
+                }
+            }
             READ_RSSI => self.complete(op, &[0, p[0], p[1], (-35i8) as u8]),
             HOST_COMPLETED_PACKETS => {} // Host Number Of Completed Packets has no completion event.
             SET_EVENT_MASK
@@ -517,7 +554,6 @@ impl Controller {
             | LE_SET_EVENT_MASK
             | LE_SET_RANDOM_ADDRESS
             | LE_SET_ADVERTISING_PARAMETERS
-            | LE_CREATE_CONNECTION_CANCEL
             | LE_CLEAR_FILTER_ACCEPT_LIST
             | LE_ADD_FILTER_ACCEPT_LIST
             | LE_REMOVE_FILTER_ACCEPT_LIST
@@ -620,16 +656,12 @@ impl HciController for Controller {
                     self.connect_with(false, central, 0);
                 }
                 LinkAction::RemoteConnected(peripheral) if !self.connected => {
+                    self.remote_pending = None;
                     self.connect_with(true, peripheral, self.remote_peer_type);
                 }
                 LinkAction::ConnectFailed(addr) => {
-                    // LE Connection Complete with Unknown Connection Identifier (0x02), as after
-                    // LE Create Connection Cancel. Jumperly patch J27: not 0x3e (Connection Failed
-                    // to be Established), which the core's NimBLE does not expect and asserts on.
-                    let mut e = vec![1, 0x02, 0, 0, 0, self.remote_peer_type];
-                    e.extend_from_slice(&addr);
-                    e.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
-                    self.event(0x3e, &e);
+                    self.remote_pending = None;
+                    self.connection_failed(addr);
                 }
                 LinkAction::Disconnect if self.connected => {
                     self.event(5, &[0, HANDLE as u8, 0, 0x13]);
