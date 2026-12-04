@@ -4,6 +4,16 @@ produced by parsing the TRM text: one entry per 1.8.N section with the 'Instruct
 import json, re, sys
 src, dst = sys.argv[1], sys.argv[2]
 trm = json.load(open(src))
+# TRM v1.8 1.8.220 prints the MV.QR word with 23 bits ("10 qu[2:1] 1111 qu[0] 000 qs[2:1] 000 qs[0]
+# 00100"). Espressif's assembler (xtensa-esp32s3-elf-as, esp-x32 2601) encodes mv.qr qu, qs for all
+# 64 pairs with four zeros between qs[2:1] and qs[0] (bits 9:6, qs[0] at bit 5): mv.qr q4, q1 is
+# 0xaf0024, as in esp-dsp's dsps_fft2r_sc16_aes3.
+mv = trm['MV.QR']
+assert [f.get('const') for f in mv['fields'] if f.get('wpos') == 7] == ['000'], 'MV.QR layout changed'
+mv['fields'] = [dict(f, const='0000', wpos=6) if f.get('wpos') == 7 else f for f in mv['fields']]
+mv['fields'] = [dict(f, wpos=5) if f.get('name') == 'qs' and f['lo'] == 0 else f for f in mv['fields']]
+mv['fields'] = [dict(f, wpos=0) if f.get('const') == '00100' else f for f in mv['fields']]
+mv['len'], mv['width_ok'] = 3, True
 ROLES = set()
 def role_of(name):
     n = name.lower()
@@ -66,6 +76,7 @@ def kind(mn):
         ld = 'LdKind::Ldbc' if x[4] else {'ip': 'LdKind::Ip', 'xp': 'LdKind::Xp', None: 'LdKind::None'}[x[3]]
         return f'Kind::Vmulas {{ signed: {str(x[1][0]=="s").lower()}, w: {x[1][1:]}, accx: {str(x[2]=="accx").lower()}, ld: {ld}, qup: {str(bool(x[5])).lower()} }}'
     if x := r(r'vsmulas\.(s8|s16)\.qacc(\.ld\.incp)?'): return f'Kind::Vsmulas {{ w: {x[1][1:]}, ld: {str(bool(x[2])).lower()} }}'
+    if r(r'cmul\.s16'): return 'Kind::CmulS16'
     if x := r(r'fft\.cmul\.s16\.(ld|st)\.xp'): return f'Kind::Cmul {{ store: {str(x[1]=="st").lower()} }}'
     if r(r'ld\.qr'): return 'Kind::LdQr'
     if r(r'st\.qr'): return 'Kind::StQr'

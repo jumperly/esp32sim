@@ -63,6 +63,8 @@ pub fn effects(p: &PieInsn, o: &Ops) -> QEffects {
             e.writes |= bits(&[Qu]);
         }
         Kind::Cmul { store: true } => e.reads = bits(&[Qx, Qy, Qv]),
+        // Half of qz stays, so qz is read as well as written.
+        Kind::CmulS16 => { e.reads = bits(&[Qx, Qy, Qz]); e.writes = bits(&[Qz]); }
         Kind::MvQr => { e.reads = bits(&[Qs, Qx]); e.writes = bits(&[Qu, Qa]); }
         Kind::Ldqa { .. } | Kind::LdAccx | Kind::StAccx | Kind::LdQacc { .. }
         | Kind::StQacc { .. } | Kind::LdUa | Kind::StUa | Kind::Ldf { .. }

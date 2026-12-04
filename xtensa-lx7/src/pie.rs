@@ -26,7 +26,7 @@ pub enum Kind {
     MoviA, MoviQ, ZeroQ, ZeroQacc, ZeroAccx, MovQacc { w: u8, signed: bool },
     Andq, Orq, Xorq, Notq, Vsl32, Vsr32, Slcxxp, Srcxxp, Slci, Srci, SrcQ { qup: bool, ld: Mode }, Srcmb { w: u8 }, SrsAccx,
     Arith { op: ArithOp, w: u8, ld: bool, st: bool }, Vcmp { cmp: Cmp, w: u8 }, Vrelu { w: u8 }, Vprelu { w: u8 }, Vzip { w: u8 }, Vunzip { w: u8 },
-    Vmulas { signed: bool, w: u8, accx: bool, ld: LdKind, qup: bool }, Vsmulas { w: u8, ld: bool }, Cmul { store: bool },
+    Vmulas { signed: bool, w: u8, accx: bool, ld: LdKind, qup: bool }, Vsmulas { w: u8, ld: bool }, Cmul { store: bool }, CmulS16,
     LdQr, StQr, MvQr, Unimpl,
 }
 
@@ -221,9 +221,16 @@ fn exec_table<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn) -> Result<(), Trap> 
                 set_lane(&mut r, wd, k, v as u64);
             }
             let dst = if o.has(Qz) { Qz } else { Qa };
+            // The store takes qv as it was before the instruction, also when qv is qa: esp-dsp's
+            // dsps_fft2r_sc16_aes3 (Espressif's compiler) stores a butterfly's difference and keeps
+            // its sum in one register that way (ee.vadds.s16.st.incp q3, a8, q3, q2, q1), and the
+            // library's FFT test expects the spectrum that gives. The memory access goes first, so a
+            // fault leaves every register as it was and the instruction restarts.
+            let loaded = if ldq { Some(ld(cpu, bus, ar!(As), 16)?) } else { None };
+            if stq { st(cpu, bus, ar!(As), 16, q!(Qv))?; }
             setq!(dst, r);
-            if ldq { let v = ld(cpu, bus, ar!(As), 16)?; setq!(Qu, v); post!(Mode::Incp); }
-            if stq { st(cpu, bus, ar!(As), 16, q!(Qv))?; post!(Mode::Incp); }
+            if let Some(v) = loaded { setq!(Qu, v); }
+            if ldq || stq { post!(Mode::Incp); }
         }
         Kind::Vcmp { cmp, w } => { let (x, y) = (q!(Qx), q!(Qy)); let wd = w as u32; let n = 128 / wd; let mut r = 0u128; for k in 0..n { let (a, b) = (lane(x, wd, k), lane(y, wd, k)); let t = match cmp { Cmp::Eq => a == b, Cmp::Lt => a < b, Cmp::Gt => a > b }; if t { set_lane(&mut r, wd, k, u64::MAX); } } setq!(Qa, r); }
         Kind::Vrelu { w } => { let wd = w as u32; let n = 128 / wd; let alpha = sext(ar!(Ax) as i64, wd); let sh = ar!(Ay) & if w == 8 { 0x1f } else { 0x3f }; let mut q = q!(Qs); for k in 0..n { let v = lane(q, wd, k); if v <= 0 { set_lane(&mut q, wd, k, ((v * alpha) >> sh) as u64); } } setq!(Qs, q); }
@@ -286,6 +293,25 @@ fn exec_table<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn) -> Result<(), Trap> 
             set_lane(&mut v, 32, 3, fft_cmul(x, q!(Qy), sel, sar) as u64);
             st(cpu, bus, ar!(As), 16, v)?;
             post!(Mode::Xp);
+        }
+        Kind::CmulS16 => {
+            // TRM 1.8.4 pseudo-code: each 32-bit group holds a complex number, the real part in
+            // bits 15:0 and the imaginary part in 31:16 (the prose above it says the reverse; the
+            // pseudo-code and esp-dsp's interleaved re, im data agree). sel4 0 / 1 multiply the
+            // two groups of the low / high 64 bits, 2 / 3 the same groups by the conjugate of qx;
+            // the other 64 bits of qz stay. Each sum is shifted right by SAR[5:0] and truncated to
+            // 16 bits, as the signed product of the FFT form above.
+            let (x, y, sel) = (q!(Qx), q!(Qy), o.get(Sel) as u32 & 3);
+            let mut r = q!(Qz);
+            for pair in 2 * (sel & 1)..2 * (sel & 1) + 2 {
+                let (xr, xi) = (lane(x, 16, 2 * pair), lane(x, 16, 2 * pair + 1));
+                let (yr, yi) = (lane(y, 16, 2 * pair), lane(y, 16, 2 * pair + 1));
+                let (re, im) = if sel < 2 { (xr * yr - xi * yi, xr * yi + xi * yr) }
+                               else { (xr * yr + xi * yi, xr * yi - xi * yr) };
+                set_lane(&mut r, 16, 2 * pair, (re >> sar) as u64);
+                set_lane(&mut r, 16, 2 * pair + 1, (im >> sar) as u64);
+            }
+            setq!(Qz, r);
         }
         Kind::LdQr => { let v = ld(cpu, bus, ar!(As).wrapping_add(o.get(Imm) as u32), 16)?; setq!(Qu, v); }
         Kind::StQr => { st(cpu, bus, ar!(As).wrapping_add(o.get(Imm) as u32), 16, q!(Qs))?; }

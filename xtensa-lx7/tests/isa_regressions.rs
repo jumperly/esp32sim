@@ -147,3 +147,88 @@ fn fft_load_fault_preserves_aliased_inputs_for_restart() {
     assert_eq!(cpu.qr[4], u128::from_le_bytes([0xa5; 16]));
     assert_eq!(cpu.get_ar(2), BASE + 0x63);
 }
+
+fn cmul(sel: u32) -> u32 {
+    // TRM 1.8.4 word: 10 qz[2:1] 1110 qz[0] qy[2] 0 qy[1:0] qx[2:0] 00 sel4[1:0] 0100;
+    // qz=q3, qx=q1, qy=q2.
+    0b10 << 22 | 1 << 20 | 0b1110 << 16 | 1 << 15 | 0b10 << 11 | 1 << 8 | sel << 4 | 0b0100
+}
+
+#[test]
+fn complex_multiply_updates_the_half_of_qz_that_sel4_names() {
+    // TRM 1.8.4 pseudo-code with qx = q1, qy = q2, SAR = 1: sel4 0 / 1 are x * y on the low /
+    // high 64 bits, 2 / 3 conj(x) * y; the real part is bits 15:0 of each 32-bit group.
+    let results = [
+        [55, -10, 45, 190, 500, 600, 700, 800],
+        [100, 200, 300, 400, -65, -410, 715, -10],
+        [-25, 50, -195, -10, 500, 600, 700, 800],
+        [100, 200, 300, 400, 415, 10, -85, 710],
+    ];
+    for (sel, expected) in results.into_iter().enumerate() {
+        let (mut cpu, mut ram) = fft_state();
+        let insn = decode(BASE, cmul(sel as u32).to_le_bytes());
+        assert_eq!((insn.op, insn.len), (Op::Pie, 3));
+        assert_eq!(pie::format(insn.raw, insn.imm as usize), format!("ee.cmul.s16\tq3, q1, q2, {sel}"));
+        let effects = pie_timing::insn_effects(&insn);
+        assert_eq!((effects.reads, effects.writes), (0b1110, 0b1000));
+        let before = cpu.qr;
+        pie::exec(&mut cpu, &mut ram, &insn).unwrap();
+        assert_eq!(cpu.qr[3], lanes(expected), "sel4={sel}");
+        assert_eq!((cpu.qr[1], cpu.qr[2]), (before[1], before[2]));
+    }
+}
+
+#[test]
+fn complex_multiply_by_a_q15_twiddle_as_the_esp_dsp_fft_does() {
+    // dsps_fft2r_sc16_aes3: SAR = 16, a twiddle (32767, 0) / (0, 32767) times the data by the
+    // conjugate (sel4 2 / 3): the data halved, and the data turned by -90 degrees, halved.
+    let (mut cpu, mut ram) = fft_state();
+    cpu.sar = 16;
+    cpu.qr[1] = lanes([32767, 0, 32767, 0, 0, 32767, 0, 32767]);
+    cpu.qr[2] = lanes([1000, -2000, -3001, 4001, 1000, -2000, -3001, 4001]);
+    for sel in [2, 3] {
+        pie::exec(&mut cpu, &mut ram, &decode(BASE, cmul(sel).to_le_bytes())).unwrap();
+    }
+    // (32767 * v) >> 16 rounds toward minus infinity: 1000 -> 499, -3001 -> -1501.
+    assert_eq!(cpu.qr[3], lanes([499, -1000, -1501, 2000, -1000, -500, 2000, 1500]));
+}
+
+#[test]
+fn mv_qr_decodes_as_the_assembler_encodes_it() {
+    // TRM 1.8.220 prints a 23-bit word; xtensa-esp32s3-elf-as (esp-x32 2601) encodes mv.qr qu, qs as
+    // 10 qu[2:1] 1111 qu[0] 000 qs[2:1] 0000 qs[0] 00100 (mv.qr q4, q1 = 0xaf0024 in esp-dsp).
+    let word = |u: u32, s: u32| 0x8f_0004 | (u >> 1) << 20 | (u & 1) << 15 | (s >> 1) << 10 | (s & 1) << 5;
+    assert_eq!(word(4, 1), 0xaf_0024);
+    for u in 0..8 {
+        for s in 0..8 {
+            let (mut cpu, mut ram) = fft_state();
+            for (k, q) in cpu.qr.iter_mut().enumerate() { *q = 0x0101_0101_0101_0101_0101_0101_0101_0101 * (k as u128 + 1); }
+            let insn = decode(BASE, word(u, s).to_le_bytes());
+            assert_eq!((insn.op, insn.len), (Op::Pie, 3), "{:06x}", word(u, s));
+            assert_eq!(pie::format(insn.raw, insn.imm as usize), format!("mv.qr\tq{u}, q{s}"));
+            let mut expected = cpu.qr;
+            expected[u as usize] = cpu.qr[s as usize];
+            pie::exec(&mut cpu, &mut ram, &insn).unwrap();
+            assert_eq!(cpu.qr, expected, "mv.qr q{u}, q{s}");
+        }
+    }
+}
+
+#[test]
+fn a_vector_store_takes_qv_before_the_result_replaces_it() {
+    // esp-dsp dsps_fft2r_sc16_aes3: ee.vadds.s16.st.incp q3, a8, q3, q2, q1 (0xe4bb808e) stores the
+    // butterfly's difference already in q3 and keeps the sum q2 + q1 in q3. A store fault leaves
+    // every register, so the instruction restarts with the same inputs.
+    let (mut cpu, mut ram) = fft_state();
+    let insn = decode(BASE, 0xe4bb_808e_u32.to_le_bytes());
+    assert_eq!(pie::format(insn.raw, insn.imm as usize), "ee.vadds.s16.st.incp\tq3, a8, q3, q2, q1");
+    let before = cpu.qr;
+    cpu.set_ar(8, BASE + 0x1000);
+    assert!(pie::exec(&mut cpu, &mut ram, &insn).is_err());
+    assert_eq!((cpu.qr, cpu.get_ar(8)), (before, BASE + 0x1000));
+    cpu.set_ar(8, BASE + 0x43);
+    pie::exec(&mut cpu, &mut ram, &insn).unwrap();
+    assert_eq!(&ram.mem[0x40..0x50], &before[3].to_le_bytes());
+    assert_eq!(cpu.qr[3], lanes([13, -16, 25, -34, 57, -68, 79, -70]));
+    assert_eq!(cpu.get_ar(8), BASE + 0x53);
+}
