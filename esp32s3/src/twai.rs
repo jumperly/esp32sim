@@ -1,11 +1,12 @@
 //! ESP32-S3 TWAI controller model.
 //!
 //! The register file follows the ESP32-S3 TWAI/SJA1000-compatible layout. The
-//! bus engine below implements classic 11-bit CAN frames at the configured
-//! bit timing and exposes TXD/RXD through GPIO-matrix signal 116. The external
+//! bus engine below implements classic CAN frames, base (11-bit identifier) and
+//! extended (29-bit), at the configured bit timing and exposes TXD/RXD through
+//! GPIO-matrix signal 116. The external
 //! transceiver and CANH/CANL network remain electrical SimEngine components.
 
-use crate::can::{decode_frame, encode_frame, CanFrame, DecodeError};
+use crate::can::{decode_frame, encode_frame, CanFrame, CanId, DecodeError};
 use emu_core::ClockDomain;
 use esp_periph::{Device, WriteEffect};
 
@@ -423,22 +424,27 @@ impl Twai {
         self.tx_ack_slot = encoded.ack_slot;
     }
 
+    /// The frame in the transmit buffer (TRM 31.5.4, Tables 31.5-3 to 31.5-10): FF in the frame
+    /// information selects the extended layout, four identifier bytes (ID.28 first) before the
+    /// data instead of two.
     fn tx_frame(&self) -> Option<CanFrame> {
         let info = self.tx[0];
         let dlc = (info & 0x0f).min(8) as usize;
-        if info & 0x80 != 0 || (info & 0x0f) > 8 {
+        if (info & 0x0f) > 8 {
             return None;
         }
-        let id = ((self.tx[1] as u16) << 3) | ((self.tx[2] as u16) >> 5);
-        if id > 0x7ff {
-            return None;
-        }
+        let (id, data_at) = if info & 0x80 != 0 {
+            let id = u32::from_be_bytes([self.tx[1], self.tx[2], self.tx[3], self.tx[4]]) >> 3;
+            (CanId::Extended(id), 5)
+        } else {
+            (CanId::Standard(((self.tx[1] as u16) << 3) | ((self.tx[2] as u16) >> 5)), 3)
+        };
         if info & 0x40 != 0 {
             Some(CanFrame::Remote { id, dlc: dlc as u8 })
         } else {
             Some(CanFrame::Data {
                 id,
-                data: self.tx[3..3 + dlc].to_vec(),
+                data: self.tx[data_at..data_at + dlc].to_vec(),
             })
         }
     }
@@ -590,9 +596,7 @@ impl Twai {
                                 (ErrorKind::Stuff, 0x08)
                             }
                             DecodeError::CrcMismatch { .. } => (ErrorKind::Crc, 0x08),
-                            DecodeError::InvalidDlc { .. }
-                            | DecodeError::ReservedBitSet
-                            | DecodeError::ExtendedFrameNotSupported => (ErrorKind::Form, 0x04),
+                            DecodeError::InvalidDlc { .. } => (ErrorKind::Form, 0x04),
                             DecodeError::InvalidStartOfFrame { .. }
                             | DecodeError::Truncated { .. }
                             | DecodeError::MissingStuffBit { .. } => {
@@ -711,29 +715,66 @@ impl Twai {
         self.rx_self = false;
     }
 
+    /// The acceptance filter (TRM 31.5.6; SJA1000 data sheet 6.4.15, Figures 9 to 12): the code
+    /// and mask bytes against the frame's receive-buffer bytes, a mask bit 1 being "don't care".
+    /// Single filter mode (TWAI_RX_FILTER_MODE set): a base frame's identifier, RTR and data
+    /// bytes 1 and 2 (the low nibble of byte 1 unused); an extended frame's identifier and RTR.
+    /// Dual filter mode: a base frame passes filter 1 (identifier, RTR, data byte 1 split over
+    /// the low nibbles of bytes 1 and 3) or filter 2 (identifier, RTR); an extended frame either
+    /// filter of ID.28 to ID.13. Data bytes a frame lacks (a remote frame, a shorter DLC) are not
+    /// compared.
     fn accepts(&self, frame: &CanFrame) -> bool {
-        let buffer = Self::frame_buffer(frame, false);
-        (0..4).all(|index| {
-            ((buffer[index + 1] ^ self.acceptance_code[index]) & !self.acceptance_mask[index]) == 0
-        })
+        let (code, mask) = (self.acceptance_code, self.acceptance_mask);
+        let b = Self::frame_buffer(frame, false);
+        let len = match frame {
+            CanFrame::Data { data, .. } => data.len().min(8),
+            CanFrame::Remote { .. } => 0,
+        };
+        // `value` matches filter byte `k` on the bits `care`.
+        let ok = |value: u8, k: usize, care: u8| ((value ^ code[k]) & !mask[k] & care) == 0;
+        let extended = b[0] & 0x80 != 0;
+        if self.mode & MODE_AFM != 0 {
+            if extended {
+                ok(b[1], 0, 0xff) && ok(b[2], 1, 0xff) && ok(b[3], 2, 0xff) && ok(b[4], 3, 0xfc)
+            } else {
+                ok(b[1], 0, 0xff)
+                    && ok(b[2], 1, 0xf0)
+                    && (len < 1 || ok(b[3], 2, 0xff))
+                    && (len < 2 || ok(b[4], 3, 0xff))
+            }
+        } else if extended {
+            (ok(b[1], 0, 0xff) && ok(b[2], 1, 0xff)) || (ok(b[1], 2, 0xff) && ok(b[2], 3, 0xff))
+        } else {
+            let data1 = len < 1 || (ok(b[3] >> 4, 1, 0x0f) && ok(b[3] & 0x0f, 3, 0x0f));
+            (ok(b[1], 0, 0xff) && ok(b[2], 1, 0xf0) && data1) || (ok(b[1], 2, 0xff) && ok(b[2], 3, 0xf0))
+        }
     }
 
+    /// A frame in the receive-buffer layout (TRM 31.5.4; SJA1000 data sheet Tables 34 to 41,
+    /// which also put RTR into bit 4 of a base frame's identifier 2 and bit 2 of an extended
+    /// frame's identifier 4).
     fn frame_buffer(frame: &CanFrame, self_rx: bool) -> [u8; 13] {
         let mut buffer = [0; 13];
-        match frame {
-            CanFrame::Data { id, data } => {
-                buffer[0] = (data.len().min(8) as u8) & 0x0f;
+        let (id, rtr, dlc, data): (CanId, bool, u8, &[u8]) = match frame {
+            CanFrame::Data { id, data } => (*id, false, data.len().min(8) as u8, data),
+            CanFrame::Remote { id, dlc } => (*id, true, *dlc, &[]),
+        };
+        buffer[0] = (dlc & 0x0f) | (u8::from(rtr) << 6);
+        let data_at = match id {
+            CanId::Standard(id) => {
                 buffer[1] = (id >> 3) as u8;
-                buffer[2] = ((id & 0x07) << 5) as u8;
-                for (index, byte) in data.iter().take(8).enumerate() {
-                    buffer[3 + index] = *byte;
-                }
+                buffer[2] = ((id & 0x07) << 5) as u8 | (u8::from(rtr) << 4);
+                3
             }
-            CanFrame::Remote { id, dlc } => {
-                buffer[0] = (dlc & 0x0f) | (1 << 6);
-                buffer[1] = (id >> 3) as u8;
-                buffer[2] = ((id & 0x07) << 5) as u8;
+            CanId::Extended(id) => {
+                buffer[0] |= 0x80;
+                buffer[1..5].copy_from_slice(&(id << 3).to_be_bytes());
+                buffer[4] |= u8::from(rtr) << 2;
+                5
             }
+        };
+        for (index, byte) in data.iter().take(8).enumerate() {
+            buffer[data_at + index] = *byte;
         }
         if self_rx {
             buffer[0] |= 1 << 4;
@@ -1147,7 +1188,7 @@ mod tests {
 
     #[test]
     fn receiver_stuff_error_increments_rec_and_reports_the_receive_segment() {
-        let frame = CanFrame::Data { id: 0x7ff, data: vec![0xff; 8] };
+        let frame = CanFrame::Data { id: CanId::Standard(0x7ff), data: vec![0xff; 8] };
         let mut bits = encode_frame(&frame).unwrap().bits;
         bits[6] = true;
 
@@ -1170,7 +1211,7 @@ mod tests {
 
     #[test]
     fn receiver_crc_error_increments_rec_and_reports_crc_error_code() {
-        let frame = CanFrame::Data { id: 0x123, data: vec![0x11, 0x22, 0x33] };
+        let frame = CanFrame::Data { id: CanId::Standard(0x123), data: vec![0x11, 0x22, 0x33] };
         let mut bits = encode_frame(&frame).unwrap().bits;
         bits[44] = !bits[44];
 
@@ -1317,6 +1358,7 @@ mod tests {
     #[test]
     fn acceptance_filter_compares_standard_identifier_and_data_prefix() {
         let mut twai = Twai::new();
+        twai.write(0x00, MODE_RM | MODE_AFM); // single filter mode
         twai.write(0x40, 0x24);
         twai.write(0x44, 0x60);
         twai.write(0x48, 0x11);
@@ -1325,9 +1367,99 @@ mod tests {
         twai.write(0x54, 0x00);
         twai.write(0x58, 0xff);
         twai.write(0x5c, 0xff);
-        let frame = CanFrame::Data { id: 0x123, data: vec![0x11, 0x22] };
+        let frame = CanFrame::Data { id: CanId::Standard(0x123), data: vec![0x11, 0x22] };
         assert!(twai.accepts(&frame));
-        let rejected = CanFrame::Data { id: 0x124, data: vec![0x11, 0x22] };
+        let rejected = CanFrame::Data { id: CanId::Standard(0x124), data: vec![0x11, 0x22] };
         assert!(!twai.accepts(&rejected));
+    }
+
+    fn write_codes(twai: &mut Twai, code: [u32; 4], mask: [u32; 4]) {
+        for k in 0..4 {
+            twai.write(0x40 + 4 * k as u32, code[k]);
+            twai.write(0x50 + 4 * k as u32, mask[k]);
+        }
+    }
+
+    #[test]
+    fn self_test_sends_and_receives_an_extended_data_frame() {
+        // TRM Tables 31.5-3, 31.5-7 to 31.5-10: FF, then ID.28-21, ID.20-13, ID.12-5, ID.4-0 << 3,
+        // then the data bytes.
+        let mut twai = Twai::new();
+        configure_500k(&mut twai, MODE_STM | MODE_AFM);
+        let id = 0x1abc_de12u32;
+        twai.write(0x40, 0x88);
+        for (k, byte) in (id << 3).to_be_bytes().iter().enumerate() {
+            twai.write(0x44 + 4 * k as u32, *byte as u32);
+        }
+        for k in 0..8 {
+            twai.write(0x54 + 4 * k, k + 1);
+        }
+        assert_eq!(twai.tx_frame(), Some(CanFrame::Data { id: CanId::Extended(id), data: vec![1, 2, 3, 4, 5, 6, 7, 8] }));
+        twai.write(0x04, CMD_SRR);
+        twai.on_rx_level(true);
+        advance(&mut twai, |t| t.tx_bits.get(t.tx_index).copied().unwrap_or(true), 1000);
+
+        assert!(!twai.tx_pending);
+        assert!(twai.tx_complete);
+        assert!(twai.rx_full);
+        assert_eq!(twai.rx[0], 0x88 | 0x10);
+        assert_eq!(&twai.rx[1..5], &(id << 3).to_be_bytes());
+        assert_eq!(&twai.rx[5..13], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn receive_buffer_carries_rtr_beside_the_identifier() {
+        // SJA1000 data sheet Tables 36 and 41: RTR in bit 4 of a base frame's identifier 2, in
+        // bit 2 of an extended frame's identifier 4.
+        let extended = CanFrame::Remote { id: CanId::Extended(0x0abc_de21), dlc: 2 };
+        assert_eq!(&Twai::frame_buffer(&extended, false)[..5], &[0xc2, 0x55, 0xe6, 0xf1, 0x0c]);
+        let base = CanFrame::Remote { id: CanId::Standard(0x456), dlc: 4 };
+        assert_eq!(&Twai::frame_buffer(&base, false)[..3], &[0x44, 0x8a, 0xd0]);
+    }
+
+    #[test]
+    fn single_filter_compares_an_extended_identifier_and_rtr() {
+        let mut twai = Twai::new();
+        twai.write(0x00, MODE_RM | MODE_AFM);
+        let code = (0x1abc_de12u32 << 3).to_be_bytes().map(u32::from);
+        write_codes(&mut twai, code, [0, 0, 0, 0x03]);
+        let data = |id: u32| CanFrame::Data { id: CanId::Extended(id), data: vec![1] };
+        assert!(twai.accepts(&data(0x1abc_de12)));
+        assert!(!twai.accepts(&data(0x1abc_de13)));
+        assert!(!twai.accepts(&CanFrame::Remote { id: CanId::Extended(0x1abc_de12), dlc: 1 }));
+    }
+
+    #[test]
+    fn single_filter_skips_the_data_bytes_a_base_frame_lacks() {
+        // SJA1000 data sheet 6.4.15.1: accepted also without data bytes (RTR) or with one only.
+        let mut twai = Twai::new();
+        twai.write(0x00, MODE_RM | MODE_AFM);
+        write_codes(&mut twai, [0x24, 0x60, 0x11, 0x22], [0, 0x0f, 0, 0]);
+        let data = |bytes: Vec<u8>| CanFrame::Data { id: CanId::Standard(0x123), data: bytes };
+        assert!(twai.accepts(&data(vec![0x11, 0x22, 0x33])));
+        assert!(twai.accepts(&data(vec![0x11])));
+        assert!(twai.accepts(&data(vec![])));
+        assert!(!twai.accepts(&data(vec![0x12])));
+        assert!(!twai.accepts(&CanFrame::Remote { id: CanId::Standard(0x123), dlc: 0 }));
+    }
+
+    #[test]
+    fn dual_filters_accept_on_either_filter() {
+        // SJA1000 data sheet 6.4.15.2, Figures 11 and 12. Filter 1: ID 0x123, RTR 0, data byte 1
+        // 0xa5 (high nibble in ACR1, low nibble in ACR3); filter 2: ID 0x456, RTR 1.
+        let mut twai = Twai::new();
+        twai.write(0x00, MODE_RM);
+        write_codes(&mut twai, [0x24, 0x6a, 0x8a, 0xd5], [0; 4]);
+        let data = |id: u16, bytes: Vec<u8>| CanFrame::Data { id: CanId::Standard(id), data: bytes };
+        assert!(twai.accepts(&data(0x123, vec![0xa5, 0x00])));
+        assert!(!twai.accepts(&data(0x123, vec![0xa4])));
+        assert!(twai.accepts(&data(0x123, vec![])), "no data byte: the part up to RTR decides");
+        assert!(twai.accepts(&CanFrame::Remote { id: CanId::Standard(0x456), dlc: 3 }));
+        assert!(!twai.accepts(&data(0x456, vec![0xa5])));
+        // An extended frame: either filter's two bytes against ID.28 to ID.13.
+        let extended = |id: u32| CanFrame::Data { id: CanId::Extended(id), data: vec![] };
+        assert!(twai.accepts(&extended(0x246a << 13 | 0x1fff)));
+        assert!(twai.accepts(&extended(0x8ad5 << 13)));
+        assert!(!twai.accepts(&extended(0x246b << 13)));
     }
 }
