@@ -23,6 +23,9 @@ const INT_EPI: u32 = 1 << 5;
 const INT_ALI: u32 = 1 << 6;
 const INT_BEI: u32 = 1 << 7;
 
+const STATUS_ES: u32 = 1 << 6;
+const STATUS_BS: u32 = 1 << 7;
+
 const CMD_TR: u32 = 1 << 0;
 const CMD_AT: u32 = 1 << 1;
 const CMD_RRB: u32 = 1 << 2;
@@ -249,9 +252,9 @@ impl Twai {
         if self.rx_active { status |= 1 << 4; } // RS
         if self.tx_active { status |= 1 << 5; } // TS
         if self.rx_err >= self.warning_limit as u16 || self.tx_err >= self.warning_limit as u16 {
-            status |= 1 << 6; // ES
+            status |= STATUS_ES;
         }
-        if self.bus_off { status |= 1 << 7; } // BS
+        if self.bus_off { status |= STATUS_BS; }
         if self.overrun { status |= 1 << 8; } // MS
         status
     }
@@ -310,9 +313,15 @@ impl Twai {
             0x18 if self.in_reset() => self.timing0 = value & 0xffff,
             0x1c if self.in_reset() => self.timing1 = value & 0xff,
             0x2c | 0x30 => {}
-            0x34 if self.in_reset() => self.warning_limit = value & 0xff,
-            0x38 if self.in_reset() => self.rx_err = (value & 0xff) as u16,
-            0x3c if self.in_reset() => self.tx_err = (value & 0xff) as u16,
+            0x34 | 0x38 | 0x3c if self.in_reset() => {
+                let before = self.error_state();
+                match off {
+                    0x34 => self.warning_limit = value & 0xff,
+                    0x38 => self.rx_err = (value & 0xff) as u16,
+                    _ => self.tx_err = (value & 0xff) as u16,
+                }
+                self.error_state_changed(before);
+            }
             0x40..=0x70 if off & 3 == 0 && self.in_reset() => {
                 let index = ((off - 0x40) / 4) as usize;
                 match index {
@@ -402,14 +411,14 @@ impl Twai {
         }
         let Some(frame) = self.tx_frame() else {
             self.set_error_code(ErrorKind::Form, false, 0x0b);
-            self.int_raw |= INT_EI | INT_BEI;
+            self.int_raw |= INT_BEI;
             self.tx_complete = false;
             self.int_raw |= INT_TI;
             return;
         };
         let Ok(encoded) = encode_frame(&frame) else {
             self.set_error_code(ErrorKind::Form, false, 0x0b);
-            self.int_raw |= INT_EI | INT_BEI;
+            self.int_raw |= INT_BEI;
             self.tx_complete = false;
             self.int_raw |= INT_TI;
             return;
@@ -669,9 +678,11 @@ impl Twai {
                 // transmitter's ACK error only costs TEC +8 if a dominant bit
                 // is observed during its passive error flag.
                 if self.passive_ack_penalty_pending && !bus {
+                    let before = self.error_state();
                     self.passive_ack_penalty_pending = false;
                     self.tx_err = self.tx_err.saturating_add(8);
                     self.check_bus_off();
+                    self.error_state_changed(before);
                 }
                 if count == 5 {
                     self.passive_ack_penalty_pending = false;
@@ -693,6 +704,7 @@ impl Twai {
     }
 
     fn finish_rx(&mut self) {
+        let before = self.error_state();
         if let Some(frame) = self.rx_frame.take() {
             if self.rx_store && self.accepts(&frame) {
                 if self.rx_full {
@@ -705,7 +717,10 @@ impl Twai {
                     self.int_raw |= INT_RI;
                 }
             }
-            self.rx_err = self.rx_err.saturating_sub(1);
+            // TRM 31.5.1.2: in listen-only mode "The error counters will remain frozen".
+            if !self.listen_only() {
+                self.rx_err = self.rx_err.saturating_sub(1);
+            }
         }
         self.rx_active = false;
         self.rx_phase = RxPhase::Idle;
@@ -713,6 +728,7 @@ impl Twai {
         self.rx_ack_active = false;
         self.rx_store = false;
         self.rx_self = false;
+        self.error_state_changed(before);
     }
 
     /// The acceptance filter (TRM 31.5.6; SJA1000 data sheet 6.4.15, Figures 9 to 12): the code
@@ -783,13 +799,14 @@ impl Twai {
     }
 
     fn enter_tx_error(&mut self, kind: ErrorKind, segment: u8) {
-        let was_passive = self.error_passive();
+        let before = self.error_state();
+        let was_passive = before.1;
         self.passive_ack_penalty_pending = was_passive && kind == ErrorKind::Ack;
         if !self.passive_ack_penalty_pending {
             self.tx_err = self.tx_err.saturating_add(8);
         }
         self.set_error_code(kind, false, segment);
-        self.int_raw |= INT_EI | INT_BEI;
+        self.int_raw |= INT_BEI;
         // The error that crosses the passive threshold still sends an active flag.
         self.error_flag_dominant = !was_passive;
         self.tx_active = false;
@@ -809,43 +826,68 @@ impl Twai {
         } else {
             self.tx_waiting = true;
         }
-        if !was_passive && self.error_passive() {
-            self.int_raw |= INT_EPI;
-        }
+        self.error_state_changed(before);
         self.sync_request = true;
     }
 
     fn enter_rx_error(&mut self, kind: ErrorKind, segment: u8) {
-        let was_passive = self.error_passive();
+        let before = self.error_state();
+        let was_passive = before.1;
         self.passive_ack_penalty_pending = false;
-        self.rx_err = self.rx_err.saturating_add(1).min(128);
+        // TRM 31.5.1.2: in listen-only mode "The error counters will remain frozen" (TWAI_MODE_REG:
+        // listen-only mode does not update the RX error counter).
+        if !self.listen_only() {
+            self.rx_err = self.rx_err.saturating_add(1).min(128);
+        }
         self.set_error_code(kind, true, segment);
-        self.int_raw |= INT_EI | INT_BEI;
+        self.int_raw |= INT_BEI;
         self.error_flag_dominant = !was_passive;
         self.rx_phase = RxPhase::ErrorFlag(0);
         self.rx_wire_bits.clear();
         self.rx_frame = None;
         self.rx_store = false;
         self.rx_ack_active = false;
-        if !was_passive && self.error_passive() {
-            self.int_raw |= INT_EPI;
-        }
+        self.error_state_changed(before);
     }
 
+    /// TRM 31.5.7.3: past a TEC of 255 the controller sets REC to 0 and TEC to 127, sets
+    /// TWAI_BUS_OFF_ST and enters reset mode. The caller raises the interrupts of the change
+    /// (`error_state_changed`).
     fn check_bus_off(&mut self) -> bool {
         if self.tx_err < 256 {
             return false;
         }
         self.bus_off = true;
         self.mode |= MODE_RM;
-        self.tx_err = 128;
+        self.tx_err = 127;
+        self.rx_err = 0;
         self.tx_pending = false;
         self.tx_waiting = false;
         self.tx_enabled = false;
         self.tx_complete = false;
-        self.int_raw |= INT_EI | INT_EPI;
         self.sync_request = true;
         true
+    }
+
+    /// TWAI_ERR_ST and TWAI_BUS_OFF_ST of the status register and whether an error counter is
+    /// past 127, taken before a change of the counters, the warning limit or bus-off.
+    fn error_state(&self) -> (u32, bool) {
+        (self.status() & (STATUS_ES | STATUS_BS), self.error_passive())
+    }
+
+    /// The interrupts of an error-state change since `before` (`error_state`). TRM 31.5.3.3 and
+    /// 31.5.7.1: the Error Warning Interrupt is triggered whenever TWAI_ERR_ST or TWAI_BUS_OFF_ST
+    /// changes, either way - not on every bus error, which is the Bus Error Interrupt (31.5.3.7).
+    /// TRM 31.5.3.5 and 31.5.7.2: the Error Passive Interrupt when the controller goes from Error
+    /// Active to Error Passive or back (SJA1000 data sheet: an error counter past 127).
+    fn error_state_changed(&mut self, before: (u32, bool)) {
+        let (flags, passive) = self.error_state();
+        if flags != before.0 {
+            self.int_raw |= INT_EI;
+        }
+        if passive != before.1 {
+            self.int_raw |= INT_EPI;
+        }
     }
 
     fn set_error_code(&mut self, kind: ErrorKind, receiving: bool, segment: u8) {
@@ -866,11 +908,13 @@ impl Twai {
     }
 
     fn complete_tx(&mut self) {
+        let before = self.error_state();
         self.tx_active = false;
         self.tx_pending = false;
         self.tx_waiting = false;
         self.tx_complete = true;
         self.tx_err = self.tx_err.saturating_sub(1);
+        self.error_state_changed(before);
         self.int_raw |= INT_TI;
         self.tx_level = true;
         self.sync_request = true;
@@ -947,12 +991,19 @@ impl Twai {
         self.sync_request = true;
     }
 
+    /// Bus-off recovery (TRM 31.5.7.3): 128 occurrences of 11 consecutive recessive bits, TEC
+    /// counting down from 127 at each one; at the end TWAI_BUS_OFF_ST clears. Both changes of
+    /// TWAI_ERR_ST / TWAI_BUS_OFF_ST on the way (TEC below the warning limit, recovery complete)
+    /// raise the Error Warning Interrupt, which the driver reads as "recovery in progress" and
+    /// "bus recovered" (twai_hal_decode_interrupt).
     fn sample_recovery(&mut self, bus: bool) {
+        let before = self.error_state();
         if bus {
             self.recovery_run += 1;
             if self.recovery_run == 11 {
                 self.recovery_run = 0;
                 self.recovery_sequences += 1;
+                self.tx_err = self.tx_err.saturating_sub(1);
             }
         } else {
             self.recovery_run = 0;
@@ -964,10 +1015,10 @@ impl Twai {
             self.rx_err = 0;
             self.rx_active = false;
             self.rx_phase = RxPhase::Idle;
-            self.int_raw |= INT_EPI;
             self.stop_tx_clock_if_idle();
             self.sync_request = true;
         }
+        self.error_state_changed(before);
     }
 }
 
@@ -989,8 +1040,12 @@ impl Device for Twai {
         Some(ClockDomain::Apb)
     }
 
+    /// The end of the bit whose sample closed a frame or an error frame (the last intermission
+    /// bit) still comes due: there a pending frame starts again (CAN 2.0 automatic
+    /// retransmission) even when the bus stays idle and no RX edge would start it.
     fn has_deadline(&self) -> bool {
         self.tx_active || self.rx_active || self.recovering || self.sample_pending
+            || self.event_phase == EventPhase::BitEnd
     }
 
     fn next_deadline(&self) -> Option<u64> {
@@ -1119,7 +1174,7 @@ mod tests {
         }
         assert_eq!(twai.tx_err, 8);
         assert_ne!(twai.int_raw & INT_BEI, 0);
-        assert_ne!(twai.int_raw & INT_EI, 0);
+        assert_eq!(twai.int_raw & INT_EI, 0, "TEC 8 leaves TWAI_ERR_ST clear (TRM 31.5.3.3)");
         assert_eq!(twai.err_code & (1 << 5), 0, "ECC.DIR is clear for a transmit error");
         assert_eq!(twai.rx_phase, RxPhase::ErrorFlag(0));
         assert!(twai.error_flag_dominant);
@@ -1184,6 +1239,131 @@ mod tests {
         assert!(twai.tx_level, "the current sampled bit must finish unchanged");
         twai.bit_end();
         assert!(!twai.tx_level, "the active error flag begins at the next bit boundary");
+    }
+
+    /// Feeds a whole frame as a receiver up to the ACK delimiter, where `ack_delimiter` is the
+    /// level on the bus (dominant: another node's error flag).
+    fn receive_to_ack_delimiter(twai: &mut Twai, frame: &CanFrame, ack_delimiter: bool) {
+        let encoded = encode_frame(frame).unwrap();
+        twai.rx_active = true;
+        twai.rx_phase = RxPhase::Frame;
+        twai.rx_store = true;
+        for (index, bit) in encoded.bits.iter().enumerate() {
+            if index == encoded.ack_slot {
+                twai.sample_rx(true); // nobody acknowledges
+                twai.sample_rx(ack_delimiter);
+                return;
+            }
+            twai.sample_rx(*bit);
+        }
+    }
+
+    #[test]
+    fn listen_only_mode_freezes_the_error_counters() {
+        // twai_hal_start() with CONFIG_TWAI_ERRATA_FIX_LISTEN_ONLY_DOM: REC = 128 in reset
+        // mode, latched interrupts read away, then listen-only operation.
+        let mut twai = Twai::new();
+        configure_500k(&mut twai, MODE_RM | MODE_LOM | MODE_AFM);
+        twai.write(0x3c, 0);
+        twai.write(0x38, 128);
+        twai.read(0x0c);
+        twai.write(0x00, MODE_LOM | MODE_AFM);
+
+        let frame = CanFrame::Data { id: CanId::Standard(0x321), data: vec![0xca, 0xfe] };
+        receive_to_ack_delimiter(&mut twai, &frame, false);
+        assert_eq!(twai.err_code, (1 << 6) | (1 << 5) | 0x0e, "form error in the ACK delimiter");
+        assert_eq!(twai.rx_err, 128, "TRM 31.5.1.2: the error counters remain frozen");
+        assert_eq!(twai.int_raw & (INT_EI | INT_EPI | INT_BEI), INT_BEI);
+
+        twai.int_raw = 0;
+        twai.rx_phase = RxPhase::Idle;
+        twai.rx_active = false;
+        twai.rx_frame = Some(frame);
+        twai.rx_store = true;
+        twai.finish_rx();
+        assert!(twai.rx_full);
+        assert_eq!(twai.rx_err, 128, "a frame received in listen-only mode leaves REC as it is");
+        assert_eq!(twai.int_raw & (INT_EI | INT_EPI), 0);
+    }
+
+    #[test]
+    fn error_warning_interrupt_follows_the_error_status_only() {
+        let mut twai = Twai::new();
+        configure_500k(&mut twai, MODE_AFM);
+        for error in 1..=12 {
+            twai.int_raw = 0;
+            twai.tx_pending = true;
+            twai.tx_active = true;
+            twai.enter_tx_error(ErrorKind::Bit, 0x00);
+            assert_ne!(twai.int_raw & INT_BEI, 0);
+            // TEC 8 .. 88 below the default limit of 96; the twelfth error reaches it.
+            assert_eq!(twai.int_raw & INT_EI != 0, error == 12, "error {error}");
+            assert_eq!(twai.int_raw & INT_EPI, 0);
+        }
+        assert_eq!(twai.tx_err, 96);
+
+        twai.int_raw = 0;
+        twai.complete_tx();
+        assert_eq!(twai.tx_err, 95);
+        assert_ne!(twai.int_raw & INT_EI, 0, "TWAI_ERR_ST back to 0 is a change too");
+
+        twai.tx_err = 128;
+        twai.int_raw = 0;
+        twai.complete_tx();
+        assert_eq!(twai.tx_err, 127);
+        assert_eq!(twai.int_raw & (INT_EI | INT_EPI), INT_EPI, "error passive back to active");
+    }
+
+    #[test]
+    fn a_frame_that_never_reaches_the_bus_is_retried_until_bus_off_and_recovers() {
+        // TX goes nowhere, RX stays recessive: a bit error on every start of frame, and no RX
+        // edge ever restarts the frame - the end of the last intermission bit does.
+        let mut twai = Twai::new();
+        configure_500k(&mut twai, MODE_AFM);
+        write_standard_tx(&mut twai, 0x321, &[0xca, 0xfe]);
+        twai.write(0x04, CMD_TR);
+        twai.on_rx_level(true);
+        let mut raised = 0;
+        let mut errors = 0;
+        let mut cycles = 0u64;
+        while !twai.bus_off && cycles < 400_000 {
+            twai.tick(1);
+            cycles += 1;
+            if twai.take_sample_pending() {
+                twai.sample_bus(true);
+            }
+            if twai.int_raw & INT_BEI != 0 {
+                errors += 1;
+            }
+            raised |= twai.read(0x0c);
+        }
+        assert!(twai.bus_off, "bus-off after {errors} errors in {cycles} cycles");
+        assert_eq!(errors, 32, "TEC +8 per bit error up to 256");
+        assert_eq!(raised & (INT_EI | INT_EPI | INT_BEI), INT_EI | INT_EPI | INT_BEI);
+
+        twai.write(0x00, MODE_AFM);
+        assert!(twai.recovering);
+        while twai.bus_off && cycles < 800_000 {
+            twai.tick(1);
+            cycles += 1;
+            if twai.take_sample_pending() {
+                twai.sample_bus(true);
+            }
+        }
+        assert!(!twai.bus_off);
+        assert_eq!((twai.tx_err, twai.rx_err), (0, 0));
+    }
+
+    #[test]
+    fn counter_writes_in_reset_mode_change_the_error_status() {
+        let mut twai = Twai::new();
+        twai.write(0x00, MODE_RM);
+        twai.write(0x38, 128);
+        assert_eq!(twai.int_raw & (INT_EI | INT_EPI), INT_EI | INT_EPI);
+        twai.read(0x0c);
+        twai.write(0x34, 200);
+        assert_eq!(twai.status() & STATUS_ES, 0);
+        assert_ne!(twai.int_raw & INT_EI, 0);
     }
 
     #[test]
@@ -1308,11 +1488,16 @@ mod tests {
         twai.tx_pending = true;
         twai.tx_active = true;
 
+        twai.rx_err = 5;
         twai.enter_tx_error(ErrorKind::Bit, 0x00);
 
         assert!(twai.bus_off);
         assert!(twai.in_reset());
         assert!(!twai.tx_enabled);
+        // TRM 31.5.7.3: REC 0, TEC 127, TWAI_BUS_OFF_ST set (an Error Warning Interrupt).
+        assert_eq!((twai.tx_err, twai.rx_err), (127, 0));
+        assert_eq!(twai.status() & (STATUS_ES | STATUS_BS), STATUS_ES | STATUS_BS);
+        assert_ne!(twai.int_raw & INT_EI, 0);
         assert_ne!(twai.int_raw & INT_EPI, 0);
     }
 
@@ -1320,19 +1505,28 @@ mod tests {
     fn bus_off_recovery_requires_128_sequences_of_11_recessive_bits() {
         let mut twai = Twai::new();
         twai.bus_off = true;
-        twai.tx_err = 255;
+        twai.tx_err = 127;
         twai.write_mode(0);
         assert!(twai.recovering);
 
-        for _ in 0..(127 * 11) { twai.sample_recovery(true); }
+        // TEC counts the sequences down; below the warning limit of 96 TWAI_ERR_ST clears while
+        // TWAI_BUS_OFF_ST stays (the driver's "recovery in progress").
+        for sequence in 1..=127 {
+            twai.int_raw = 0;
+            for _ in 0..11 { twai.sample_recovery(true); }
+            assert_eq!(twai.tx_err, 127 - sequence);
+            assert_eq!(twai.int_raw & INT_EI != 0, sequence == 32, "sequence {sequence}");
+        }
         assert!(twai.bus_off);
         twai.sample_recovery(false);
+        twai.int_raw = 0;
         for _ in 0..11 { twai.sample_recovery(true); }
 
         assert!(!twai.bus_off);
         assert!(!twai.recovering);
         assert_eq!(twai.tx_err, 0);
         assert_eq!(twai.rx_err, 0);
+        assert_eq!(twai.int_raw & (INT_EI | INT_EPI), INT_EI, "TWAI_BUS_OFF_ST cleared");
     }
 
     #[test]
