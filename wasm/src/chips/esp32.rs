@@ -123,6 +123,10 @@ impl JumperlyChip for ::esp32::Machine {
     /// The I2C controllers' interrupts are read live (`I2c<16>`, no cached sources as on the S3);
     /// the SPI bridge holds one transfer at a time, and finishing it may queue the other
     /// controller's (at most two rounds).
+    fn bus_pending(&self) -> bool {
+        self.bus.periph.i2c.iter().any(|i2c| i2c.is_deferred()) || self.bus.pending_spi_host().is_some()
+    }
+
     fn bus_service(&mut self) -> u32 {
         let mut n = 0;
         for (bus, i2c) in self.bus.periph.i2c.iter_mut().enumerate() {

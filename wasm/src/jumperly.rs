@@ -355,6 +355,19 @@ pub unsafe extern "C" fn esp32sim_bus_service(e: *mut Emu) -> u32 {
     e.m.chip_mut().map_or(0, |c| c.bus_service())
 }
 
+/// Jumperly patch J31: 1 while a transaction the guest started waits for `esp32sim_bus_service`
+/// (a deferred I2C transaction, a SPI transfer for the host), else 0. The slice ended at it, so
+/// the host can let the other boards of its circuit reach this chip's time before serving it.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_bus_pending(e: *mut Emu) -> u32 {
+    // SAFETY: the caller provides exclusive access to a live emulator.
+    let e = unsafe { &mut *e };
+    e.m.chip_mut().map_or(0, |c| u32::from(c.bus_pending()))
+}
+
 /// The pin a matrix input signal reads (FSPIQ = 102 / SPI3_Q = 67 for MISO, I2CEXT0 SDA = 90 ...), 255 if none.
 ///
 /// # Safety

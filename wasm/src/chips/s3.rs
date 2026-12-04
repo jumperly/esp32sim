@@ -91,6 +91,11 @@ impl JumperlyChip for esp32s3::Machine {
         if finished { self.bus.periph.refresh_i2c_sources(); self.bus.irq_dirty = true; self.bus.refresh_tick_budget(); }
     }
 
+    fn bus_pending(&self) -> bool {
+        let p = &self.bus.periph;
+        p.i2c.iter().any(|i2c| i2c.is_deferred()) || p.spi2.host_wait.is_some() || p.spi3.host_wait.is_some()
+    }
+
     fn bus_service(&mut self) -> u32 {
         let mut n = 0;
         for (bus, i2c) in self.bus.periph.i2c.iter_mut().enumerate() {

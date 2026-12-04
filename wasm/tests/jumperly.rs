@@ -349,6 +349,28 @@ fn spi3_transfers_reach_the_host_as_controller_3() {
     assert_eq!(unsafe { esp32sim_gpio_in_pin(e.0, 102) }, 13);               // FSPIQ on GPIO13
 }
 
+/// Jumperly patch J31: a transfer for the host ends the slice and shows in `esp32sim_bus_pending`
+/// until `esp32sim_bus_service` runs it; a slice without one reports nothing to serve.
+#[test]
+fn bus_pending_shows_a_waiting_transfer_until_bus_service() {
+    set_native_bus_host(|_, _, _| 0, |_host, tx, rx| { for (r, t) in rx.iter_mut().zip(tx) { *r = !t; } });
+    let mut e = Emu::boot("spi");
+    assert_eq!(unsafe { esp32sim_bus_host(e.0, 0, 1) }, 0);
+    assert_eq!(unsafe { esp32sim_bus_pending(e.0) }, 0);
+    let end = e.cycles() + 3_000_000 * MHZ;
+    let (mut waited, mut text) = (0, String::new());
+    while e.cycles() < end && !text.contains("spi=") {
+        assert_eq!(e.run((1_000 * MHZ) as u32), 0);
+        let pending = unsafe { esp32sim_bus_pending(e.0) };
+        assert_eq!(unsafe { esp32sim_bus_service(e.0) }, pending);
+        assert_eq!(unsafe { esp32sim_bus_pending(e.0) }, 0);
+        waited += pending;
+        text += &e.uart(0);
+    }
+    assert!(text.contains("spi=5a edcb"), "{text}");
+    assert!(waited >= 2, "{waited} transfers waited");
+}
+
 /// Run in ≤ 1 ms slices, serving the bus bridges after every return (a deferred transaction ends the
 /// slice early), until UART0 shows `until` or 3 s of device time pass. Returns the UART0 text.
 fn run_with_bus_service(e: &mut Emu, until: &str) -> String {

@@ -238,6 +238,9 @@ impl I2c<$n> {
         true
     }
 
+    /// Jumperly patch J31: a transaction deferred at TRANS_START waits for `service`.
+    pub fn is_deferred(&self) -> bool { self.deferred }
+
     /// Jumperly patch J6: run a transaction deferred at TRANS_START to completion, with `host` for
     /// addresses no attached device has; true if one ran. The host is reached between runs, so the
     /// bytes are not spread over the controller clock as a scheduled transaction's are.

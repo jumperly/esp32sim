@@ -523,6 +523,20 @@ request to the part on the pads of the RX BCK / WS outputs and the SD input.
 `i2s-mic` fixture (16 kHz, 32-bit mono left) on a −26 dBFS host sine: the sketch reports −26.0 dBFS
 and the peak 420 426.
 
+## Bus transactions waiting for the host
+
+Jumperly patch J31. With the bridges on (`esp32sim_bus_host`), an I2C transaction (J6) or a SPI
+transfer for the host (J7, J18, J28; the ESP8266's HSPI, J29) ends the slice and waits until
+`esp32sim_bus_service` runs it. `esp32sim_bus_pending(e)` is 1 while one waits, else 0. A host
+with several boards in one circuit uses it to let the other boards reach this chip's time
+before serving the transaction, so a board answering as a SPI slave or I2C target does so from
+its state at that time (an AVR slave has reloaded SPDR in its interrupt). The ESP8266's soft I2C
+answers inside the slice and never waits.
+
+`wasm/tests/jumperly.rs` (`bus_pending_shows_a_waiting_transfer_until_bus_service`) runs the
+`spi` fixture with the SPI bridge on: every slice that ends at a transfer reports it, the service
+runs exactly that one, and the flag clears.
+
 ## UART pads
 
 Jumperly patch J19. The UARTs move bytes straight between the console and the FIFOs; which pads

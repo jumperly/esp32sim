@@ -54,6 +54,8 @@ pub(crate) trait JumperlyChip {
     fn bus_host(&mut self, i2c: bool, spi: bool);
     /// Run the waiting bus transactions through the host imports: how many ran.
     fn bus_service(&mut self) -> u32;
+    /// Jumperly patch J31: whether a transaction waits for `bus_service` (what it would run).
+    fn bus_pending(&self) -> bool { false }
     /// I2S controller `port` for the host's receive side (J17), None when the chip has no host I2S.
     fn i2s(&mut self, port: u32) -> Option<&mut esp_periph::I2s> { let _ = port; None }
     /// Elapsed cycles the device models have not seen yet.

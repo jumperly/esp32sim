@@ -128,6 +128,9 @@ impl JumperlyChip for ::esp8266::Machine {
 
     /// The waiting HSPI transfer through `host_spi_bus` (host 1); the soft I2C is served during
     /// the slice, so this counts HSPI transfers only.
+    /// The soft I2C answers inside the slice: only an HSPI transfer waits.
+    fn bus_pending(&self) -> bool { self.bus.periph.spi1.host_wait.is_some() }
+
     fn bus_service(&mut self) -> u32 {
         let Some(t) = self.bus.periph.spi1.host_wait.as_ref() else { return 0 };
         let rx = host_transfer(HSPI_HOST, &t.tx, t.rx_len);

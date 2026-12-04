@@ -92,6 +92,10 @@ impl JumperlyChip for esp32c3::Machine {
         if finished { self.bus.irq_dirty = true; }
     }
 
+    fn bus_pending(&self) -> bool {
+        self.bus.periph.i2c.is_deferred() || self.bus.periph.spi2.host_wait.is_some()
+    }
+
     fn bus_service(&mut self) -> u32 {
         let mut n = 0;
         let mut host = HostI2c { bus: 0 };
