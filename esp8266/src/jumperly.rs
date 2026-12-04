@@ -108,7 +108,17 @@ pub fn pin_state(p: &Peripherals, pin: usize) -> u32 {
     } else {
         return 0;
     }
-    s | signal(p, pin) << state::SIGNAL_SHIFT
+    let sig = signal(p, pin);
+    // Jumperly patch J35: the HSPI controller drives its CS pad (GPIO15, function 2), low while a
+    // transaction runs and high between them (`SPI.setHwCs(true)`: Arduino ESP8266 3.1.2
+    // SPI.cpp sets SPIUCSSETUP and SPIUCSHOLD, so CS frames every transaction); the host reads
+    // the level in OUT / ENABLE, as for the S3's TWAI TX.
+    if sig == state::SIG_HSPI_CS {
+        s |= state::ENABLE;
+        if p.spi1.busy() { s &= !state::OUT; } else { s |= state::OUT; }
+        s &= !state::OPEN_DRAIN;
+    }
+    s | sig << state::SIGNAL_SHIFT
 }
 
 /// Last reported state of every pin and the changes not yet taken by the host.
@@ -246,7 +256,7 @@ impl SocBus {
                     if changed & 1 << pin == 0 { continue; }
                     let level = out & 1 << pin != 0;
                     let event = if timed { d.note_edge(pin, level, cycle) } else { d.note_direct_edge(pin, level, cycle) };
-                    if event { self.slice_yield = true; }
+                    if event { self.slice_yield = true; self.pin_cut |= self.in_round; }
                 }
                 self.jumperly.last_out = out;
             }
@@ -267,7 +277,7 @@ impl SocBus {
         let skip = self.pwm_tap.as_ref().map_or(0, |d| d.pwm_pins());
         let quiet = self.soft_i2c.as_ref().filter(|i| i.active()).map_or(0, |i| i.pins());
         if let Some(w) = &mut self.pin_watch {
-            if w.check(&self.periph, cycle, skip) & !quiet != 0 { self.slice_yield = true; }
+            if w.check(&self.periph, cycle, skip) & !quiet != 0 { self.slice_yield = true; self.pin_cut |= self.in_round; }
         }
     }
 
@@ -515,6 +525,60 @@ mod tests {
         assert_eq!(w.events, vec![(20, 4, state::ENABLE | state::INPUT_ENABLE | PLAIN)]);
         assert_eq!(w.check(&p, 30, 0), 1 << 5, "GPIO5 comes back");
         assert_eq!(w.events[1], (30, 5, state::ENABLE | state::INPUT_ENABLE | PLAIN));
+    }
+
+    /// Jumperly patch J35: GPIO15 in its HSPI CS function (`SPI.setHwCs(true)`) shows the
+    /// controller's chip select: high between transactions, low from USR until the bus or the
+    /// host finishes the transaction, never open drain.
+    #[test]
+    fn hspi_cs_pad_is_low_while_a_transaction_runs() {
+        let mut p = periph();
+        p.write32(MUX + IO_MUX_OFFSET[15], 2 << 4);                      // function 2 = HSPI CS
+        let cs = |p: &Peripherals| pin_state(p, 15);
+        assert_eq!(cs(&p) >> state::SIGNAL_SHIFT, state::SIG_HSPI_CS);
+        let level = state::OUT | state::ENABLE | state::OPEN_DRAIN;
+        assert_eq!(cs(&p) & level, state::OUT | state::ENABLE, "high between transactions");
+        p.write32(PERIPH_BASE + 0x100, 1 << 18);                         // SPI1 CMD: USR
+        assert_eq!(cs(&p) & level, state::ENABLE, "low while it runs");
+        let t = p.spi1.take_transfer().unwrap();
+        p.spi1.host_wait = Some(t);
+        assert_eq!(cs(&p) & level, state::ENABLE, "low while the host serves it");
+        let t = p.spi1.host_wait.take().unwrap();
+        p.spi1.finish_transfer(t, &[]);
+        assert_eq!(cs(&p) & level, state::OUT | state::ENABLE, "high after it");
+    }
+
+    /// Jumperly patch J35: a watched pin that an instruction of a round changes closes the round
+    /// after it (`round_cut`, `block_break`), so the host answers before the guest reads the net
+    /// again; no change, or a change outside a round, cuts nothing; the round's tick clears it.
+    #[test]
+    fn a_watched_pin_change_in_a_round_cuts_the_round() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        b.pin_watch = Some(PinWatch::new(&b.periph, (1 << PINS) - 1));
+        b.write32(GPIO + 0x10, 1 << 4).unwrap();                         // ENABLE_W1TS, no round
+        assert!(!b.pin_cut, "outside a round");
+        b.in_round = true;
+        b.write32(GPIO + 0x08, 1 << 4).unwrap();                         // OUT_W1TC: already low
+        assert!(!b.pin_cut, "no change");
+        b.write32(GPIO + 0x04, 1 << 4).unwrap();                         // OUT_W1TS: GPIO4 high
+        assert!(b.pin_cut && esp_soc::SocBus::round_cut(&b) && b.block_break());
+        b.tick(1);
+        assert!(!b.pin_cut && !esp_soc::SocBus::round_cut(&b) && !b.block_break());
+    }
+
+    /// Jumperly patch J35: FRC1 times the PWM detector's edges only while DPORT 0x00 bit 0 routes
+    /// it to the NMI, as the core's waveform does; on interrupt 9 (`timer1_attachInterrupt()`)
+    /// the pins its handler toggles stay edges.
+    #[test]
+    fn frc1_times_pwm_edges_only_through_the_nmi() {
+        for nmi in [false, true] {
+            let mut b = SocBus::new(4 << 20, [0; 6]);
+            if nmi { b.write32(DPORT_BASE, 1).unwrap(); }
+            b.write32(PERIPH_BASE + 0x608, 1 << 7 | 1 << 6).unwrap();    // FRC1 CTRL: on, reload
+            b.write32(PERIPH_BASE + 0x600, 1000).unwrap();               // FRC1 LOAD
+            b.tick(1000);
+            assert_eq!(b.jumperly.frc1_fired, if nmi { 1000 } else { 0 }, "NMI {nmi}");
+        }
     }
 
     #[test]

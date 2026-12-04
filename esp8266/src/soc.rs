@@ -162,7 +162,7 @@ impl esp_soc::SocBus for SocBus {
     }
     fn sw_reset(&self) -> bool { self.sw_reset }
     #[inline(always)]
-    fn round_cut(&self) -> bool { self.frc1_rearmed }
+    fn round_cut(&self) -> bool { self.frc1_rearmed || self.pin_cut }
     /// A reset from outside with the ROM's `cause` (`rom::boot::RST_*`: 1 power-on, 2 external,
     /// 3 software, 4 hardware watchdog, 5 deep-sleep wake; others are taken as 2): RST_EXT is the
     /// RST pin, and in deep sleep that is the wake-up (`SocBus::chip_reset`).

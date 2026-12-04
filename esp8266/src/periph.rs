@@ -577,10 +577,11 @@ const SPI_MISO_HIGHPART: u32 = 1 << 24;
 const SPI_DOUTDIN: u32 = 1;
 
 impl Hspi {
+    /// A transaction runs: USR started it and the bus or the host has not finished it.
+    pub fn busy(&self) -> bool { self.pending.is_some() || self.host_wait.is_some() }
     fn reg(&self, off: u32) -> u32 { self.regs[(off / 4) as usize] }
     fn read(&self, off: u32) -> u32 {
-        let busy = self.pending.is_some() || self.host_wait.is_some();
-        if off == 0 { self.reg(0) | if busy { SPI_USR } else { 0 } } else { self.reg(off) }
+        if off == 0 { self.reg(0) | if self.busy() { SPI_USR } else { 0 } } else { self.reg(off) }
     }
     fn write(&mut self, off: u32, v: u32) {
         if off == 0 {

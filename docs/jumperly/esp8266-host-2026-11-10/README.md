@@ -24,6 +24,12 @@ cycles, a temporary `eprintln!` in `SocBus::pins_changed`, the wasm tests
 
 The window is 20 us (1600 cycles), more than twice the largest.
 
+J35 (2026-12-04): only FRC1 into the NMI counts (DPORT 0x00 bit 0, which the core's waveform sets
+through `ETS_FRC_TIMER1_NMI_INTR_ATTACH`). A sketch's own `timer1_attachInterrupt()` takes
+interrupt 9 with that bit clear; its handler toggling a pin every 1000 us fell inside the window,
+the detector took the pin for 500 Hz PWM, and `pulseIn()` on a pin wired to it timed out (a PWM
+net holds one level for the circuit).
+
 ## The TOUT pad
 
 `analogRead(A0)` is `system_adc_read` (libmain, Blink image 0x40234990): `test_tout` (libphy,

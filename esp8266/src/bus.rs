@@ -134,6 +134,10 @@ pub struct SocBus {
     pub pwm_tap: Option<crate::pwm::PwmDetector>,
     pub soft_i2c: Option<crate::soft_i2c::SoftI2c>,
     pub(crate) slice_yield: bool,
+    /// Jumperly patch J35: an instruction of this round changed a watched pin: the machine closes
+    /// the round right after it (`esp_soc::SocBus::round_cut`), so the host gives the circuit's
+    /// answer (another pin of this chip on the same net) before the guest reads it.
+    pub(crate) pin_cut: bool,
     pub jumperly: crate::jumperly::HostState,
     /// A core runs in the current scheduling round (`Soc::select_core` sets it, `tick` clears
     /// it): device time is the round's start until the round's `tick`, not the instruction's.
@@ -157,7 +161,7 @@ impl SocBus {
             cycles: 0, irq_dirty: true, last_fault: None, rom_data_reads: 0, reset_cause: crate::rom::boot::RST_POWERON,
             sw_reset: false, reset_kind: ResetKind::Jump, strap: None, strap_kept: false, spi_host: false, host_event: false, clock_half: 0, lines: 0,
             debug: Default::default(), in_round: false, frc1_rearmed: false, code_ver: vec![0; CODE_PAGES],
-            pin_watch: None, pwm_tap: None, soft_i2c: None, slice_yield: false, jumperly: Default::default(),   // Jumperly patch J29
+            pin_watch: None, pwm_tap: None, soft_i2c: None, slice_yield: false, pin_cut: false, jumperly: Default::default(),   // Jumperly patch J29, J35
         }
     }
 
@@ -316,6 +320,7 @@ impl SocBus {
             self.periph.spi1.host_wait = Some(t);
             self.host_event = true;
             self.slice_yield = true;   // Jumperly patch J29: the host serves it between slices
+            if self.jumperly_hooks() { self.pins_changed(); }   // Jumperly patch J35: the hardware CS goes low
         } else {
             let rx = self.board.spi_transfer(1, &t.tx, t.rx_len);
             self.periph.spi1.finish_transfer(t, &rx);
@@ -325,6 +330,7 @@ impl SocBus {
     /// Complete the transaction the host was given (`Hspi::host_wait`) with the bytes it read.
     pub fn finish_spi_transfer(&mut self, rx: &[u8]) {
         if let Some(t) = self.periph.spi1.host_wait.take() { self.periph.spi1.finish_transfer(t, rx); }
+        if self.jumperly_hooks() { self.pins_changed(); }   // Jumperly patch J35: the hardware CS goes high
     }
 
     /// A reset with `cause` in the ROM's numbering (`rom::boot::RST_*`, what the banner's
@@ -490,7 +496,7 @@ impl Bus for SocBus {
     /// The core ends its dispatch after a store that re-armed FRC1, so the machine can close the
     /// round on it (`esp_soc::SocBus::round_cut`).
     #[inline(always)]
-    fn block_break(&self) -> bool { self.frc1_rearmed }
+    fn block_break(&self) -> bool { self.frc1_rearmed || self.pin_cut }
     /// Device time moves on by `cycles` CPU cycles: as many APB cycles, or half as many with
     /// CPU2X (the timers, the UARTs and WDEV keep the 80 MHz APB clock; Arduino ESP8266 3.1.2
     /// core_esp8266_waveform_pwm.cpp:664 halves its CPU-cycle counts for FRC1 at 160 MHz). A timer
@@ -502,6 +508,7 @@ impl Bus for SocBus {
         self.cycles += half >> 1;
         self.periph.now = self.cycles;
         self.in_round = false;
+        self.pin_cut = false;
         // FRC1 re-armed by an instruction of this round counts from here: the round ended right
         // after that instruction (`round_cut`), or later on a path that does not cut rounds,
         // where it then counts late, never early. Counted from the round's start it could run
@@ -515,7 +522,11 @@ impl Bus for SocBus {
         if self.cycles < self.periph.next_event() { return 0; }
         let frc1 = self.periph.frc1.next;
         self.periph.advance(self.cycles);
-        if frc1 <= self.cycles { self.jumperly.frc1_fired = frc1; }   // Jumperly patch J29: the waveform's timer
+        // Jumperly patch J29: the waveform's timer. J35: only FRC1 into the NMI, as the Arduino
+        // waveform routes it (`ETS_FRC_TIMER1_NMI_INTR_ATTACH`, DPORT 0x00 bit 0 set until its
+        // `NMI_Handler` runs); a sketch's own `timer1_attachInterrupt()` takes interrupt 9, and
+        // the pin its handler toggles stays edges for the circuit.
+        if frc1 <= self.cycles && self.periph.dport.regs.read(crate::periph::DPORT_NMI) & 1 != 0 { self.jumperly.frc1_fired = frc1; }
         if self.pin_watch.is_some() && self.periph.rtc.sleep.is_some() { self.pins_changed(); }   // Jumperly patch J29: GPIO16 in deep sleep
         if let Some(cause) = self.periph.reset.take() { self.chip_reset(cause); }
         self.irq_dirty = true;
