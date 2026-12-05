@@ -318,12 +318,19 @@ VHCI, task and BSS symbols are required on S3/C3. C6 requires native transport,
 NPL and mbuf allocator symbols; its board image needs `--flash-mb 8`.
 C6 is **ESP-IDF 5.5.x only**. Enable reads `esp_app_desc.idf_ver` from the application
 ELF and refuses missing, malformed or other versions before installing hooks.
-Its native transport uses that version's `os_mbuf` layout and NPL initialization.
+Its native transport uses that version's `os_mbuf` layout and NPL initialization, and the packet
+pool initializer the controller library links: its own `r_os_mempool_init` in 5.5.4, the host
+port's `os_mempool_init` in 5.5.5.
 S3/C3 accept builds exposing the required VHCI/lifecycle symbols, controller BSS
 and function sizes; there is no IDF version gate. Enable takes the mode of the
 config given to init, as IDF does: BLE (1) on S3/C3, whose init takes nothing
 else, and 1, 2 or 3 on the classic ESP32 ([esp32.md](esp32.md)). Arduino 3.3.8
-with IDF 5.5.4 is validated. IDF 4.4 Bluedroid is unsupported and fails with a missing-symbol error.
+(IDF 5.5.4) builds of the Server, Notify, Write and Scan examples were validated on S3, C3 and
+C6. Arduino 3.3.12 (IDF 5.5.5) builds of a server, a client and a scan sketch on the core's BLE
+library run on all three: the server advertises, is connected, discovered, read, written and
+notifies through the virtual central; the scan sketch reports the virtual peripheral; the client,
+with a second emulated board running the server as its peer, finds it, connects, reads, writes
+and receives notifications. IDF 4.4 Bluedroid is unsupported and fails with a missing-symbol error.
 Other IDF releases have not been validated.
 
 VHCI transmit packets may also reside in mapped PSRAM: on the S3, as used by

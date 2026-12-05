@@ -19,7 +19,8 @@ const INVALID_STATE: u32 = 0x103;
 struct PoolAbi {
     /// The mempool initializer the controller library links.
     init: &'static str,
-    /// The `mp_flags` bit that `r_os_msys_get_pkthdr` requires of a registered pool.
+    /// The `mp_flags` bits the controller library gives its packet pools, among them the one
+    /// `r_os_msys_get_pkthdr` requires of a registered pool.
     packet_flag: u8,
 }
 /// ESP-IDF v5.5.4 (Arduino-ESP32 3.3.8): the controller library's own `r_os_mempool_init`;
@@ -33,9 +34,10 @@ const LIBRARY_POOL: PoolAbi = PoolAbi { init: "r_os_mempool_init", packet_flag: 
 /// `r__os_msys_find_pool` (+0x14..+0x26) takes a pool only when `(mp_flags >> 5) & 1` equals its
 /// second argument, which `r_os_msys_get_pkthdr` passes as 1 (+0x0e), and never one with bits 5 and
 /// 6 both set; `r_ble_ll_mem_msys_init` gives its own packet pools `os_mempool_flags_set(mp, 0x30)`
-/// (+0xea..+0xf0). Bit 5 is `OS_MEMPOOL_F_LOW_PRIO` (os_mempool.h:105); `os_memblock_get` and
-/// `os_memblock_put` test only bits 0 and 3.
-const PORT_POOL: PoolAbi = PoolAbi { init: "os_mempool_init", packet_flag: 0x20 };
+/// (+0xea..+0xf0), and this pool gets the same flags: `OS_MEMPOOL_F_CONTROLLER` BIT(4) and
+/// `OS_MEMPOOL_F_LOW_PRIO` BIT(5) (os_mempool.h:104-105). `os_memblock_get` and `os_memblock_put`
+/// test only bits 0 and 3.
+const PORT_POOL: PoolAbi = PoolAbi { init: "os_mempool_init", packet_flag: 0x30 };
 
 #[derive(Clone, Copy)]
 enum Hook {
@@ -256,7 +258,7 @@ fn init_next(cpu: &mut Cpu, bus: &mut SocBus) {
             call(cpu, bus, init, &[result, 16, 288, result + 512, result + 48]);
         }
         8 => {
-            // r_os_msys_get_pkthdr only selects pools with the library's packet flag in mp_flags.
+            // r_os_msys_get_pkthdr only selects pools with the library's packet flags in mp_flags.
             let flag = bus.ble.pool.packet_flag;
             bus.load_bytes(heap + 10, &[flag]).unwrap();
             call(cpu, bus, "r_os_mbuf_pool_init", &[heap + 32, heap, 288, 16]);
@@ -659,13 +661,13 @@ mod tests {
     }
 
     #[test]
-    fn idf_5_5_5_pool_uses_the_port_mempool_init_and_the_low_priority_flag() {
+    fn idf_5_5_5_pool_uses_the_port_mempool_init_and_the_controller_low_priority_flags() {
         let (mut bus, mut symbols) = fixture();
         let pc = symbols.remove("r_os_mempool_init").unwrap();
         assert_eq!(bus.ble.enable(&symbols, 0x200, "v5.5.5").unwrap_err(), "BLE requires ELF symbol r_os_mempool_init or os_mempool_init");
         symbols.insert("os_mempool_init".into(), pc);
         bus.ble.enable(&symbols, 0x200, "v5.5.5").unwrap();
-        assert_eq!(pool_init(&mut bus, &symbols), ("os_mempool_init".into(), 0x20));
+        assert_eq!(pool_init(&mut bus, &symbols), ("os_mempool_init".into(), 0x30));
     }
 
     #[test]
