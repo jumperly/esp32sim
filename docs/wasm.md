@@ -827,6 +827,13 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
 - Not yet: BLE (`esp32sim_ble_*` refuse: BLE needs another chip), host I2S, octal flash, DAC,
   touch; the MCPWM is not tapped.
 
+A sketch's `loop()` on the C6 loses 5 ms about every 2 s, and so it does on silicon: on a
+single-core chip (CONFIG_FREERTOS_UNICORE, the C6 and the C3, not the S3) the 3.3.12 core's
+`loopTask` calls `yieldIfNecessary()` before each `loop()`, which runs `vTaskDelay(5)` once
+`millis()` has moved more than 2000 past its last yield (`cores/esp32/main.cpp:27-34`, `:76-78`).
+A blink with two `delay(500)` prints `t=` values 1000 and 1005 ms apart in turn
+(`c6_blink_periods_include_the_cores_yield`); the C3's `c3-blink` does the same.
+
 Outside Jumperly mode the C6 runs as before: the hooks test an `Option` that stays `None`.
 `wasm/tests/jumperly.rs` (`c6_*`) runs the `c6-*` fixtures (`esp32:esp32:XIAO_ESP32C6`): the
 user LED on GPIO15 a period apart with the slice ending at its edge, the state words after

@@ -2387,6 +2387,37 @@ fn c6_blink_pin_events() {
     assert!((low - highs[0]).abs_diff(500 * TICK) < TICK, "high for {} cycles: {changes:?}", low - highs[0]);
 }
 
+/// The `t=` values `c6-blink` prints are 1000 ms apart from one `led=on` to the next, and 1005 ms
+/// whenever the core's loop task gives the CPU away first. On a single-core chip (the C6 libs'
+/// sdkconfig.h:974 defines CONFIG_FREERTOS_UNICORE; the C3's :842 too, the S3's not) `loopTask`
+/// calls `yieldIfNecessary()` before each `loop()` (main.cpp:76-78 of the 3.3.12 core), and that
+/// calls `vTaskDelay(5)` when `millis()` has moved more than 2000 past its `lastYield`, which starts
+/// at 0 and takes the `millis()` it tested (main.cpp:27-34). So silicon shows the same 1000 / 1005
+/// alternation, and so does the C3's `c3-blink`; the S3's blinks are a steady 1000. A trace of the
+/// fixture at 2017 ms shows it: the compare with 2000 at 0x42003676, then `li a0,5` and the tail
+/// call of `vTaskDelay` at 0x42003688..0x42003690, then five idle ticks before the LED write.
+///
+/// The model of the test: each `loop()` begins when its previous `delay(500)` pair ends, 1000 ticks
+/// after the previous `led=on` (each delay starts in the tick of its `printf`, `c6_blink_pin_events`),
+/// and yields 5 ticks first when that beginning is more than 2000 past the last yield. The first
+/// `loop()` begins inside a tick, right after `setup()`, so its delays end 999 ms later; the periods
+/// are counted from the second `led=on` (1016 ms, before any yield could fall due).
+#[test]
+fn c6_blink_periods_include_the_cores_yield() {
+    let mut e = Emu::boot_c6("c6-blink");
+    let r = e.run_c6(11_500_000);
+    let ons: Vec<u64> = r.usb.lines().filter_map(|l| l.trim_end().strip_prefix("t=")?.strip_suffix(" led=on")?.parse().ok()).collect();
+    assert!(ons.len() >= 12, "{}", r.usb);
+    assert!(ons[1] <= 2000, "the second loop() began before the first yield could fall due: {ons:?}");
+    let mut last_yield = 0;
+    for k in 2..12 {
+        let begin = ons[k - 1] + 1000;
+        let yields = begin - last_yield > 2000;
+        if yields { last_yield = begin; }
+        assert_eq!(ons[k] - ons[k - 1], if yields { 1005 } else { 1000 }, "period {k}: {ons:?}");
+    }
+}
+
 /// As J2 / J9: the next pin change hands control back to the host within one scheduling round
 /// (`C6_YIELD_CYCLES`).
 #[test]
