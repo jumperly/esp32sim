@@ -249,6 +249,42 @@ mod tests {
         }
     }
 
+    /// Jumperly patch J38: a read control word ([7:0] block, [15:8] register, bit 24 clear) of the RF
+    /// PLL block 0x62 gets register 7 bit 1 and register 14 bit 7 in its data byte ([23:16]) once
+    /// `rf_pll_done` is on, on either control register (I2C_ANA_MST_I2C0_CTRL / _I2C1_CTRL, +0x0 /
+    /// +0x4: the ROM reads through host 1), over what was written there; nothing else changes. The
+    /// ROM's 0x04000762 carries bit 26 as `rom_chip_i2c_readReg_org` sets it (0x40003da2).
+    #[test]
+    fn rf_pll_done_bits_read_set_only_in_jumperly_mode() {
+        use esp_periph::Device;
+        let read = |a: &mut crate::periph::AnaMst, off: u32, ctrl: u32| { a.write(off, ctrl); a.read(off) };
+        let mut a = crate::periph::AnaMst::new();
+        assert!(!a.rf_pll_done, "off by default: upstream's model");
+        assert_eq!(read(&mut a, 0x4, 0x0400_0762), 0x0400_0762, "never written: 0, as upstream");
+        assert_eq!(read(&mut a, 0x4, 0x0400_0e62), 0x0400_0e62);
+        a.rf_pll_done = true;
+        assert_eq!(read(&mut a, 0x4, 0x0400_0762), 0x0402_0762, "pll_cal done");
+        assert_eq!(read(&mut a, 0x0, 0x0000_0762), 0x0002_0762, "through host 0 as well");
+        assert_eq!(read(&mut a, 0x4, 0x0400_0e62), 0x0480_0e62, "chgp_cal done");
+        assert_eq!(read(&mut a, 0x4, 0x0400_0562), 0x0400_0562, "another RF PLL register");
+        assert_eq!(read(&mut a, 0x4, 0x0400_0063), 0x045b_0063, "the RF block's modulator status, as before");
+        assert_eq!(read(&mut a, 0x4, 0x0400_0769), 0x0400_0769, "register 7 of another block");
+        assert_eq!(read(&mut a, 0x4, 0x0504_0762), 0x0504_0762, "a write reads back its own control word");
+        assert_eq!(read(&mut a, 0x4, 0x0400_0762), 0x0406_0762, "the written bits stay beside bit 1");
+    }
+
+    /// Jumperly patch J38: the switch is the analog master's, which a chip reset re-creates; the
+    /// bus carries it over (`SocBus::reboot`), as it does the J37 state.
+    #[test]
+    fn rf_pll_done_survives_a_chip_reset() {
+        for on in [false, true] {
+            let mut bus = crate::bus::SocBus::new(1024, [0; 6]);
+            bus.periph.ana_mst.rf_pll_done = on;
+            esp_soc::SocBus::reboot(&mut bus, [0; 6]);
+            assert_eq!(bus.periph.ana_mst.rf_pll_done, on);
+        }
+    }
+
     #[test]
     fn uart_ports_past_the_two_hp_uarts_have_no_pins() {
         let p = periph();

@@ -228,16 +228,46 @@ impl Device for SpiMemC6 {
 /// register), like the S3 model. Two things the blobs poll for must come back set:
 /// `ANA_CONF0.BBPLL_CAL_DONE`, and the RF block's (0x63) status bits — its registers read as
 /// 0xff until written, which is what the PHY's calibration loops wait for.
-pub struct AnaMst { ram: RegRam, pub ana: esp_periph::Regi2c }
+pub struct AnaMst {
+    ram: RegRam,
+    pub ana: esp_periph::Regi2c,
+    /// Jumperly patch J38: the RF PLL block's (0x62) two calibration-done bits read set, so the
+    /// mask ROM's `wait_rfpll_cal_end` and the PHY's `rfpll_chgp_cal` see their calibration end at
+    /// the first poll instead of waiting 2 ms each and logging (`rf_pll_done_bits`). Off by default:
+    /// upstream's goldens keep the ROM's `error: pll_cal exceeds 2ms!!!` lines. Survives a reset.
+    pub rf_pll_done: bool,
+}
 impl Default for AnaMst { fn default() -> Self { Self::new() } }
 impl AnaMst {
-    pub fn new() -> Self { AnaMst { ram: RegRam::new(), ana: Default::default() } }
+    pub fn new() -> Self { AnaMst { ram: RegRam::new(), ana: Default::default(), rf_pll_done: false } }
     fn ctrl_read(&self, off: u32) -> u32 {
         let c = self.ram.read(off);
         // the RF block (0x63): register 0 is the sigma-delta modulator status the PHY's
         // `wait_i2c_sdm_stable` polls for 0x5b; the other status registers read all-ones
-        self.ana.read(0, c, |key| match key { 0x0063 => &0x5b, k if k & 0xff == 0x63 => &0xff, _ => &0 })
+        let v = self.ana.read(0, c, |key| match key { 0x0063 => &0x5b, k if k & 0xff == 0x63 => &0xff, _ => &0 });
+        if self.rf_pll_done && c & (1 << 24) == 0 { v | rf_pll_done_bits(c) } else { v }   // Jumperly patch J38
     }
+}
+
+/// Jumperly patch J38: the done bits of the RF PLL block (slave 0x62) a read control word `c`
+/// ([7:0] block, [15:8] register) gets ORed into its data byte ([23:16]); 0 for any other register.
+/// The polls, both through `rom_phyFuns` + 92 = `rom_i2c_readReg_Mask` (0x4000412c, host 1):
+/// - register 7 bit 1, the RF PLL calibration's end: the C6 mask ROM's `wait_rfpll_cal_end`
+///   (0x40005984) reads `(0x62, 1, 7, 1, 1)` up to 100 times, `ets_delay_us(20)` before each
+///   (0x400059a4..0x400059be), and `ets_printf`s "error: pll_cal exceeds 2ms!!!" at the 100th
+///   (0x400059c0..0x400059c8, the string at 0x400499c0);
+/// - register 14 bit 7, the charge-pump calibration's end: `rfpll_chgp_cal` of the PHY library
+///   (esp32c6-libs/3.3.12 ld/libphy.a, phy_rfpll.o, +0x68..+0x9e) reads `(0x62, 1, 14, 7, 7)` the
+///   same 100 times and `phy_printf`s "error: chgp_cal no done!!!" (an IDF build's `I (..) phy:`
+///   line; silent at the Arduino core's default log level).
+///
+/// No other reader of these registers expects the bits clear: the ROM's `read_pll_cap`
+/// (0x40005ab2..0x40005ac6) and `get_rf_freq_cap` (0x40003af6..0x40003b08) read register 7 bit 2,
+/// `rfpll_chgp_cal` then reads register 14 bits 4:0 (+0xa2..+0xb4). Calibrations are instant in
+/// the model, as upstream's S31 has them (`esp32s31::analog`, `phy_transaction`).
+#[inline]
+fn rf_pll_done_bits(c: u32) -> u32 {
+    match c & 0xffff { 0x0762 => 0x02 << 16, 0x0e62 => 0x80 << 16, _ => 0 }
 }
 impl Device for AnaMst {
     fn read(&mut self, off: u32) -> u32 {

@@ -824,6 +824,14 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   0x600B_0120; upstream's PMU is RAM, so `pmu_sleep_start` waits forever), and `[emu] twai: the
   ESP32-C6 TWAI controller is not modelled: no frame is sent or received` on the first write to
   TWAI0 (0x6000_B000) or TWAI1 (0x6000_D000).
+- The RF PLL's calibrations end at once (J38): in Jumperly mode the analog master answers the RF
+  PLL block's (0x62) done bits set, register 7 bit 1 and register 14 bit 7 (`AnaMst::rf_pll_done`,
+  kept across a chip reset). Upstream's model reads those never-written registers as 0, so each
+  radio start (`WiFi.mode()`, a scan) waits out the mask ROM's `wait_rfpll_cal_end` (100 polls 20 us
+  apart, 0x40005984) three times and the PHY's `rfpll_chgp_cal` once, and the ROM prints
+  `error: pll_cal exceeds 2ms!!!` three times on UART0 and USB-Serial/JTAG. Outside Jumperly mode
+  the lines stay, as upstream's C6 goldens (`wifi-station-c6`, `crypto-tls-c6`, `hosted-p4`...)
+  have them.
 - Not yet: BLE (`esp32sim_ble_*` refuse: BLE needs another chip), host I2S, octal flash, DAC,
   touch; the MCPWM is not tapped.
 
@@ -850,3 +858,5 @@ transaction waits and the bridges across a host reset
 with the MAC set before boot, then a TCP and UDP LAN between a C6 server and an S3 client (`c6_wifi_station`), `temperatureRead()` across the five ranges and before boot, with the
 plain run's values unchanged (`c6_chip_temp`), and the two notes once each with the sketch's output
 the same as in a plain run (`c6_sleep_note`, `c6_twai_note`) and never in the other tests' runs.
+J38: `c6-wifi` scans and joins with no `pll_cal` line on any console port in Jumperly mode and
+with the ROM's three outside it (`c6_wifi_rf_pll_calibration_ends`).

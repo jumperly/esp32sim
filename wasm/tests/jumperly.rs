@@ -3098,3 +3098,37 @@ fn c6_twai_note() {
         assert!(!take_native_log().iter().any(|l| l.starts_with("[emu] twai")), "no note outside Jumperly mode");
     }
 }
+
+// ------------------------------------------------------------------ Jumperly patch J38: the C6's RF PLL calibration ends
+
+/// When the radio starts (`WiFi.mode(WIFI_STA)` before the scan), the C6 mask ROM's
+/// `wait_rfpll_cal_end` (0x40005984) polls `rom_i2c_readReg_Mask(0x62, 1, 7, 1, 1)` (through
+/// `rom_phyFuns` + 92 = 0x4000412c), the RF PLL's calibration-done bit, 100 times 20 us apart and
+/// prints `error: pll_cal exceeds 2ms!!!` at the 100th (0x400059a4..0x400059d2). Upstream's analog
+/// master reads that never-written register as 0, so the PHY's three calibrations each wait the 2 ms
+/// out and the ROM's `ets_printf` puts three lines on UART0 and USB-Serial/JTAG before `scan:`. In
+/// Jumperly mode the bit reads set, the calibration is done at the first poll, and `c6-wifi` scans
+/// and joins with no such line on any console port. Outside Jumperly mode the three lines stay,
+/// as upstream's goldens have them.
+#[test]
+fn c6_wifi_rf_pll_calibration_ends() {
+    const PLL_CAL: &str = "error: pll_cal exceeds 2ms!!!";
+    let mut e = Emu::boot_c6_with("c6-wifi", |e| {
+        assert_eq!(wifi_ap(e, "Jumperly", "", 6), 0);
+        assert_eq!(unsafe { esp32sim_net_station(e, [10, 0, 2, 17].as_ptr()) }, 0);
+    });
+    let r = e.run_c6_until("wifi: connected", 20_000_000);
+    assert!(r.usb.contains("scan: 1 network(s)") && r.usb.contains("wifi: connected to Jumperly ip=10.0.2.17"), "{}", r.usb);
+    for (port, text) in [("USB-Serial/JTAG", &r.usb), ("UART0", &r.uart0), ("UART1", &r.uart1)] {
+        assert!(!text.contains("pll_cal"), "{port}: {text}");
+    }
+
+    let mut plain = Emu::boot_c6_plain("c6-wifi", |_| {});
+    let mut text = String::new();
+    for _ in 0..100 {
+        if text.contains("scan:") { break; }
+        text += &plain.outbox_usb(100_000);
+    }
+    assert!(text.contains("scan: 0 network(s)"), "{text}");
+    assert_eq!(text.matches(PLL_CAL).count(), 3, "upstream's three lines outside Jumperly mode: {text}");
+}

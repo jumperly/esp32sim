@@ -48,6 +48,9 @@ impl JumperlyChip for esp32c6::Machine {
         self.bus.periph.adc.adc_linear = true;
         self.bus.periph.adc.chip_temp.on = true;   // J30: 25 °C until the host sets another
         self.bus.notes = Some(Default::default());
+        // Jumperly patch J38: the RF PLL's calibrations end at once, so a radio start logs no
+        // `error: pll_cal exceeds 2ms!!!` from the mask ROM (`esp32c6::periph::AnaMst`).
+        self.bus.periph.ana_mst.rf_pll_done = true;
     }
 
     fn set_pin_watch(&mut self, mask: u64) -> bool {
