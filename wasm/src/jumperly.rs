@@ -18,7 +18,7 @@ fn no_ble() -> String { "BLE needs an ESP32-S3, ESP32-C3 or ESP32".into() }
 
 /// Switch an emulator to Jumperly mode before boot: no JSON outbox, raw console bytes, every pin
 /// watched, RMT frames and PWM changes recorded, the linear ADC. ESP32-S3, ESP32-C3, (J28) the
-/// classic ESP32 and (J37) the ESP32-C6; returns 1 for other chips or after boot.
+/// classic ESP32 and (Jumperly patch J37) the ESP32-C6; returns 1 for other chips or after boot.
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access.
@@ -27,14 +27,14 @@ pub unsafe extern "C" fn esp32sim_jumperly_mode(e: *mut Emu) -> u32 {
     // SAFETY: the caller provides exclusive access to a live emulator.
     let e = unsafe { &mut *e };
     if e.booted { return 1; }
-    let Some(c) = e.m.chip_mut() else { log("[emu] jumperly mode: ESP32-S3, ESP32-C3, ESP32-C6, ESP32 and ESP8266 only"); return 1; };
+    let Some(c) = e.m.chip_mut() else { log("[emu] jumperly mode: ESP32-S3, ESP32-C3, ESP32-C6, ESP32 and ESP8266 only"); return 1; };   // Jumperly patch J37: the C6 too
     c.jumperly_mode();
     0
 }
 
 /// Set the voltage (millivolts) the circuit puts on an ADC pad. On the S3, GPIO1..10 = ADC1
 /// CH0..9 and GPIO11..20 = ADC2 CH0..9. On the C3, GPIO0..4 = ADC1 CH0..4 and GPIO5 = ADC2 CH0.
-/// On the C6 (J37), GPIO0..6 = ADC1 CH0..6.
+/// On the C6 (Jumperly patch J37), GPIO0..6 = ADC1 CH0..6.
 /// On the classic ESP32 (J28), ADC1 = GPIO36..39, 32..35 and ADC2 = GPIO4, 0, 2, 15, 13, 12, 14,
 /// 27, 25, 26. Returns 1 for other pins or outside Jumperly mode.
 ///
@@ -48,7 +48,8 @@ pub unsafe extern "C" fn esp32sim_adc_set(e: *mut Emu, gpio: u32, mv: u32) -> u3
     u32::from(!c.adc_set(gpio, mv))
 }
 
-/// Watch only the pins in `lo | hi << 32` (default: all of the chip's: S3 49, C3 22, C6 31, classic 40).
+/// Watch only the pins in `lo | hi << 32` (default: all of the chip's: S3 49, C3 22, (Jumperly patch
+/// J37) C6 31, classic 40).
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access.
@@ -136,8 +137,8 @@ pub unsafe extern "C" fn esp32sim_uart_take(e: *mut Emu, port: u32) -> u32 {
 /// Bytes from the host into console `port`'s receive side (0..2 UART FIFO, 3 USB-Serial/JTAG):
 /// the number of leading bytes accepted. A UART takes what fits in its 128-byte receive FIFO and
 /// never overflows it — the host keeps the rest and offers it again after the guest has read; the
-/// USB-Serial/JTAG port queues everything. An invalid port (the C3 and the C6 have UART0..1, the
-/// classic ESP32 no USB-Serial/JTAG) or a chip without the ABI takes 0.
+/// USB-Serial/JTAG port queues everything. An invalid port (the C3 and, Jumperly patch J37, the C6
+/// have UART0..1, the classic ESP32 no USB-Serial/JTAG) or a chip without the ABI takes 0.
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access. For nonzero `len`,
@@ -148,7 +149,7 @@ pub unsafe extern "C" fn esp32sim_uart_in(e: *mut Emu, port: u32, ptr: *const u8
     let e = unsafe { &mut *e };
     // SAFETY: the caller provides a readable input buffer for this call.
     let data = unsafe { bytes(ptr, len) };
-    let Some(c) = e.m.chip_mut() else { log("[emu] uart in: ESP32-S3, ESP32-C3, ESP32-C6, ESP32 and ESP8266 only"); return 0 };
+    let Some(c) = e.m.chip_mut() else { log("[emu] uart in: ESP32-S3, ESP32-C3, ESP32-C6, ESP32 and ESP8266 only"); return 0 };   // Jumperly patch J37: the C6 too
     match c.uart_in(port, data) {
         Some(n) => n,
         None => { log(&format!("[emu] uart in: no console port {port}")); 0 }
@@ -211,7 +212,7 @@ pub unsafe extern "C" fn esp32sim_reset(e: *mut Emu) -> u32 {
     // SAFETY: the caller provides exclusive access to a live emulator.
     let e = unsafe { &mut *e };
     if !e.booted { return 1; }
-    let Some(c) = e.m.chip_mut() else { log("[emu] reset: ESP32-S3, ESP32-C3, ESP32-C6, ESP32 and ESP8266 only"); return 1 };
+    let Some(c) = e.m.chip_mut() else { log("[emu] reset: ESP32-S3, ESP32-C3, ESP32-C6, ESP32 and ESP8266 only"); return 1 };   // Jumperly patch J37: the C6 too
     c.reset();
     0
 }
@@ -385,8 +386,8 @@ pub unsafe extern "C" fn esp32sim_gpio_in_pin(e: *mut Emu, signal: u32) -> u32 {
 }
 
 /// Jumperly patch J19: the pads UART `port` is on, through the GPIO matrix or on its IO_MUX pads, as
-/// `tx | rx << 8` with 255 for none (S3 and classic ESP32: ports 0..2; C3 and C6: 0..1; other ports
-/// and chips: none).
+/// `tx | rx << 8` with 255 for none (S3 and classic ESP32: ports 0..2; C3 and, Jumperly patch J37,
+/// C6: 0..1; other ports and chips: none).
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access.
@@ -400,7 +401,8 @@ pub unsafe extern "C" fn esp32sim_uart_pins(e: *mut Emu, port: u32) -> u32 {
 }
 
 /// Jumperly patch J21: the baud UART `port` is set to (its clock source and dividers), 0 when it is
-/// not configured or there is no such port (S3 and classic ESP32: 0..2; C3 and C6: 0, 1).
+/// not configured or there is no such port (S3 and classic ESP32: 0..2; C3 and, Jumperly patch J37,
+/// C6: 0, 1).
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access.

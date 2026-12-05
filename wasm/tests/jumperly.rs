@@ -2292,6 +2292,14 @@ const INPUT_ENABLE: u32 = 0x20;
 /// A pad on its own GPIO registers in a state word (bits 16..24); the C6's own selector is 128
 /// (SIG_GPIO_OUT_IDX, ESP-IDF 5.5 soc/esp32c6/include/soc/gpio_sig_map.h:255).
 const PLAIN_GPIO: u32 = 0x100 << 16;
+/// How many cycles past a pin event or an RMT frame a slice may run before it ends (J1). The bus
+/// stamps the event with its time: inside a scheduling round (a register write) that is the
+/// round's start, as the bus's time moves on at the round's end; at the round's end (a device tick,
+/// where an RMT transmission completes) it is that end. The scheduler tests the yield after every
+/// round (`Machine::slice_over`, esp-soc/src/machine.rs), and a round is at most one quantum of
+/// steps (`QUANTUM`, machine.rs:161: 256 in the wasm build, 64 in this native one), a step being
+/// one cycle on the C6's unmodelled core. So at most the wasm build's quantum.
+const C6_YIELD_CYCLES: u64 = 256;
 
 /// What a C6 run collected: pin events and the text of console ports 3 (USB-Serial/JTAG: `Serial`
 /// on the XIAO ESP32C6, whose builds have CDC on boot), 0 (UART0) and 1 (UART1).
@@ -2355,8 +2363,18 @@ fn last_line<'a>(text: &'a str, prefix: &str) -> &'a str {
 
 /// `c6-blink` drives the user LED on GPIO15 low (lit) and high (dark) for 500 ms each. Watching
 /// GPIO15 alone, the host sees only it, driven high and low, a full period apart in cycles.
+///
+/// The period is exact. `delay(500)` is `vTaskDelay(500 / portTICK_PERIOD_MS)` (esp32-hal-misc.c:213
+/// of the 3.3.12 core), 500 ticks of the 1 kHz FreeRTOS tick (CONFIG_FREERTOS_HZ 1000, esp32c6-libs/3.3.12
+/// qio_qspi/include/sdkconfig.h:975, dio_qspi the same), and the CPU runs at 160 MHz
+/// (CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ, :866): one tick is 160_000 cycles. Each HIGH write comes the
+/// same instructions after the same tick interrupt (its `printf` ends within the tick it began in,
+/// so each delay starts on the tick of its write), so two of them are 1000 ticks apart to the
+/// cycle. The LOW write takes the other branch of `loop()`, a few instructions longer or shorter
+/// after its tick: less than one tick, or it would land on the next one.
 #[test]
 fn c6_blink_pin_events() {
+    const TICK: u64 = C6_MHZ * 1000;                                       // cycles per 1 ms FreeRTOS tick
     let mut e = Emu::boot_c6_with("c6-blink", |e| assert_eq!(unsafe { esp32sim_pin_watch(e, 1 << 15, 0) }, 0));
     let r = e.run_c6(2_500_000);
     assert!(r.usb.contains("Ready") && r.usb.contains("led=on") && r.usb.contains("led=off"), "{}", r.usb);
@@ -2364,14 +2382,13 @@ fn c6_blink_pin_events() {
     let changes = level_changes(&r.ev, 15);
     let highs: Vec<u64> = changes.iter().filter(|x| x.1).map(|x| x.0).collect();
     assert!(highs.len() >= 2, "{changes:?}");
-    let period_us = (highs[1] - highs[0]) / C6_MHZ;
-    assert!((999_000..=1_001_000).contains(&period_us), "period {period_us} us");
+    assert_eq!(highs[1] - highs[0], 1000 * TICK, "period in cycles: {changes:?}");
     let low = changes.iter().find(|x| !x.1 && x.0 > highs[0]).expect("no low after the first high").0;
-    let half_us = (low - highs[0]) / C6_MHZ;
-    assert!((499_000..=501_000).contains(&half_us), "high for {half_us} us");
+    assert!((low - highs[0]).abs_diff(500 * TICK) < TICK, "high for {} cycles: {changes:?}", low - highs[0]);
 }
 
-/// As J2 / J9: the next pin change hands control back to the host within two blocks.
+/// As J2 / J9: the next pin change hands control back to the host within one scheduling round
+/// (`C6_YIELD_CYCLES`).
 #[test]
 fn c6_slice_yield() {
     let mut e = Emu::boot_c6_with("c6-blink", |e| assert_eq!(unsafe { esp32sim_pin_watch(e, 1 << 15, 0) }, 0));
@@ -2383,7 +2400,7 @@ fn c6_slice_yield() {
     assert!(!ev.is_empty(), "no pin event");
     assert!(ran < 600_000 * C6_MHZ, "ran {} us", ran / C6_MHZ);        // ... but the next edge (<= 500 ms) ended the slice
     let last = ev.last().unwrap().0;
-    assert!(e.cycles() - last <= 2 * 256, "yielded {} cycles after the event", e.cycles() - last);
+    assert!(e.cycles() - last <= C6_YIELD_CYCLES, "yielded {} cycles after the event", e.cycles() - last);
 }
 
 /// The C6's pin state words have the S3 / C3 layout. `c6-pins`: D0 (GPIO0) INPUT_PULLUP, D1
@@ -2459,9 +2476,14 @@ fn c6_uart_pins_and_baud() {
     assert_eq!(signal_of(&e, 2), 9);                                       // U1TXD_OUT on the matrix
     assert_eq!(unsafe { esp32sim_gpio_in_pin(e.0, 9) }, 1);                // U1RXD_IN reads GPIO1
     assert_eq!(unsafe { esp32sim_gpio_in_pin(e.0, 6) }, 255);              // U0RXD on its IO_MUX pad
-    for (port, want) in [(0, 115_200), (1, 9_600)] {
-        let baud = unsafe { esp32sim_uart_baud(e.0, port) };
-        assert!(baud.abs_diff(want) * 100 <= want * 3, "port {port}: {baud}");
+    // The core clocks the C6's HP UARTs from the 40 MHz crystal (UART_SCLK_XTAL, esp32-hal-uart.c:1452;
+    // PCR_UARTn_SCLK_SEL 3, hal/esp32c6/include/hal/uart_ll.h:360-361), which upstream's `Uart::baud`
+    // takes as 40 MHz (its 20 MHz argument is RC_FAST, SCLK_SEL 2, which the core never picks), so
+    // the baud is exact: `uart_ll_set_baudrate` (uart_ll.h:422-434) sets sclk_div = ceil(40e6 /
+    // (4095 * baud)) and clk_div = (40e6 << 4) / (baud * sclk_div): 115200 -> 1 and 5555 (40e6 * 16 /
+    // 5555 = 115211), 9600 -> 2 and 33333 (40e6 * 16 / 66666 = 9600).
+    for (port, want) in [(0, 115_211), (1, 9_600)] {
+        assert_eq!(unsafe { esp32sim_uart_baud(e.0, port) }, want, "port {port}");
     }
     assert_eq!(unsafe { (esp32sim_uart_baud(e.0, 2), esp32sim_uart_baud(e.0, 3)) }, (0, 0));
     unsafe {
@@ -2476,7 +2498,8 @@ fn c6_uart_pins_and_baud() {
 
 /// The C6's ADC1 CH0..6 are GPIO0..6 (ESP-IDF 5.5 soc/esp32c6/include/soc/adc_channel.h:10-28).
 /// As J5: on the straight line, code = mV * 4095 / 3100 at the core's 11 dB attenuation, clamped
-/// at 4095.
+/// at 4095. The 3100 mV full scale is the fork's J5 convention, taken from the ESP32-S3 datasheet
+/// (`RtcCntl::linear_adc_code` in esp-periph), not a C6 figure.
 #[test]
 fn c6_adc_linear() {
     let mut e = Emu::boot_c6("c6-adc");
@@ -2493,8 +2516,23 @@ fn c6_adc_linear() {
 /// `c6-pwm`: analogWrite(D8 = GPIO19, 64) at the core's 1 kHz / 8 bits, ledcWrite(D9 = GPIO20, 256)
 /// at 5 kHz / 10 bits, ledcWriteTone(D10 = GPIO18, 440). The C6's LEDC outputs are matrix signals
 /// 0..5 (LEDC_LS_SIG_OUT0..5_IDX, gpio_sig_map.h:10-15).
+///
+/// The values are the exact ones the core programs. Its LEDC clock on the C6 is the 40 MHz crystal
+/// (LEDC_DEFAULT_CLK = LEDC_USE_XTAL_CLK with SOC_LEDC_SUPPORT_XTAL_CLOCK: esp32-hal-ledc.c:44-45 of
+/// the 3.3.12 core, include/soc/soc_caps.h:288; XTAL_CLK_FREQ, include/soc/soc.h:145). A timer
+/// divides it by LEDC_CLK_DIV_TIMERn, 8 of its bits fractional (register/soc/ledc_reg.h:715-723,
+/// LEDC_LL_FRACTIONAL_BITS, hal/esp32c6/include/hal/ledc_ll.h:31), and counts 2^resolution steps.
+/// analogWrite's 1 kHz / 8 bits (esp32-hal-ledc.c:825-826) need 40e6 / 256e3 = 156.25 = 40000 / 256
+/// and 5 kHz / 10 bits 7.8125 = 2000 / 256: exact. The tone is 440 Hz at 10 bits
+/// (esp32-hal-ledc.c:435-436), 40e6 / (440 * 1024) = 88.778 = 22727.27 / 256, so the divider can
+/// only be 22727 or 22728 / 256: 440.0053 or 439.9859 Hz, nothing nearer. Its duty is
+/// `ledcWrite(pin, 0x1FF)` (esp32-hal-ledc.c:447) of 1024 steps, below the full-on fixup
+/// (:344-348): exactly 511 / 1024.
 #[test]
 fn c6_pwm_tap() {
+    const XTAL_HZ: f64 = 40_000_000.0;
+    // the tap's frequency: clock * 256 / divider / steps (`Ledc::tap_wave`)
+    let freq = |divider: f64, steps: f64| XTAL_HZ * 256.0 / divider / steps;
     let mut e = Emu::boot_c6("c6-pwm");
     let r = e.run_c6_until("Ready", 1_500_000);
     assert!(r.usb.contains("Ready"), "{}", r.usb);
@@ -2503,11 +2541,12 @@ fn c6_pwm_tap() {
     assert!(!ev.is_empty() && ev.iter().all(|x| x.1 <= 5), "{ev:?}");
     for pin in [19, 20, 18] { assert!(signal_of(&e, pin) <= 5, "GPIO{pin} on signal {}", signal_of(&e, pin)); }
     let (en, f, d) = pwm_on_pin(&mut e, &ev, 19);
-    assert!(en && (f - 1000.0).abs() < 1.0 && (d - 0.25).abs() < 1e-6, "GPIO19: {en} {f} {d}");
+    assert!(en && f == freq(40_000.0, 256.0) && f == 1000.0 && d == 64.0 / 256.0, "GPIO19: {en} {f} {d}");
     let (en, f, d) = pwm_on_pin(&mut e, &ev, 20);
-    assert!(en && (f - 5000.0).abs() < 1.0 && (d - 0.25).abs() < 1e-6, "GPIO20: {en} {f} {d}");
+    assert!(en && f == freq(2_000.0, 1024.0) && f == 5000.0 && d == 256.0 / 1024.0, "GPIO20: {en} {f} {d}");
     let (en, f, d) = pwm_on_pin(&mut e, &ev, 18);
-    assert!(en && (f - 440.0).abs() < 1.0 && (d - 511.0 / 1024.0).abs() < 1e-3, "GPIO18: {en} {f} {d}");
+    let tone = [freq(22_727.0, 1024.0), freq(22_728.0, 1024.0)];
+    assert!(en && tone.contains(&f) && d == 511.0 / 1024.0, "GPIO18: {en} {f} {d}, a divider of 22727 or 22728 gives {tone:?}");
     assert_eq!(signal_of(&e, 15), 0x100, "an untouched pad reports the plain GPIO");
 }
 
@@ -2529,7 +2568,10 @@ fn c6_reset_keeps_host_state() {
     let log = take_native_log();
     assert!(log.iter().any(|l| l.contains("chip reset")), "{log:?}");
     let r = e.run_c6_until("Ready", 1_500_000);
-    assert!(r.usb.contains("boot d4=0\n") && r.usb.contains("Ready"), "{}", r.usb);
+    // Jumperly mode: the second boot's `Serial` still arrives as raw bytes on console port 3 (without
+    // `Console::raw` it would go nowhere the host reads: Jumperly mode dropped the JSON outbox)
+    assert!(r.usb.contains("ESP-ROM:esp32c6") && r.usb.contains("Ready"), "the raw console after the reset: {:?}", r.usb);
+    assert!(r.usb.contains("boot d4=0\n"), "{}", r.usb);
     assert!(!r.ev.is_empty() && r.ev.iter().all(|x| x.1 == 2), "the watch mask: {:?}", r.ev);
     let released = r.ev.iter().position(|x| x.2 & ENABLE == 0).expect("GPIO2 released by the reset");
     assert!(r.ev[released..].iter().any(|x| driven(x.2)), "GPIO2 not driven again: {:?}", r.ev);
@@ -2561,12 +2603,57 @@ fn c6_reset_keeps_host_state() {
     assert!(en && (f - 1000.0).abs() < 1.0 && (d - 0.25).abs() < 1e-6, "GPIO19: {en} {f} {d}");
 }
 
+/// A host reset keeps a level the host drives high. `c6-sleep` reads D0 (GPIO0) with
+/// INPUT_PULLDOWN, so a pad nothing drives reads low (`sleep light`, `c6_sleep_note`); the host
+/// holds it high, so the sketch takes the deep-sleep branch and stops there (sleep is not
+/// modelled). The host's reset reboots it, and the second boot reads D0 high again: the drive came
+/// through the reset (upstream's `Gpio::restore_external` in `reboot`), not from a fresh pad.
+#[test]
+fn c6_reset_keeps_a_high_host_input() {
+    let mut e = Emu::boot_c6_with("c6-sleep", |e| assert_eq!(unsafe { esp32sim_gpio_set_input(e, 0, 1) }, 0));
+    let text = e.run_c6_until("sleep deep", 1_500_000).usb.replace("\r\n", "\n");
+    assert!(text.contains("Ready\nsleep deep\n"), "{text}");
+    assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);
+    let mut text = e.run_c6_until("Ready", 1_500_000).usb;
+    text += &e.run_c6(300_000).usb;
+    let text = text.replace("\r\n", "\n");
+    assert!(text.contains("Ready\nsleep deep\n") && !text.contains("sleep light"), "D0 still held high after the reset: {text}");
+}
+
+/// `esp32sim_gpio_set_input(pin, 2)`, a floating net, reads as level 0 on the C6 (docs/wasm.md).
+/// `c6-pins`' D4 (GPIO22) and D5 (GPIO23) are INPUTs without a pull, which read high while nothing
+/// drives them (upstream's pad: floating keeps HIGH, esp-periph gpio.rs `Gpio::resolve`), so the low
+/// level is the export's. Floating them is a falling edge (D5's FALLING interrupt counts it), and
+/// D4 driven high and floated again reads low again.
+#[test]
+fn c6_floating_input_reads_low() {
+    let mut e = Emu::boot_c6("c6-pins");
+    let mut text = e.run_c6_until("Ready", 1_500_000).usb;
+    text += &e.run_c6(20_000).usb;
+    assert!(text.contains("boot d4=1\n"), "nothing drives D4: {text}");
+    assert_eq!(last_line(&text, "in "), "in d4=1 d5=1 d8=1 r=0 f=0 c=0", "{text}");
+    let mut drive = |pin: u32, level: u32, want: &str| {
+        assert_eq!(unsafe { esp32sim_gpio_set_input(e.0, pin, level) }, 0);
+        let text = e.run_c6(20_000).usb;
+        assert_eq!(last_line(&text, "in "), want, "GPIO{pin} <- {level}: {text}");
+    };
+    drive(22, 2, "in d4=0 d5=1 d8=1 r=0 f=0 c=0");
+    drive(23, 2, "in d4=0 d5=0 d8=1 r=0 f=1 c=0");
+    drive(22, 1, "in d4=1 d5=0 d8=1 r=1 f=1 c=0");
+    drive(22, 2, "in d4=0 d5=0 d8=1 r=1 f=1 c=0");
+}
+
 // ------------------------------------------------------------------ Jumperly patch J37, part 2: buses, network, sensor, notes
 
 /// The host log lines of the C6's emulator notes (`JumperlyChip::take_notes`, logged by
 /// `esp32sim_run`); later tasks match on them, so they are written out here once more.
 const C6_SLEEP_NOTE: &str = "[emu] sleep: ESP32-C6 sleep is not modelled: the sketch stops in esp_light_sleep_start() / esp_deep_sleep_start()";
 const C6_TWAI_NOTE: &str = "[emu] twai: the ESP32-C6 TWAI controller is not modelled: no frame is sent or received";
+
+/// A host log line of either note. A sketch that neither sleeps nor touches TWAI must not get one:
+/// a false warning is a bug the user sees (Wi-Fi power management, a peripheral's driver writing
+/// near the PMU or the TWAI blocks).
+fn is_c6_note(line: &str) -> bool { line.starts_with("[emu] sleep") || line.starts_with("[emu] twai") }
 
 impl Emu {
     /// `boot_c6_with` outside Jumperly mode (the page's plain ABI): the console goes to the JSON
@@ -2666,6 +2753,7 @@ fn c6_i2c_host_bridge() {
             _ => 0,
         }
     }, |_host, _tx, _rx| {});
+    take_native_log();
     let mut e = Emu::boot_c6("c6-i2c");
     assert_eq!(unsafe { esp32sim_bus_host(e.0, 1, 0) }, 0);
     assert_eq!(unsafe { esp32sim_bus_pending(e.0) }, 0);
@@ -2679,6 +2767,8 @@ fn c6_i2c_host_bridge() {
     assert!(ops.windows(4).any(|w| w == write), "the register write reached the host: {ops:?}");
     assert_eq!(unsafe { (esp32sim_gpio_in_pin(e.0, 46), esp32sim_gpio_in_pin(e.0, 45)) }, (22, 23));
     assert_eq!((signal_of(&e, 22), signal_of(&e, 23)), (46, 45));
+    let log = take_native_log();
+    assert!(!log.iter().any(|l| is_c6_note(l)), "no false note: {log:?}");
 }
 
 /// `c6-spi`: `SPI.transfer` on the XIAO's SCK D8 = GPIO19 / MISO D9 = GPIO20 / MOSI D10 = GPIO18
@@ -2694,6 +2784,7 @@ fn c6_spi_host_bridge() {
         s.borrow_mut().push(tx.to_vec());
         for (r, t) in rx.iter_mut().zip(tx) { *r = !t; }
     });
+    take_native_log();
     let mut e = Emu::boot_c6("c6-spi");
     assert_eq!(unsafe { esp32sim_bus_host(e.0, 0, 1) }, 0);
     let (text, waited) = c6_run_with_bus_service(&mut e, "spi=");
@@ -2703,6 +2794,99 @@ fn c6_spi_host_bridge() {
     assert!(seen.windows(2).any(|w| w[0] == [0xa5] && w[1] == [0x12, 0x34]), "{seen:?}");
     assert_eq!((signal_of(&e, 19), signal_of(&e, 18)), (63, 65));
     assert_eq!(unsafe { esp32sim_gpio_in_pin(e.0, 64) }, 20);
+    let log = take_native_log();
+    assert!(!log.iter().any(|l| is_c6_note(l)), "no false note: {log:?}");
+}
+
+/// Run in 100 ms slices until a transaction waits for the host (`esp32sim_bus_pending`), at most 3 s.
+fn c6_run_until_pending(e: &mut Emu) {
+    let end = e.cycles() + 3_000_000 * C6_MHZ;
+    while unsafe { esp32sim_bus_pending(e.0) } == 0 {
+        assert!(e.cycles() < end, "nothing waited for the host");
+        assert_eq!(e.run((100_000 * C6_MHZ) as u32), 0);
+    }
+}
+
+/// Turning a bridge off finishes what waits for the host without it (J6 / J7, docs/wasm.md): the
+/// host never sees it, `esp32sim_bus_pending` reads 0 at once, and the guest goes on. `c6-i2c`
+/// against a host that would ACK every address: the scan's first transaction waits, the I2C bridge
+/// goes off, and it NACKs (no device is attached), as the rest of the scan does without the host;
+/// the read of 0x50 gets no byte (`Wire.read()` returns -1). `c6-spi` against the inverting host:
+/// the first transfer (0xA5) is served, the SPI bridge goes off while the second (0x1234) waits,
+/// and that one reads 0xFF; the next ones read 0xFF from the bare board.
+#[test]
+fn c6_bridge_off_finishes_the_waiting_transaction() {
+    use std::{cell::RefCell, rc::Rc};
+    let (i2c_ops, spi_tx) = (Rc::new(RefCell::new(Vec::new())), Rc::new(RefCell::new(Vec::new())));
+    let (ops, seen) = (i2c_ops.clone(), spi_tx.clone());
+    set_native_bus_host(move |_bus, op, arg| { ops.borrow_mut().push((op, arg)); 1 }, move |_host, tx, rx| {
+        seen.borrow_mut().push(tx.to_vec());
+        for (r, t) in rx.iter_mut().zip(tx) { *r = !t; }
+    });
+
+    let mut e = Emu::boot_c6("c6-i2c");
+    assert_eq!(unsafe { esp32sim_bus_host(e.0, 1, 0) }, 0);
+    c6_run_until_pending(&mut e);
+    assert_eq!(unsafe { esp32sim_bus_host(e.0, 0, 0) }, 0);
+    assert_eq!(unsafe { esp32sim_bus_pending(e.0) }, 0, "nothing waits once the bridge is off");
+    let mut text = e.uart(3);
+    let end = e.cycles() + 3_000_000 * C6_MHZ;
+    while e.cycles() < end && !text.contains("rd=") {
+        text += &e.run_c6(10_000).usb;
+        assert_eq!(unsafe { esp32sim_bus_pending(e.0) }, 0);
+    }
+    assert!(text.contains("Ready") && text.contains("rd=-1\n") && !text.contains("found"), "every address NACKs: {text}");
+    assert!(i2c_ops.borrow().is_empty(), "the host saw a transaction: {:?}", i2c_ops.borrow());
+    drop(e);
+
+    let mut e = Emu::boot_c6("c6-spi");
+    assert_eq!(unsafe { esp32sim_bus_host(e.0, 0, 1) }, 0);
+    c6_run_until_pending(&mut e);
+    assert_eq!(unsafe { esp32sim_bus_service(e.0) }, 1);
+    assert_eq!(*spi_tx.borrow(), [vec![0xa5]], "the sketch's first transfer");
+    c6_run_until_pending(&mut e);                                         // transfer16(0x1234) waits
+    assert_eq!(unsafe { esp32sim_bus_host(e.0, 0, 0) }, 0);
+    assert_eq!(unsafe { esp32sim_bus_pending(e.0) }, 0, "nothing waits once the bridge is off");
+    let text = e.run_c6(250_000).usb;
+    let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("spi=")).collect();
+    assert!(lines.len() >= 2 && lines[0] == "spi=5a ffff" && lines[1..].iter().all(|&l| l == "spi=ff ffff"), "{text}");
+    assert_eq!(spi_tx.borrow().len(), 1, "the host saw only the first transfer: {:?}", spi_tx.borrow());
+}
+
+/// The bridges survive a host reset (J6 / J7: `reboot` keeps `I2c::defer` from the bus's
+/// `i2c_host`, and the bus keeps `spi_host`): the second boot's transactions still wait for the host
+/// and reach it, so the scan finds 0x50 and the register reads back 0x42 again (`c6-i2c`), and
+/// `SPI.transfer` reads the inverted bytes again (`c6-spi`).
+#[test]
+fn c6_bridges_survive_a_host_reset() {
+    use std::{cell::RefCell, rc::Rc};
+    let mem = Rc::new(RefCell::new(([0u8; 256], 0usize, false, 0usize, 0usize)));   // (registers, pointer, expect register, I2C ops, SPI transfers)
+    let (m, n) = (mem.clone(), mem.clone());
+    set_native_bus_host(move |_bus, op, arg| {
+        let mut s = m.borrow_mut();
+        s.3 += 1;
+        match op {
+            0 => { if arg >> 1 != 0x50 { return 0; } s.2 = arg & 1 == 0; 1 }
+            1 => { if s.2 { s.1 = arg as usize; s.2 = false; } else { let p = s.1; s.0[p & 255] = arg as u8; s.1 += 1; } 1 }
+            2 => { let p = s.1; s.1 += 1; u32::from(s.0[p & 255]) }
+            _ => 0,
+        }
+    }, move |_host, tx, rx| {
+        n.borrow_mut().4 += 1;
+        for (r, t) in rx.iter_mut().zip(tx) { *r = !t; }
+    });
+    for (app, i2c, spi, until, want) in [("c6-i2c", 1, 0, "rd=", "rd=66\n"), ("c6-spi", 0, 1, "spi=", "spi=5a edcb\n")] {
+        let mut e = Emu::boot_c6(app);
+        assert_eq!(unsafe { esp32sim_bus_host(e.0, i2c, spi) }, 0);
+        let (text, waited) = c6_run_with_bus_service(&mut e, until);
+        assert!(text.contains(want) && waited > 0, "{app}: {text}");
+        assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);
+        let before = (mem.borrow().3, mem.borrow().4);
+        let (text, waited) = c6_run_with_bus_service(&mut e, until);
+        assert!(text.contains("Ready") && text.contains(want), "{app} after the reset: {text}");
+        if i2c == 1 { assert!(text.contains("found 0x50\n") && waited >= 0x78 - 0x08, "{app}: {waited} waited: {text}"); }
+        assert!(waited > 0 && (mem.borrow().3, mem.borrow().4) > before, "{app}: the host is reached after the reset");
+    }
 }
 
 /// `c6-rgb`: `rgbLedWrite(D0, 10, 20, 30)` and off, 100 ms each: every call is one 24-bit RMT frame
@@ -2710,6 +2894,7 @@ fn c6_spi_host_bridge() {
 /// (gpio_sig_map.h:132), and a frame ends the slice.
 #[test]
 fn c6_rmt_frames() {
+    take_native_log();
     let mut e = Emu::boot_c6("c6-rgb");
     let r = e.run_c6_until("Ready", 1_500_000);
     assert!(r.usb.contains("Ready"), "{}", r.usb);
@@ -2727,23 +2912,30 @@ fn c6_rmt_frames() {
     assert!(!lit.is_empty() && lit.iter().all(|f| bytes(f) == [20, 10, 30]), "{:?}", frames.iter().map(bytes).collect::<Vec<_>>());
     assert!(frames.iter().any(|f| bytes(f) == [0, 0, 0]), "off");
     assert_eq!(signal_of(&e, 0), 71);
-    // the next frame (at most 100 ms away) ends a slice asked for a second
+    // the next frame (at most 100 ms away) ends a slice asked for a second, within one scheduling
+    // round (`C6_YIELD_CYCLES`; the frame completes in a device tick at a round's end, so the slice
+    // ends right there)
     let start = e.cycles();
     assert_eq!(e.run((1_000_000 * C6_MHZ) as u32), 0);
     let ran = e.cycles() - start;
     let next = e.rmt_frames();
     assert!(!next.is_empty() && ran < 150_000 * C6_MHZ, "ran {} us, {} frames", ran / C6_MHZ, next.len());
-    assert!(e.cycles() - next.last().unwrap().0 <= 2 * 256, "yielded {} cycles after the frame", e.cycles() - next.last().unwrap().0);
+    assert!(e.cycles() - next.last().unwrap().0 <= C6_YIELD_CYCLES, "yielded {} cycles after the frame", e.cycles() - next.last().unwrap().0);
+    let log = take_native_log();
+    assert!(!log.iter().any(|l| is_c6_note(l)), "no false note: {log:?}");
 }
 
 /// `c6-wifi` and `c6-lan-server` on the C6's station link (J11, J13, J14 on upstream's
 /// `StationLink`): the Wi-Fi exports reach it (`esp32sim_net_station` needs it), the station joins
-/// with the host's MAC (`esp32sim_set_mac`, eFuse BLK1 MAC_0 / MAC_1: ESP-IDF 5.5
-/// soc/esp32c6/register/soc/efuse_reg.h:618-646) at the host's address, a name resolves through the
+/// with the host's MAC (`esp32sim_set_mac`, eFuse BLK1 MAC_0 / MAC_1 below MAC_EXT: ESP-IDF 5.5
+/// soc/esp32c6/register/soc/efuse_reg.h:618-647) at the host's address, a name resolves through the
 /// page's relay; then the C6 serves an S3 over the LAN (TCP ping / pong by name and by address, a
 /// UDP broadcast), the packets leaving and entering through `esp32sim_lan_take` / `_receive`.
+/// Neither run gets a sleep or TWAI note: the Wi-Fi driver's power management is the likeliest
+/// source of a false one.
 #[test]
 fn c6_wifi_station() {
+    take_native_log();
     let mut e = Emu::boot_c6_with("c6-wifi", |e| {
         assert_eq!(set_mac(e, [0x44, 0x1b, 0xf6, 0x75, 0xdc, 0xe8]), 0);
         assert_eq!(wifi_ap(e, "Jumperly", "", 6), 0);
@@ -2768,6 +2960,8 @@ fn c6_wifi_station() {
     assert!(stat(6) >= 1.0, "the name came from the page");
     assert_eq!(set_mac(e.0, [2; 6]), 1, "after boot");
     drop(e);
+    let log = take_native_log();
+    assert!(!log.iter().any(|l| is_c6_note(l)), "no false note from the station: {log:?}");
 
     let (server_ip, client_ip) = ([10, 0, 2, 15], [10, 0, 2, 16]);
     let server = Emu::boot_c6_with("c6-lan-server", |e| lan_setup(e, server_ip, 0xe0, &[client_ip], false));
@@ -2785,6 +2979,8 @@ fn c6_wifi_station() {
         let stat = |which| unsafe { esp32sim_wifi_stat(b.e.0, which) };
         assert!(stat(7) > 0.0 && stat(8) > 0.0, "LAN packets out {} in {}", stat(7), stat(8));
     }
+    let log = take_native_log();
+    assert!(!log.iter().any(|l| is_c6_note(l)), "no false note from the LAN server: {log:?}");
 }
 
 fn run_c6_us(e: &mut Emu, us: u64) -> String { e.run_c6(us).usb }
@@ -2797,9 +2993,14 @@ fn run_c6_us(e: &mut Emu, us: u64) -> String { e.run_c6(us).usb }
 /// re-ranges; a host reset keeps it. Outside Jumperly mode the register is upstream's RAM, as before
 /// the patch: TSENS_OUT reads 0 in every range, so the driver logs that the temperature is out of its
 /// range, reads -48 in the range below the middle one, then -76 in the lowest (measured on the build
-/// before part 2).
+/// before part 2). Those two are the driver's formula `0.4386 * code - 27.88 * offset - 20.52`
+/// (hal/esp32c6/include/hal/temperature_sensor_ll.h:37-39) with TSENS_OUT = 0, truncated toward
+/// zero (as `esp_periph::chip_temp`'s `tsens_celsius` says): offset 1, the range below the middle
+/// one, gives -27.88 - 20.52 = -48.40; offset 2, the lowest, -55.76 - 20.52 = -76.28. No run gets a
+/// sleep or TWAI note.
 #[test]
 fn c6_chip_temp() {
+    take_native_log();
     let mut e = Emu::boot_c6_plain("c6-chip-temp", |_| {});
     let text = e.outbox_usb(1_500_000);
     let plain: Vec<&str> = text.lines().filter_map(|l| l.trim_end().strip_prefix("temp=")).collect();
@@ -2809,6 +3010,8 @@ fn c6_chip_temp() {
     chip_temp_steps(&mut e, run_c6_us, &[(2500, "25.00"), (6000, "60.00"), (-1000, "-10.00"), (-4000, "-40.00"), (12500, "125.00"), (3660, "37.00")], "25.00");
     let mut e = Emu::boot_c6_with("c6-chip-temp", |e| assert_eq!(unsafe { esp32sim_chip_temp_set(e, 4000) }, 0));
     assert_eq!(temps(&e.run_c6_until("temp=", 1_500_000).usb).first().map(String::as_str), Some("40.00"));
+    let log = take_native_log();
+    assert!(!log.iter().any(|l| is_c6_note(l)), "no false note: {log:?}");
 }
 
 /// `c6-sleep` with D0 open (light) and high (deep): the guest requests sleep from the PMU

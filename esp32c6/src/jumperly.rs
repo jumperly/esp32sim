@@ -48,7 +48,7 @@ pub fn pin_state(p: &Peripherals, pin: usize) -> u32 {
     let routes = ChipPins::C6.routes(g, &p.io_mux);
     // OUT / ENABLE as on the S3 and the C3: the GPIO function (MCU_SEL 1) with the plain-GPIO
     // selector reports the drive `PinRoutes::software_output` resolves (OUT_INV_SEL bit 8,
-    // OEN_INV_SEL bit 10: gpio_reg.h:5008, :5023).
+    // OEN_INV_SEL bit 10: gpio_reg.h:5005, :5020).
     let (out, enable) = if sel == C6_PLAIN_GPIO && routes.function(pin, 1) {
         routes.software_output(pin as u8).map_or((g.out & bit != 0, false), |level| (level, true))
     } else { (g.out & bit != 0, g.enable & bit != 0) };

@@ -150,6 +150,12 @@ impl esp_soc::SocBus for SocBus {
         p.spi1.0.jedec = old.spi1.0.jedec;
         p.gpio.restore_external(&old.gpio);
         p.gpio.strap = old.gpio.strap;      // strapping pins are board wiring, not chip state
+        // Jumperly patch J37: the C3 copies the whole input word here in Jumperly mode (J9); the C6
+        // needs no more than `restore_external` above. It re-resolves every pin the host drives
+        // (`esp32sim_gpio_set_input`, a floating net as level 0) to that level, which is all the
+        // copy kept of them; a pin the host never drove reads as the fresh chip's released pad,
+        // where the copy would keep the level the guest's own output or pulls gave it before the reset
+        // (wasm/tests/jumperly.rs `c6_reset_keeps_a_high_host_input`, `c6_gpio_input_and_interrupt`).
         // The access point and the network behind it are the world outside the chip.
         p.wifi_mac.link = old.wifi_mac.link.surviving_reboot();
         self.mmu = [0; MMU_ENTRIES];

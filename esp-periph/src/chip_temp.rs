@@ -4,6 +4,9 @@
 //! (hal/esp32c6/include/hal/temperature_sensor_ll.h:37-45) and the same five ranges (the C6's
 //! `temperature_sensor_attributes`, 100 bytes in `temperature_sensor_periph.c.obj` of the core's
 //! `esp32c6-libs/3.3.12/lib/libsoc.a`: offset / reg_val -2 / 5, -1 / 7, 0 / 15, 1 / 11, 2 / 10).
+//! The table is cited from the library because no header of the core holds it: the core ships
+//! only the compiled `components/soc/esp32c6/temperature_sensor_periph.c`, and
+//! `include/soc/include/soc/temperature_sensor_periph.h:28` declares the array without its values.
 
 /// Jumperly patch J30: the die temperature in hundredths of a degree Celsius, 25.00 °C until the
 /// host sets another, within -40.00..=125.00 (the range ESP-IDF's driver measures:

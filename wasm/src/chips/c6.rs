@@ -17,11 +17,15 @@ const C6_UARTS: u32 = 2;
 const C6_ALL_PINS: u64 = (1u64 << PINS) - 1;
 /// ADC1 CH0..6 = GPIO0..6 (include/soc/adc_channel.h:10-28; SOC_ADC_CHANNEL_NUM 7, soc_caps.h:104).
 const C6_ADC_PINS: std::ops::RangeInclusive<u32> = 0..=6;
-/// GPIO_FUNCn_IN_SEL_CFG: SIG_IN_SEL bit 7, IN_SEL [5:0] (register/soc/gpio_reg.h:2459-2476).
+/// GPIO_FUNCn_IN_SEL_CFG: SIG_IN_SEL bit 7, IN_SEL [5:0] (register/soc/gpio_reg.h:2459, :2473).
+/// IN_SEL 0x38 and 0x3C are no pads but the constant one and zero inputs
+/// (GPIO_MATRIX_CONST_ONE_INPUT / _ZERO_INPUT, include/soc/gpio_pins.h:13-14; gpio_reg.h:2455-2457).
 const SIG_IN_SEL: u32 = 1 << 7;
 const IN_SEL: u32 = 0x3f;
-/// I2C0's block in the C6's peripheral table, an optional device there (`Peripherals`'s
-/// `device_set!`): after a host change its interrupt source and clock activity are re-read.
+/// I2C0's block in the C6's peripheral table, an optional device there: `0x04 "I2C0" optional`
+/// in `esp32c6::periph`'s `device_set!` (esp32c6/src/periph.rs:386), the 4 KB block at
+/// DR_REG_I2C_EXT_BASE 0x6000_4000 (register/soc/reg_base.h:17). After a host change its
+/// interrupt source and clock activity are re-read.
 const I2C0_BLOCK: u32 = 0x04;
 
 impl JumperlyChip for esp32c6::Machine {
@@ -37,6 +41,10 @@ impl JumperlyChip for esp32c6::Machine {
         self.bus.pin_watch = Some(PinWatch::new(&self.bus.periph, C6_ALL_PINS));
         self.bus.rmt_tap = Some(Vec::new());
         self.bus.pwm_tap = Some(Default::default());
+        // J5's straight line: code = mV * 4095 / full scale, 3100 mV at 11 dB. That full scale is the
+        // fork's convention for every chip, taken from the ESP32-S3 datasheet
+        // (`esp_periph::rtc_cntl::RtcCntl::linear_adc_code`), not a C6 figure: the web simulator
+        // reads a potentiometer swept 0..3.3 V as 0..4095 on any board.
         self.bus.periph.adc.adc_linear = true;
         self.bus.periph.adc.chip_temp.on = true;   // J30: 25 °C until the host sets another
         self.bus.notes = Some(Default::default());
@@ -57,7 +65,8 @@ impl JumperlyChip for esp32c6::Machine {
     /// A floating net reads low, as on the C3 (the export's contract).
     fn gpio_set_input(&mut self, pin: u8, level: Option<bool>) { self.bus.gpio_set_input(pin, level.unwrap_or(false)); }
 
-    /// The pad a matrix input reads; 255 for none, and for the constant inputs past GPIO30.
+    /// The pad a matrix input reads; 255 for a bypassed signal (SIG_IN_SEL clear) and for an IN_SEL
+    /// past GPIO30, which takes the constant inputs 0x38 and 0x3C.
     fn gpio_in_pin(&self, signal: u32) -> u32 {
         match self.bus.periph.gpio.func_in_sel.get(signal as usize).copied() {
             Some(sel) if sel & SIG_IN_SEL != 0 && (sel & IN_SEL) < PINS as u32 => sel & IN_SEL,
@@ -157,4 +166,34 @@ impl JumperlyChip for esp32c6::Machine {
     fn chip_temp_set(&mut self, centi: i32) -> bool { self.bus.periph.adc.chip_temp.set(centi) }
 
     fn take_notes(&mut self) -> Vec<String> { self.bus.notes.as_mut().map(esp32c6::jumperly::Notes::take).unwrap_or_default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::MachineKind;
+    use crate::{esp32sim_delete, esp32sim_new};
+
+    /// Jumperly patch J37: `gpio_in_pin` decodes GPIO_FUNCn_IN_SEL_CFG (0x154 + 4n,
+    /// register/soc/gpio_reg.h:2454): a pad for SIG_IN_SEL with IN_SEL 0..30, 255 for the constant
+    /// one and zero inputs (IN_SEL 0x38 / 0x3C, include/soc/gpio_pins.h:13-14), for an IN_SEL past
+    /// GPIO30 and for a bypassed signal. Signal 9 is U1RXD_IN (include/soc/gpio_sig_map.h:22).
+    #[test]
+    fn gpio_in_pin_reads_no_pad_for_the_constant_inputs() {
+        const U1RXD_IN: u32 = 9;
+        let board = "esp32c6";
+        // SAFETY: the board name is readable for the call.
+        let e = unsafe { esp32sim_new(board.as_ptr(), board.len(), 4, 0) };
+        assert!(!e.is_null());
+        {
+            // SAFETY: the test owns the live emulator until it deletes it.
+            let MachineKind::C6(m) = &mut unsafe { &mut *e }.m else { panic!("not a bare C6") };
+            for (sel, pad) in [(SIG_IN_SEL | 0x38, 255), (SIG_IN_SEL | 0x3c, 255), (SIG_IN_SEL | 30, 30), (SIG_IN_SEL | 1, 1), (SIG_IN_SEL | 31, 255), (0x38, 255), (1, 255)] {
+                m.bus.periph.gpio.write(0x154 + 4 * U1RXD_IN, sel);
+                assert_eq!(m.gpio_in_pin(U1RXD_IN), pad, "IN_SEL_CFG {sel:#x}");
+            }
+        }
+        // SAFETY: as above; nothing borrows it any more.
+        unsafe { esp32sim_delete(e) };
+    }
 }

@@ -781,7 +781,8 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   UART's receive FIFO and everything on port 3. `esp32sim_uart_pins` / `esp32sim_uart_baud` read
   upstream's `uart_route` (`UartPins::C6`: U0TXD / U1TXD signal 6 / 9, UART0's own pads 16 / 17).
 - `esp32sim_adc_set` on GPIO0..6 (ADC1 CH0..6) through upstream's `analog_set`; Jumperly mode
-  turns on the straight line (mV * 4095 / 3100 at 11 dB, clamped at 4095), as J5 on the C3.
+  turns on the straight line (mV * 4095 / 3100 at 11 dB, clamped at 4095), as J5 on the C3. The
+  3100 mV full scale is J5's convention from the ESP32-S3 datasheet, not a C6 figure.
 - `esp32sim_pwm_take`: the LEDC's six channels on signals 0..5 (`esp32c6/src/pwm.rs`), clocked by
   PCR (PCR_LEDC_CONF / PCR_LEDC_SCLK_CONF). A channel or timer write with PARA_UP (CHn_CONF0 bit 4,
   TIMERn_CONF bit 26) or a write of those two PCR registers checks the channels; a hardware fade's
@@ -797,7 +798,13 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   `esp32sim_bus_service` runs it through `host_i2c` (bus 0) / `host_spi_bus` (host 2). I2C0 is an
   optional device in the C6's peripheral table, so the bridge re-reads its interrupt source after
   a host change. The bridges survive a chip reset; turning one off finishes the waiting transfer
-  without the host (unknown addresses NACK, SPI reads 0xFF).
+  without the host (unknown addresses NACK, SPI reads 0xFF). On the C6, as on the C3, only the
+  FIFO path gets the host's MISO bytes: upstream's GP-SPI of both chips leaves them in W0..W15
+  whatever DMA_CONF's DMA_RX_ENA says (only the S31 diverts a DMA receive to its GDMA), so a
+  receive by DMA (ESP-IDF's `spi_master` with a DMA channel) is not diverted to the host and its
+  buffer never sees them. The bytes a transfer sends by DMA do reach the host (the bus collects
+  them from the GDMA OUT channel first), and Arduino's `SPI` uses the FIFO path in both directions
+  (`esp32-hal-spi.c` of the 3.3.12 core clears DMA_CONF).
 - `esp32sim_rmt_take`: every finished RMT transmission (`rgbLedWrite`, NeoPixel) as one frame per
   routed output pad (RMT_SIG_OUT0 71 onwards), which ends the slice. A channel routed nowhere gives
   no frame (upstream's `deliver_rmt_frames` walks the routed pads), as on the C3.
@@ -825,11 +832,14 @@ Outside Jumperly mode the C6 runs as before: the hooks test an `Option` that sta
 user LED on GPIO15 a period apart with the slice ending at its edge, the state words after
 `pinMode` (INPUT_PULLUP, INPUT_PULLDOWN, OUTPUT, OUTPUT_OPEN_DRAIN), RISING / FALLING / CHANGE
 interrupts from host inputs, Serial0, Serial1 at 9600 on matrix pads and USB-Serial/JTAG in both
-directions, `analogRead` on GPIO0..6, `analogWrite`, `ledcWrite` and `ledcWriteTone` as PWM events,
-and a host reset that keeps the host's state. Part 2: `Wire` scanning and reading a memory device
-through `host_i2c` (`c6_i2c_host_bridge`), `SPI.transfer` / `transfer16` against an inverting host
-(`c6_spi_host_bridge`), `rgbLedWrite` frames on D0 (`c6_rmt_frames`), a scan, DHCP, DNS and HTTP
-through the NAT relay with the MAC set before boot, then a TCP and UDP LAN between a C6 server and an
-S3 client (`c6_wifi_station`), `temperatureRead()` across the five ranges and before boot, with the
+directions, `analogRead` on GPIO0..6, `analogWrite`, `ledcWrite` and `ledcWriteTone` as PWM events
+with the exact frequencies and duties the core programs, a host reset that keeps the host's state
+(among it a level the host holds high), and a floating input reading low. Part 2: `Wire` scanning
+and reading a memory device through `host_i2c` (`c6_i2c_host_bridge`), `SPI.transfer` /
+`transfer16` against an inverting host (`c6_spi_host_bridge`), a bridge turned off while a
+transaction waits and the bridges across a host reset
+(`c6_bridge_off_finishes_the_waiting_transaction`, `c6_bridges_survive_a_host_reset`),
+`rgbLedWrite` frames on D0 (`c6_rmt_frames`), a scan, DHCP, DNS and HTTP through the NAT relay
+with the MAC set before boot, then a TCP and UDP LAN between a C6 server and an S3 client (`c6_wifi_station`), `temperatureRead()` across the five ranges and before boot, with the
 plain run's values unchanged (`c6_chip_temp`), and the two notes once each with the sketch's output
-the same as in a plain run (`c6_sleep_note`, `c6_twai_note`).
+the same as in a plain run (`c6_sleep_note`, `c6_twai_note`) and never in the other tests' runs.

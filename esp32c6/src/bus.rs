@@ -743,7 +743,10 @@ impl SocBus {
 /// and reset in PCR. LEDC at 0x6000_7000, PCR at 0x6009_6000 (register/soc/reg_base.h:20, :53);
 /// CHn_CONF0 every 0x14 bytes from 0 with PARA_UP bit 4, TIMERn_CONF every 8 bytes from 0xa0 with
 /// PARA_UP bit 26 (register/soc/ledc_reg.h:17, :48-51, :132, :707, :751-754); PCR_LEDC_CONF 0x34 and
-/// PCR_LEDC_SCLK_CONF 0x38 (register/soc/pcr_reg.h:362, :381).
+/// PCR_LEDC_SCLK_CONF 0x38 (register/soc/pcr_reg.h:362, :381). No other PCR register reaches the
+/// LEDC model: `Peripherals::write32` rebuilds it on PCR_LEDC_CONF's RST_EN and takes its clock
+/// (`external_clock_hz`) from these two alone (esp32c6/src/periph.rs:526, :535-539), so another PCR
+/// write cannot change a channel's output.
 fn pwm_commit(a: u32, v: u32) -> bool {
     let off = a & 0xfff;
     match a >> 12 {
