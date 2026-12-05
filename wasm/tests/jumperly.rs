@@ -801,10 +801,12 @@ fn lan_take(e: &mut Emu) -> Vec<(f64, Vec<u8>)> {
     out
 }
 
-/// A board of the test network and the packets due to it: (device µs, packet).
-struct Board { e: Emu, ip: [u8; 4], inbox: Vec<(u64, Vec<u8>)>, text: String, host: Option<ScriptedHost> }
+/// A board of the test network and the packets due to it: (device µs, packet). `mhz` and `port`:
+/// its clock and the console port its sketch prints on (Jumperly patch J37: the C6's 160 MHz and
+/// USB-Serial/JTAG beside the S3's 240 MHz and UART0).
+struct Board { e: Emu, ip: [u8; 4], inbox: Vec<(u64, Vec<u8>)>, text: String, host: Option<ScriptedHost>, mhz: u64, port: u32 }
 impl Board {
-    fn now_us(&self) -> u64 { self.e.cycles() / MHZ }
+    fn now_us(&self) -> u64 { self.e.cycles() / self.mhz }
 }
 
 fn group(ip: &[u8]) -> bool { ip == [10, 0, 2, 255] || ip == [255; 4] || ip[0] & 0xf0 == 224 }
@@ -821,13 +823,13 @@ fn run_lan(boards: &mut [Board], slice_us: u64, until_us: u64, done: impl Fn(&[B
                 let target = b.inbox.iter().map(|p| p.0).min().map_or(t, |due| due.min(t));
                 let start = b.now_us();
                 if start < target {
-                    let left = (target * MHZ).saturating_sub(b.e.cycles()).min(u32::MAX as u64) as u32;
+                    let left = (target * b.mhz).saturating_sub(b.e.cycles()).min(u32::MAX as u64) as u32;
                     assert_eq!(b.e.run(left.max(1)), 0);
-                    b.text += &b.e.uart(0);
+                    b.text += &b.e.uart(b.port);
                     b.e.pin_events();
                     if let Some(h) = &mut b.host { h.serve(&mut b.e); }
                 }
-                let now = b.e.cycles() as f64 / MHZ as f64;
+                let now = b.e.cycles() as f64 / b.mhz as f64;
                 let sent = lan_take(&mut boards[i].e);
                 for (stamp, packet) in sent {
                     assert!(stamp >= start as f64 - 1.0 && stamp <= now + 1.0, "stamp {stamp} outside {start}..{now}");
@@ -851,17 +853,23 @@ fn run_lan(boards: &mut [Board], slice_us: u64, until_us: u64, done: impl Fn(&[B
     }
 }
 
+/// A board's place on the test network, before boot: its MAC, the access point, its address, its
+/// peers and (`host`) the page's relay.
+fn lan_setup(e: *mut esp32sim_wasm::Emu, ip: [u8; 4], mac_last: u8, peers: &[[u8; 4]], host: bool) {
+    assert_eq!(set_mac(e, [0x44, 0x1b, 0xf6, 0x75, 0xdc, mac_last]), 0);
+    assert_eq!(wifi_ap(e, "Jumperly", "", 6), 0);
+    assert_eq!(unsafe { esp32sim_net_station(e, ip.as_ptr()) }, 0);
+    let flat: Vec<u8> = peers.concat();
+    assert_eq!(unsafe { esp32sim_lan_peers(e, flat.as_ptr(), peers.len() as u32) }, 0);
+    if host { assert_eq!(unsafe { esp32sim_nat_relay(e, 0b111) }, 0); }
+}
+
 fn lan_board(app: &str, ip: [u8; 4], mac_last: u8, peers: &[[u8; 4]], host: bool, cpi: u32) -> Board {
     let e = Emu::boot_with(app, |e| {
         if cpi > 1 { assert_eq!(unsafe { esp32sim_set_approximate_jit_timing(e, cpi, 256 / cpi) }, 0); }
-        assert_eq!(set_mac(e, [0x44, 0x1b, 0xf6, 0x75, 0xdc, mac_last]), 0);
-        assert_eq!(wifi_ap(e, "Jumperly", "", 6), 0);
-        assert_eq!(unsafe { esp32sim_net_station(e, ip.as_ptr()) }, 0);
-        let flat: Vec<u8> = peers.concat();
-        assert_eq!(unsafe { esp32sim_lan_peers(e, flat.as_ptr(), peers.len() as u32) }, 0);
-        if host { assert_eq!(unsafe { esp32sim_nat_relay(e, 0b111) }, 0); }
+        lan_setup(e, ip, mac_last, peers, host);
     });
-    Board { e, ip, inbox: Vec::new(), text: String::new(), host: host.then(ScriptedHost::default) }
+    Board { e, ip, inbox: Vec::new(), text: String::new(), host: host.then(ScriptedHost::default), mhz: MHZ, port: 0 }
 }
 
 #[test]
@@ -2551,4 +2559,308 @@ fn c6_reset_keeps_host_state() {
     assert_eq!(ev[..first_on].iter().filter(|x| !x.2 && x.0 == at).count(), 3, "off at the reset (cycle {at}): {ev:?}");
     let (en, f, d) = pwm_on_pin(&mut e, &ev, 19);
     assert!(en && (f - 1000.0).abs() < 1.0 && (d - 0.25).abs() < 1e-6, "GPIO19: {en} {f} {d}");
+}
+
+// ------------------------------------------------------------------ Jumperly patch J37, part 2: buses, network, sensor, notes
+
+/// The host log lines of the C6's emulator notes (`JumperlyChip::take_notes`, logged by
+/// `esp32sim_run`); later tasks match on them, so they are written out here once more.
+const C6_SLEEP_NOTE: &str = "[emu] sleep: ESP32-C6 sleep is not modelled: the sketch stops in esp_light_sleep_start() / esp_deep_sleep_start()";
+const C6_TWAI_NOTE: &str = "[emu] twai: the ESP32-C6 TWAI controller is not modelled: no frame is sent or received";
+
+impl Emu {
+    /// `boot_c6_with` outside Jumperly mode (the page's plain ABI): the console goes to the JSON
+    /// outbox (`outbox_usb`), the host hooks stay off.
+    fn boot_c6_plain(app: &str, setup: impl FnOnce(*mut esp32sim_wasm::Emu)) -> Emu {
+        let board = "esp32c6";
+        // SAFETY: the board name is readable for the call; the pointer is checked for null.
+        let e = unsafe { esp32sim_new(board.as_ptr(), board.len(), 4, 0) };
+        assert!(!e.is_null());
+        let emu = Emu(e);
+        let (rom, flash) = (read("rom/esp32c6_rev0_rom.elf"), merged_c3(app));
+        // SAFETY: `e` is live and exclusively ours; the buffers are readable for each call.
+        unsafe {
+            assert_eq!(esp32sim_load(e, 0, rom.as_ptr(), rom.len()), 0);
+            assert_eq!(esp32sim_load(e, 5, flash.as_ptr(), flash.len()), 0);
+        }
+        setup(e);
+        // SAFETY: as above.
+        unsafe { assert_eq!(esp32sim_boot(e, 0), 0) };
+        emu
+    }
+    /// Outside Jumperly mode: run `us` more microseconds at the C6 clock and return the text of the
+    /// outbox's `serial` messages from USB-Serial/JTAG (`{"t":"serial","src":"usb","data":"..."}`,
+    /// esp-soc machine.rs, escaped by `web::json_escape`).
+    fn outbox_usb(&mut self, us: u64) -> String {
+        let end = self.cycles() + us * C6_MHZ;
+        let mut text = String::new();
+        while self.cycles() < end {
+            let left = (end - self.cycles()).min(u32::MAX as u64) as u32;
+            assert_eq!(self.run(left), 0);
+            // SAFETY: `self.0` is live and exclusively ours; each payload is copied before the next call.
+            let n = unsafe { esp32sim_out_take(self.0) };
+            for i in 0..n {
+                // SAFETY: as above; `i` came from this drain.
+                let msg = unsafe {
+                    if esp32sim_out_kind(self.0, i) != 1 { continue; }
+                    String::from_utf8_lossy(std::slice::from_raw_parts(esp32sim_out_ptr(self.0, i), esp32sim_out_len(self.0, i))).into_owned()
+                };
+                let Some(data) = msg.strip_prefix("{\"t\":\"serial\",\"src\":\"usb\",\"data\":\"") else { continue };
+                let mut chars = data.chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => match chars.next() {
+                            Some('n') => text.push('\n'),
+                            Some('r') => text.push('\r'),
+                            Some('u') => { let hex: String = chars.by_ref().take(4).collect(); text.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)); }
+                            Some(c) => text.push(c),
+                            None => break,
+                        },
+                        c => text.push(c),
+                    }
+                }
+            }
+        }
+        text
+    }
+}
+
+/// Serve the bus bridges after every 100 ms slice until USB-Serial/JTAG shows `until` or 3 s of
+/// device time pass (J31's contract): a slice that ended with a transaction waiting reports it in
+/// `esp32sim_bus_pending` and ended early, at it; `esp32sim_bus_service` runs exactly what was
+/// pending. Returns the text and how many transactions waited.
+fn c6_run_with_bus_service(e: &mut Emu, until: &str) -> (String, u32) {
+    let end = e.cycles() + 3_000_000 * C6_MHZ;
+    let (mut text, mut waited) = (String::new(), 0);
+    while e.cycles() < end && !text.contains(until) {
+        let start = e.cycles();
+        assert_eq!(e.run((100_000 * C6_MHZ) as u32), 0);
+        let pending = unsafe { esp32sim_bus_pending(e.0) };
+        if pending == 1 { assert!(e.cycles() - start < 100_000 * C6_MHZ, "the slice ran on past a waiting transaction"); }
+        assert_eq!(unsafe { esp32sim_bus_service(e.0) }, pending);
+        assert_eq!(unsafe { esp32sim_bus_pending(e.0) }, 0);
+        waited += pending;
+        text += &e.uart(3);
+    }
+    (text, waited)
+}
+
+/// `c6-i2c`: Wire on the XIAO's SDA D4 = GPIO22 / SCL D5 = GPIO23 through the host bridge (J6, J31):
+/// each transaction waits for the host, `esp32sim_bus_service` hands its address and data to
+/// `host_i2c`, and the sketch reads the host's answer. A 256-byte register memory answers at 0x50;
+/// every other address NACKs. I2CEXT0 SCL / SDA are matrix signals 45 / 46 (ESP-IDF 5.5
+/// soc/esp32c6/include/soc/gpio_sig_map.h:79-82).
+#[test]
+fn c6_i2c_host_bridge() {
+    use std::{cell::RefCell, rc::Rc};
+    let mem = Rc::new(RefCell::new(([0u8; 256], 0usize, false, Vec::new())));   // (registers, pointer, expect register, ops)
+    let m = mem.clone();
+    set_native_bus_host(move |_bus, op, arg| {
+        let mut s = m.borrow_mut();
+        s.3.push((op, arg));
+        match op {
+            0 => { if arg >> 1 != 0x50 { return 0; } s.2 = arg & 1 == 0; 1 }
+            1 => { if s.2 { s.1 = arg as usize; s.2 = false; } else { let p = s.1; s.0[p & 255] = arg as u8; s.1 += 1; } 1 }
+            2 => { let p = s.1; s.1 += 1; u32::from(s.0[p & 255]) }
+            _ => 0,
+        }
+    }, |_host, _tx, _rx| {});
+    let mut e = Emu::boot_c6("c6-i2c");
+    assert_eq!(unsafe { esp32sim_bus_host(e.0, 1, 0) }, 0);
+    assert_eq!(unsafe { esp32sim_bus_pending(e.0) }, 0);
+    let (text, waited) = c6_run_with_bus_service(&mut e, "rd=");
+    assert!(text.contains("found 0x50\n"), "{text}");
+    assert_eq!(text.matches("found").count(), 1, "{text}");
+    assert!(text.contains("rd=66\n"), "{text}");                              // 0x42
+    assert!(waited >= 0x78 - 0x08, "{waited} transactions waited");             // the scan alone
+    let ops = &mem.borrow().3;
+    let write = [(0, 0x50 << 1), (1, 0x00), (1, 0x42), (3, 0)];
+    assert!(ops.windows(4).any(|w| w == write), "the register write reached the host: {ops:?}");
+    assert_eq!(unsafe { (esp32sim_gpio_in_pin(e.0, 46), esp32sim_gpio_in_pin(e.0, 45)) }, (22, 23));
+    assert_eq!((signal_of(&e, 22), signal_of(&e, 23)), (46, 45));
+}
+
+/// `c6-spi`: `SPI.transfer` on the XIAO's SCK D8 = GPIO19 / MISO D9 = GPIO20 / MOSI D10 = GPIO18
+/// waits for the host and gets its bytes (J7, J31): the host answers each byte inverted. The pads
+/// are no FSPI IO_MUX pads, so the matrix routes FSPICLK 63, FSPIQ 64, FSPID 65 (gpio_sig_map.h:115-120).
+#[test]
+fn c6_spi_host_bridge() {
+    use std::{cell::RefCell, rc::Rc};
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let s = seen.clone();
+    set_native_bus_host(|_, _, _| 0, move |host, tx, rx| {
+        assert_eq!(host, 2);
+        s.borrow_mut().push(tx.to_vec());
+        for (r, t) in rx.iter_mut().zip(tx) { *r = !t; }
+    });
+    let mut e = Emu::boot_c6("c6-spi");
+    assert_eq!(unsafe { esp32sim_bus_host(e.0, 0, 1) }, 0);
+    let (text, waited) = c6_run_with_bus_service(&mut e, "spi=");
+    assert!(text.contains("spi=5a edcb\n"), "{text}");
+    assert!(waited >= 2, "{waited} transfers waited");
+    let seen = seen.borrow();
+    assert!(seen.windows(2).any(|w| w[0] == [0xa5] && w[1] == [0x12, 0x34]), "{seen:?}");
+    assert_eq!((signal_of(&e, 19), signal_of(&e, 18)), (63, 65));
+    assert_eq!(unsafe { esp32sim_gpio_in_pin(e.0, 64) }, 20);
+}
+
+/// `c6-rgb`: `rgbLedWrite(D0, 10, 20, 30)` and off, 100 ms each: every call is one 24-bit RMT frame
+/// on GPIO0 (J2), its bytes in WS2812 order (G, R, B); GPIO0 shows RMT_SIG_OUT0_IDX 71
+/// (gpio_sig_map.h:132), and a frame ends the slice.
+#[test]
+fn c6_rmt_frames() {
+    let mut e = Emu::boot_c6("c6-rgb");
+    let r = e.run_c6_until("Ready", 1_500_000);
+    assert!(r.usb.contains("Ready"), "{}", r.usb);
+    let mut frames = e.rmt_frames();
+    let end = e.cycles() + 450_000 * C6_MHZ;
+    while e.cycles() < end {
+        let left = (end - e.cycles()) as u32;
+        assert_eq!(e.run(left), 0);
+        frames.extend(e.rmt_frames());
+    }
+    assert!(frames.len() >= 4, "{} frames", frames.len());
+    assert!(frames.iter().all(|f| f.1 == 0), "{frames:?}");
+    let bytes = |f: &(u64, u32, Vec<bool>)| -> Vec<u8> { f.2.chunks(8).map(|b| b.iter().fold(0u8, |a, &x| a << 1 | u8::from(x))).collect() };
+    let lit: Vec<_> = frames.iter().filter(|f| f.2.iter().any(|&b| b)).collect();
+    assert!(!lit.is_empty() && lit.iter().all(|f| bytes(f) == [20, 10, 30]), "{:?}", frames.iter().map(bytes).collect::<Vec<_>>());
+    assert!(frames.iter().any(|f| bytes(f) == [0, 0, 0]), "off");
+    assert_eq!(signal_of(&e, 0), 71);
+    // the next frame (at most 100 ms away) ends a slice asked for a second
+    let start = e.cycles();
+    assert_eq!(e.run((1_000_000 * C6_MHZ) as u32), 0);
+    let ran = e.cycles() - start;
+    let next = e.rmt_frames();
+    assert!(!next.is_empty() && ran < 150_000 * C6_MHZ, "ran {} us, {} frames", ran / C6_MHZ, next.len());
+    assert!(e.cycles() - next.last().unwrap().0 <= 2 * 256, "yielded {} cycles after the frame", e.cycles() - next.last().unwrap().0);
+}
+
+/// `c6-wifi` and `c6-lan-server` on the C6's station link (J11, J13, J14 on upstream's
+/// `StationLink`): the Wi-Fi exports reach it (`esp32sim_net_station` needs it), the station joins
+/// with the host's MAC (`esp32sim_set_mac`, eFuse BLK1 MAC_0 / MAC_1: ESP-IDF 5.5
+/// soc/esp32c6/register/soc/efuse_reg.h:618-646) at the host's address, a name resolves through the
+/// page's relay; then the C6 serves an S3 over the LAN (TCP ping / pong by name and by address, a
+/// UDP broadcast), the packets leaving and entering through `esp32sim_lan_take` / `_receive`.
+#[test]
+fn c6_wifi_station() {
+    let mut e = Emu::boot_c6_with("c6-wifi", |e| {
+        assert_eq!(set_mac(e, [0x44, 0x1b, 0xf6, 0x75, 0xdc, 0xe8]), 0);
+        assert_eq!(wifi_ap(e, "Jumperly", "", 6), 0);
+        assert_eq!(unsafe { esp32sim_net_station(e, [10, 0, 2, 17].as_ptr()) }, 0);
+        assert_eq!(unsafe { esp32sim_nat_relay(e, 0b111) }, 0);
+    });
+    let mut host = ScriptedHost::default();
+    let mut text = String::new();
+    let end = e.cycles() + 30_000_000 * C6_MHZ;
+    while e.cycles() < end && !text.contains("server ready") && !text.contains("not connected") {
+        text += &e.run_c6(10_000).usb;
+        host.serve(&mut e);
+    }
+    assert!(text.contains("scan: 1 network(s)") && text.contains("Jumperly rssi=-40 ch=6 open"), "{text}");
+    assert!(text.contains("wifi: connected to Jumperly ip=10.0.2.17 mac=44:1B:F6:75:DC:E8"), "{text}");
+    assert!(text.contains("GET http://httptest.jumperly.internal:8080/hello -> 200 body=hi"), "{text}");
+    assert!(text.contains("server ready"), "{text}");
+    assert!(host.ops.iter().any(|o| o.0 == 8 && o.4 == b"httptest.jumperly.internal"), "no RESOLVE");
+    let raw = e.0;
+    let stat = |which| unsafe { esp32sim_wifi_stat(raw, which) };
+    assert_eq!((stat(0), stat(1)), (1.0, 1.0), "joined, leased");
+    assert!(stat(6) >= 1.0, "the name came from the page");
+    assert_eq!(set_mac(e.0, [2; 6]), 1, "after boot");
+    drop(e);
+
+    let (server_ip, client_ip) = ([10, 0, 2, 15], [10, 0, 2, 16]);
+    let server = Emu::boot_c6_with("c6-lan-server", |e| lan_setup(e, server_ip, 0xe0, &[client_ip], false));
+    let mut boards = [
+        Board { e: server, ip: server_ip, inbox: Vec::new(), text: String::new(), host: None, mhz: C6_MHZ, port: 3 },
+        lan_board("lan-client", client_ip, 0xe4, &[server_ip], true, 3),
+    ];
+    run_lan(&mut boards, 250, 25_000_000, |b| b[1].text.contains("done") && b[0].text.contains("udp: hello"));
+    let (server, client) = (&boards[0], &boards[1]);
+    assert!(server.text.contains("server ip=10.0.2.15 port=7000"), "{}", server.text);
+    assert_eq!(client.text.matches("lan: pong from 10.0.2.15").count(), 2, "by name and by address: {}", client.text);
+    assert_eq!(server.text.matches("lan: ping from 10.0.2.16").count(), 2, "{}", server.text);
+    assert!(server.text.contains("udp: hello from 10.0.2.16"), "the broadcast reached the C6: {}", server.text);
+    for b in &boards {
+        let stat = |which| unsafe { esp32sim_wifi_stat(b.e.0, which) };
+        assert!(stat(7) > 0.0 && stat(8) > 0.0, "LAN packets out {} in {}", stat(7), stat(8));
+    }
+}
+
+fn run_c6_us(e: &mut Emu, us: u64) -> String { e.run_c6(us).usb }
+
+/// J30 on the C6: `temperatureRead()` (ESP-IDF 5.5.5's driver, whole degrees) reads the host's
+/// temperature from APB_SARADC_APB_TSENS_CTRL (base + 0x58, TSENS_OUT [7:0]: ESP-IDF 5.5
+/// soc/esp32c6/register/soc/apb_saradc_reg.h:736-743) in the range the driver picks through
+/// I2C_SARADC_TSENS_DAC (block 0x69, register 6: soc/esp32c6/include/soc/regi2c_saradc.h:18, :77-79):
+/// 25 by default and after a set, 60 and -10 within the middle range, -40 and 125 after the driver
+/// re-ranges; a host reset keeps it. Outside Jumperly mode the register is upstream's RAM, as before
+/// the patch: TSENS_OUT reads 0 in every range, so the driver logs that the temperature is out of its
+/// range, reads -48 in the range below the middle one, then -76 in the lowest (measured on the build
+/// before part 2).
+#[test]
+fn c6_chip_temp() {
+    let mut e = Emu::boot_c6_plain("c6-chip-temp", |_| {});
+    let text = e.outbox_usb(1_500_000);
+    let plain: Vec<&str> = text.lines().filter_map(|l| l.trim_end().strip_prefix("temp=")).collect();
+    assert!(plain.len() >= 2 && plain[0] == "-48.00" && plain[1..].iter().all(|&t| t == "-76.00"), "outside Jumperly mode: {plain:?}");
+    let mut e = Emu::boot_c6("c6-chip-temp");
+    assert!(e.run_c6_until("Ready", 1_500_000).usb.contains("Ready"));
+    chip_temp_steps(&mut e, run_c6_us, &[(2500, "25.00"), (6000, "60.00"), (-1000, "-10.00"), (-4000, "-40.00"), (12500, "125.00"), (3660, "37.00")], "25.00");
+    let mut e = Emu::boot_c6_with("c6-chip-temp", |e| assert_eq!(unsafe { esp32sim_chip_temp_set(e, 4000) }, 0));
+    assert_eq!(temps(&e.run_c6_until("temp=", 1_500_000).usb).first().map(String::as_str), Some("40.00"));
+}
+
+/// `c6-sleep` with D0 open (light) and high (deep): the guest requests sleep from the PMU
+/// (PMU_SLP_WAKEUP_CNTL0_REG bit 31 PMU_SLEEP_REQ: ESP-IDF 5.5 soc/esp32c6/register/soc/pmu_reg.h:2257-2264,
+/// `pmu_ll_hp_set_sleep_enable`, hal/esp32c6/include/hal/pmu_ll.h:464-467), which is not modelled:
+/// the sketch stops there and the host log has the note once. Outside Jumperly mode, and in a
+/// sketch that never sleeps, there is no note, and the guest prints the same either way.
+#[test]
+fn c6_sleep_note() {
+    for (deep, mode) in [(false, "sleep light"), (true, "sleep deep")] {
+        let drive = move |e| if deep { assert_eq!(unsafe { esp32sim_gpio_set_input(e, 0, 1) }, 0) };
+        take_native_log();
+        let mut e = Emu::boot_c6_with("c6-sleep", drive);
+        let mut text = e.run_c6_until(mode, 1_500_000).usb;
+        text += &e.run_c6(1_500_000).usb;
+        let text = text.replace("\r\n", "\n");                                   // Serial.println
+        assert!(text.contains(&format!("Ready\n{mode}\n")), "{text}");
+        assert!(!text.contains("slept") && text.matches("wake=").count() == 1, "the sketch stops in the sleep call: {text}");
+        let log = take_native_log();
+        assert_eq!(log.iter().filter(|l| *l == C6_SLEEP_NOTE).count(), 1, "{mode}: {log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("[emu] twai")), "{log:?}");
+        let mut plain = Emu::boot_c6_plain("c6-sleep", drive);
+        let plain_text = plain.outbox_usb(3_000_000).replace("\r\n", "\n");
+        assert_eq!(plain_text.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>(), text.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>(), "{mode}: the same guest outside Jumperly mode");
+        assert!(!take_native_log().iter().any(|l| l.starts_with("[emu] sleep")), "no note outside Jumperly mode");
+    }
+    take_native_log();
+    let mut e = Emu::boot_c6("c6-blink");
+    assert!(e.run_c6(1_500_000).usb.contains("led=off"));
+    let log = take_native_log();
+    assert!(!log.iter().any(|l| l.starts_with("[emu] sleep") || l.starts_with("[emu] twai")), "{log:?}");
+}
+
+/// `c6-twai` on TWAI0 (D0 open) and TWAI1 (D0 high): the first write into the controller's block
+/// (DR_REG_TWAI0_BASE 0x6000B000, DR_REG_TWAI1_BASE 0x6000D000: ESP-IDF 5.5
+/// soc/esp32c6/register/soc/reg_base.h:24, :26) gives the note once, and the guest goes on as
+/// upstream's register RAM lets it, the same as outside Jumperly mode (where there is no note).
+#[test]
+fn c6_twai_note() {
+    for (twai1, want) in [(false, "twai0 "), (true, "twai1 ")] {
+        let drive = move |e| if twai1 { assert_eq!(unsafe { esp32sim_gpio_set_input(e, 0, 1) }, 0) };
+        take_native_log();
+        let mut e = Emu::boot_c6_with("c6-twai", drive);
+        let text = e.run_c6_until("done", 3_000_000).usb;
+        assert!(text.contains("done"), "{text}");
+        let line = last_line(&text, want).to_string();
+        let log = take_native_log();
+        assert_eq!(log.iter().filter(|l| *l == C6_TWAI_NOTE).count(), 1, "{want}: {log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("[emu] sleep")), "{log:?}");
+        let mut plain = Emu::boot_c6_plain("c6-twai", drive);
+        let plain_text = plain.outbox_usb(3_000_000);
+        assert_eq!(last_line(&plain_text, want), line, "the same guest outside Jumperly mode");
+        assert!(!take_native_log().iter().any(|l| l.starts_with("[emu] twai")), "no note outside Jumperly mode");
+    }
 }

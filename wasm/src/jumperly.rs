@@ -1,7 +1,8 @@
 //! Jumperly patch J3: the ABI `@jumperly/mcu-esp32` drives — pin states with cycles, GPIO inputs,
 //! raw console bytes per port, RMT frames, PWM, the ADC and the bus bridges. ESP32-S3, (patch J9)
 //! ESP32-C3 and (patch J28) the classic ESP32, which adds the DAC outputs and the touch pads.
-//! Jumperly patch J37: the ESP32-C6 has the pins, consoles, UARTs, ADC, PWM, reset and slice yield.
+//! Jumperly patch J37: the ESP32-C6 has the pins, consoles, UARTs, ADC, PWM, reset and slice yield,
+//! the I2C / SPI bridges, RMT frames, the station link and MAC and the temperature sensor; no BLE.
 //! Variable-size results go to `Emu::buf`, read through `esp32sim_buf_ptr` until the next `*_take`
 //! call. Jumperly patch J28: every export dispatches once (`MachineKind::chip_mut`) to the chip's
 //! `JumperlyChip` (`chip.rs`, `chips/*.rs`); what differs between chips lives there.
@@ -288,8 +289,9 @@ pub unsafe extern "C" fn esp32sim_touch_set(e: *mut Emu, gpio: u32, touched: u32
 /// Jumperly patch J30: the die temperature the chip's internal temperature sensor reports, in
 /// hundredths of a degree Celsius (`temperatureRead()` of Arduino-ESP32 3.3.12). Jumperly mode turns
 /// the sensor model on at 25.00 °C, and so does the first call without it; until then the registers
-/// are upstream's. The S3 and C3 driver reads whole degrees nearest it (moving between its measuring
-/// ranges itself); the classic's core reads whole degrees Fahrenheit, 0..=255 °F (-17.78..=123.89 °C).
+/// are upstream's. The S3, C3 and (Jumperly patch J37) C6 driver reads whole degrees nearest it
+/// (moving between its measuring ranges itself); the classic's core reads whole degrees Fahrenheit,
+/// 0..=255 °F (-17.78..=123.89 °C).
 /// It survives a chip reset and may be set before boot. Returns 0, or 1 outside -4000..=12500 or for
 /// a chip without the sensor (the ESP8266).
 ///
@@ -327,8 +329,9 @@ pub unsafe extern "C" fn esp32sim_buf_len(e: *mut Emu) -> usize {
 // ------------------------------------------------------------------ Jumperly patch J6/J7/J18: bus bridges
 // The host imports (`host_i2c`, `host_spi_bus`) and their native stand-ins are in `chip.rs` (J28).
 
-/// Turn the I2C / SPI host bridges on or off (they survive chip resets); `spi` covers SPI2 and,
-/// on the S3, SPI3 (Jumperly patch J18), on the classic ESP32 HSPI and VSPI (J28). Turning a
+/// Turn the I2C / SPI host bridges on or off (they survive chip resets); `spi` covers SPI2 (the
+/// C3's and, Jumperly patch J37, the C6's only one) and, on the S3, SPI3 (Jumperly patch J18), on
+/// the classic ESP32 HSPI and VSPI (J28). Turning a
 /// bridge off finishes what still waits for the host without it: an I2C transaction NACKs unknown
 /// addresses, a SPI transfer reads 0xFF.
 ///

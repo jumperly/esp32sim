@@ -436,20 +436,35 @@ impl DeviceSet for Peripherals {
     fn block_name(block: u32) -> &'static str { Peripherals::block_name(block) }
     fn misc(&self) -> &Misc { &self.misc }
     fn misc_mut(&mut self) -> &mut Misc { &mut self.misc }
-    fn pre_access(&mut self, block: u32, _off: u32, _write: bool) {
+    fn pre_access(&mut self, block: u32, off: u32, write: bool) {
         // IDF v5.5.4 components/soc/esp32c6/register/soc/pcr_reg.h:240-278.
         // Repack PCR's A/B/NUM/SEL fields into the shared S3/C3 layout.
         if block == 0x04 {
             let clock = self.pcr.read(0x24);
             self.i2c.set_external_clock_config(Some(((clock >> 12) & 255) | ((clock & 63) << 8) | (((clock >> 6) & 63) << 14) | (clock & (1 << 20))));
         }
-        if block == 0x0e { self.adc.now_cycles = self.clock.cycles(); }
+        if block == 0x0e {
+            self.adc.now_cycles = self.clock.cycles();
+            if off == 0x58 && !write && self.adc.chip_temp.on { self.tsens_range(); }   // Jumperly patch J37 (J30 on the C6)
+        }
         if block == 0xb2 { self.rng.now = self.clock.cycles() as u32; }
         if block == 0xa3 { self.radio.log_unknown = self.misc.log_unknown; }
     }
 }
 
 impl Peripherals {
+    /// Jumperly patch J37 (J30 on the C6): before a read of APB_SARADC_APB_TSENS_CTRL
+    /// (register/soc/apb_saradc_reg.h:736), the measuring range the temperature sensor driver set,
+    /// I2C_SARADC_TSENS_DAC (`temperature_sensor_ll_set_range`,
+    /// hal/esp32c6/include/hal/temperature_sensor_ll.h:120-123: block I2C_SAR_ADC 0x69, register 6,
+    /// bits 3:0, include/soc/regi2c_saradc.h:18, :77-79), as the analog I2C master holds it (both
+    /// of its control registers write host 0 here, `AnaMst`). The driver subtracts the eFuse
+    /// TEMP_CALIB (EFUSE_RD_SYS_PART1_DATA4 0x6c bits 8:0, register/soc/efuse_reg.h:843-850), which
+    /// `efuse_c6` leaves 0. Out of line: `pre_access` inlines into every register access.
+    #[cold]
+    #[inline(never)]
+    fn tsens_range(&mut self) { self.adc.chip_temp.dac = self.ana_mst.ana.get(0, 0x69, 6); }
+
     pub fn new(mac: [u8; 6]) -> Self {
         Peripherals {
             adc: esp_periph::sar_adc::SarAdc::new(true, CPU_HZ),
@@ -571,6 +586,29 @@ impl Peripherals {
         self.intmtx.status = st;
         self.intc.lines.update(&self.intmtx.map, &st);
         changed
+    }
+}
+
+#[cfg(test)]
+mod chip_temp_tests {
+    use super::*;
+
+    /// Jumperly patch J37 (J30 on the C6): APB_SARADC_APB_TSENS_CTRL (0x6000_E058, TSENS_OUT [7:0]:
+    /// soc/esp32c6/register/soc/apb_saradc_reg.h:736-743) is upstream's register RAM until the host
+    /// takes the sensor over; then TSENS_OUT is the model's code for the range the driver wrote
+    /// through I2C_ANA_MST_I2C0_CTRL (0x600A_F800, register/soc/i2c_ana_mst_reg.h:16-23): block
+    /// I2C_SAR_ADC 0x69, register I2C_SARADC_TSENS_DAC 6 (include/soc/regi2c_saradc.h:18, :77-79).
+    #[test]
+    fn tsens_is_ram_until_the_model_is_on_then_follows_the_range_dac() {
+        let mut p = Peripherals::new([0; 6]);
+        assert_eq!(p.read32(0x6000_E058), 0, "upstream's RAM");
+        p.write32(0x6000_E058, 1 << 22);                                    // TSENS_PU (apb_saradc_reg.h:758-764)
+        assert_eq!(p.read32(0x6000_E058), 1 << 22, "reads back what was written");
+        assert!(p.adc.chip_temp.set(-4000));
+        assert_eq!(p.read32(0x6000_E058), 1 << 22, "middle range: -40 is below its lowest code, the rest is the register's");
+        p.write32(0x600A_F800, (1 << 24) | (10 << 16) | 0x0669);            // TSENS_DAC = 10: -40..20, offset 2
+        let code = p.read32(0x6000_E058) & 0xff;
+        assert_eq!((0.4386 * f64::from(code) - 27.88 * 2.0 - 20.52) as i32, -40, "code {code}");
     }
 }
 

@@ -475,7 +475,7 @@ another. mDNS works over it ([notes](jumperly/mdns-lan-2026-10-07/README.md)).
 
 | Export | Contract |
 | --- | --- |
-| `esp32sim_set_mac(e, ptr6)` | The station's MAC (efuse BLK1 and the machine's; on the classic ESP32 BLK0 with its CRC8), S3, C3 and the classic ESP32, before boot; 1 otherwise. |
+| `esp32sim_set_mac(e, ptr6)` | The station's MAC (efuse BLK1 and the machine's; on the classic ESP32 BLK0 with its CRC8), S3, C3, the classic ESP32 and (J37) the C6, before boot; 1 otherwise. |
 | `esp32sim_net_station(e, ptr4)` | The address DHCP gives the station (default 10.0.2.15). After `esp32sim_wifi_ap`, before boot; 1 otherwise. |
 | `esp32sim_lan_peers(e, ptr, count)` | The other boards' addresses (`count` × IPv4[4]); 0 turns the LAN off. After `esp32sim_wifi_ap` (a new access point drops it); 1 without one. |
 | `esp32sim_lan_take(e)` | The packets sent to peers since the last call: their count; per packet `f64` device µs (cycles over the CPU MHz), `u32` length, the IPv4 packet padded to 4 bytes. At most 256 wait; more are dropped. |
@@ -569,8 +569,8 @@ come back on UART0.
 Jumperly patch J30. The host sets the die temperature the internal temperature sensor reports.
 Jumperly mode turns the sensor model on at 25.00 °C (so does `esp32sim_chip_temp_set` without it);
 until then the registers stay upstream's, so the CLI and its goldens are unchanged (the S3's
-TSENS_OUT is a fixed 0x80, 35 °C; the C3's and the classic's read 0). Arduino-ESP32 3.3.12's
-`temperatureRead()` reads it back:
+TSENS_OUT is a fixed 0x80, 35 °C; the C3's and the classic's read 0, the C6's is RAM). Arduino-ESP32
+3.3.12's `temperatureRead()` reads it back:
 
 - ESP32-S3 and ESP32-C3: ESP-IDF v5.5.5's `temperature_sensor` driver (the core installs it for
   10..50 °C, which picks the -10..80 °C range) reads TSENS_OUT (S3: SENS_SAR_TSENS_CTRL, 0x60008850;
@@ -582,6 +582,9 @@ TSENS_OUT is a fixed 0x80, 35 °C; the C3's and the classic's read 0). Arduino-E
   the driver subtracts is 0 in the emulator's eFuse. A temperature beyond the selected range stops
   the code at 0 or 255 and the driver moves to the next range by itself, a range or two per reading:
   a jump from -40 to 125 reads 91, then 119, then 125.
+- ESP32-C6 (Jumperly patch J37): the same driver, factors and five ranges as the C3, TSENS_OUT of
+  APB_SARADC_APB_TSENS_CTRL_REG (0x6000E058); the range comes from the same analog register through the
+  C6's I2C_ANA_MST.
 - Classic ESP32: the core's `temperatureRead()` is `(temprature_sens_read() - 32) / 1.8`, TSENS_OUT
   of SENS_SAR_SLAVE_ADDR3 (0x3ff48844) taken as degrees Fahrenheit, so the sketch reads the set
   temperature rounded to whole degrees Fahrenheit (60 reads 60.00, -10.5 reads -10.56) within the
@@ -762,7 +765,7 @@ its line, once, until a reset) and an unmodelled ROM entry's line.
 
 ## ESP32-C6 in the Jumperly ABI
 
-Jumperly patch J37, part 1. `esp32sim_new("esp32c6", ...)` (the bare module, `NoBoard`) takes
+Jumperly patch J37, parts 1 and 2. `esp32sim_new("esp32c6", ...)` (the bare module, `NoBoard`) takes
 `esp32sim_jumperly_mode` now; the P4 and its C6 co-processor (`esp32p4+c6`) still refuse it. The
 ROM is `esp32c6_rev0_rom.elf` (release 20260528 of esp-rom-elfs), the image a whole flash with the
 bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
@@ -787,10 +790,35 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   It keeps Jumperly mode, the pin watch and its mask, the circuit's input levels (upstream's
   `Gpio::restore_external`), the ADC voltages with the straight line, and reports the pins the
   reset released and every running PWM channel as off at the reset's cycle.
-- Not yet (the trait's defaults): `esp32sim_rmt_take` is empty, `esp32sim_bus_host` is accepted
-  but no transaction waits for the host and `esp32sim_bus_service` runs none, no Wi-Fi link
-  (the Wi-Fi exports answer as without an access point), `esp32sim_set_mac` and
-  `esp32sim_chip_temp_set` refuse, BLE needs another chip. No host I2S, octal flash, DAC or touch.
+- The bus bridges, as on the C3 (part 2): one I2C controller (I2C0, `SOC_HP_I2C_NUM` 1; matrix
+  signals I2CEXT0_SCL 45 / SDA 46) and SPI2 (FSPI: FSPICLK 63, FSPIQ 64, FSPID 65). With
+  `esp32sim_bus_host(i2c, ...)` an I2C transaction stops at TRANS_START, with `(..., spi)` a SPI2
+  transfer keeps USR busy; either ends the slice, `esp32sim_bus_pending` answers 1 and
+  `esp32sim_bus_service` runs it through `host_i2c` (bus 0) / `host_spi_bus` (host 2). I2C0 is an
+  optional device in the C6's peripheral table, so the bridge re-reads its interrupt source after
+  a host change. The bridges survive a chip reset; turning one off finishes the waiting transfer
+  without the host (unknown addresses NACK, SPI reads 0xFF).
+- `esp32sim_rmt_take`: every finished RMT transmission (`rgbLedWrite`, NeoPixel) as one frame per
+  routed output pad (RMT_SIG_OUT0 71 onwards), which ends the slice. A channel routed nowhere gives
+  no frame (upstream's `deliver_rmt_frames` walks the routed pads), as on the C3.
+- The Wi-Fi station link (`net_host.rs`): access points, the station's DHCP address, the NAT relay,
+  the LAN between boards of one network and the statistics, on upstream's `WifiMac`, whose link
+  already survives a chip reset. `esp32sim_set_mac` (before boot) writes BLOCK1 the way the C3 has
+  it (EFUSE_RD_MAC_SPI_SYS_0 / _1, 0x44 / 0x48, MAC_EXT kept) and the machine's MAC.
+- `esp32sim_chip_temp_set` (J30): APB_SARADC_APB_TSENS_CTRL_REG (0x6000_E058) TSENS_OUT answers from
+  the model once Jumperly mode or the call turns it on; before a sensor read the chip takes the
+  driver's measuring range from the analog register I2C_SARADC_TSENS_DAC (block 0x69, register 6,
+  through upstream's `AnaMst`). The C6 driver has the C3's factors and five ranges. Until then the
+  register stays upstream's RAM, so plain runs still read their garbage temperatures.
+- Two host log notes, only in Jumperly mode and each once per emulator (the bus keeps them across
+  chip resets); they only watch writes, what the guest reads and does is upstream's:
+  `[emu] sleep: ESP32-C6 sleep is not modelled: the sketch stops in esp_light_sleep_start() /
+  esp_deep_sleep_start()` on the first write of PMU_SLEEP_REQ (PMU_SLP_WAKEUP_CNTL0_REG bit 31,
+  0x600B_0120; upstream's PMU is RAM, so `pmu_sleep_start` waits forever), and `[emu] twai: the
+  ESP32-C6 TWAI controller is not modelled: no frame is sent or received` on the first write to
+  TWAI0 (0x6000_B000) or TWAI1 (0x6000_D000).
+- Not yet: BLE (`esp32sim_ble_*` refuse: BLE needs another chip), host I2S, octal flash, DAC,
+  touch; the MCPWM is not tapped.
 
 Outside Jumperly mode the C6 runs as before: the hooks test an `Option` that stays `None`.
 `wasm/tests/jumperly.rs` (`c6_*`) runs the `c6-*` fixtures (`esp32:esp32:XIAO_ESP32C6`): the
@@ -798,4 +826,10 @@ user LED on GPIO15 a period apart with the slice ending at its edge, the state w
 `pinMode` (INPUT_PULLUP, INPUT_PULLDOWN, OUTPUT, OUTPUT_OPEN_DRAIN), RISING / FALLING / CHANGE
 interrupts from host inputs, Serial0, Serial1 at 9600 on matrix pads and USB-Serial/JTAG in both
 directions, `analogRead` on GPIO0..6, `analogWrite`, `ledcWrite` and `ledcWriteTone` as PWM events,
-and a host reset that keeps the host's state.
+and a host reset that keeps the host's state. Part 2: `Wire` scanning and reading a memory device
+through `host_i2c` (`c6_i2c_host_bridge`), `SPI.transfer` / `transfer16` against an inverting host
+(`c6_spi_host_bridge`), `rgbLedWrite` frames on D0 (`c6_rmt_frames`), a scan, DHCP, DNS and HTTP
+through the NAT relay with the MAC set before boot, then a TCP and UDP LAN between a C6 server and an
+S3 client (`c6_wifi_station`), `temperatureRead()` across the five ranges and before boot, with the
+plain run's values unchanged (`c6_chip_temp`), and the two notes once each with the sketch's output
+the same as in a plain run (`c6_sleep_note`, `c6_twai_note`).

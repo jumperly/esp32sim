@@ -132,7 +132,9 @@ impl esp_soc::SocBus for SocBus {
         p.optional.i2s0.keep_rx_input(&mut old.optional.i2s0);
         p.adc.analog = old.adc.analog;
         p.adc.adc_linear = old.adc.adc_linear;   // Jumperly patch J37: the straight-line ADC survives a reset
+        p.adc.chip_temp = old.adc.chip_temp;     // Jumperly patch J37 (J30): the die does not cool down with a reset
         if let Some(tap) = &mut self.pwm_tap { if tap.reset(self.cycles) { self.slice_yield = true; } }   // Jumperly patch J37
+        p.i2c.defer = self.i2c_host;             // Jumperly patch J37 (J6): the bridge survives a chip reset
         p.optional.sdio.stats = old.optional.sdio.stats;   // counts for the whole run
         p.adc.analog.set_stream_clock_offset(self.cycles); // the new peripheral clock starts at zero
         p.misc.log_unknown = old.misc.log_unknown;

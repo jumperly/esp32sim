@@ -208,9 +208,9 @@ mod tests {
         assert!(c.take_dac().is_empty());
         unsafe { esp32sim_delete(classic) };
 
-        // Jumperly patch J30: the S3, C3 and classic take a die temperature in -40.00..=125.00 °C,
-        // before boot too; the ESP8266 has no sensor
-        for board in ["none", "esp32c3", "esp32"] {
+        // Jumperly patch J30: the S3, C3, classic and (J37) C6 take a die temperature in
+        // -40.00..=125.00 °C, before boot too; the ESP8266 has no sensor
+        for board in ["none", "esp32c3", "esp32", "esp32c6"] {
             let e = new(board);
             // SAFETY: the test owns the live emulator until it deletes it.
             let c = unsafe { &mut *e }.m.chip_mut().expect("a host ABI");
@@ -257,10 +257,11 @@ mod tests {
         }
     }
 
-    /// Jumperly patch J37: the ESP32-C6 has the core of the host ABI: GPIO0..30 (SOC_GPIO_PIN_COUNT
-    /// 31, ESP-IDF 5.5 soc/esp32c6/include/soc/soc_caps.h:191), two HP UARTs (SOC_UART_HP_NUM 2,
-    /// :511) and USB-Serial/JTAG as on the C3, the 160 MHz clock. The bus bridges, RMT, the radio,
-    /// the MAC and the temperature sensor keep the defaults (part 2).
+    /// Jumperly patch J37: the ESP32-C6 has the host ABI: GPIO0..30 (SOC_GPIO_PIN_COUNT 31, ESP-IDF
+    /// 5.5 soc/esp32c6/include/soc/soc_caps.h:191), two HP UARTs (SOC_UART_HP_NUM 2, :511) and
+    /// USB-Serial/JTAG as on the C3, the 160 MHz clock; since part 2 the station link, the MAC and
+    /// the temperature sensor (which `chips_report_their_shape...` checks with the others). BLE keeps
+    /// the default (a later task); no notes outside Jumperly mode.
     #[test]
     fn c6_has_host_abi() {
         let c6 = new("esp32c6");
@@ -274,9 +275,11 @@ mod tests {
         assert!(!c.touch_set(4, true) && c.take_dac().is_empty(), "no touch pads, no DAC");
         assert_eq!(c.uart_in(2, b"x"), None, "the C6 has two HP UARTs");
         assert_eq!(c.gpio_in_pin(9999), 255);
-        assert!(c.wifi_link().is_none() && c.ble().is_none(), "part 2 / T8");
-        assert!(!c.set_mac([2, 0, 0, 0, 0, 1]) && !c.chip_temp_set(2500), "part 2");
-        assert!(!c.bus_pending() && c.bus_service() == 0, "no bus bridges yet");
+        assert!(c.wifi_link().is_some(), "the station link");
+        assert!(c.ble().is_none(), "BLE on the C6 is a later task");
+        assert!(c.set_mac([2, 0, 0, 0, 0, 1]), "eFuse BLK1 MAC_0 / MAC_1");
+        assert!(c.take_notes().is_empty(), "no notes outside Jumperly mode");
+        assert!(!c.bus_pending() && c.bus_service() == 0, "nothing waits for the host");
         c.jumperly_mode();
         assert!(c.set_pin_watch(u64::MAX));
         assert!(c.adc_set(0, 1000) && c.adc_set(6, 1000) && !c.adc_set(7, 1000), "ADC1 CH0..6 = GPIO0..6");

@@ -89,8 +89,8 @@ pub struct SarAdc {
     /// Jumperly patch J5 on the C3/C6 APB SAR: a straight line to the attenuation full scale
     /// (same codes as the S3), instead of the IDF curve. The host sets it in Jumperly mode.
     pub adc_linear: bool,
-    /// Jumperly patch J30: the C3's die temperature for APB_SARADC_APB_TSENS_CTRL (0x58); the chip
-    /// sets `chip_temp.dac` from its analog I2C master before a read.
+    /// Jumperly patch J30: the C3's (J37: and the C6's) die temperature for APB_SARADC_APB_TSENS_CTRL
+    /// (0x58); the chip sets `chip_temp.dac` from its analog I2C master before a read.
     pub chip_temp: crate::ChipTemp,
     c6: bool,
     ram: RegRam,
@@ -110,9 +110,12 @@ impl Device for SarAdc {
             // Jumperly patch J30: APB_SARADC_APB_TSENS_CTRL (IDF v5.5.5
             // soc/esp32c3/register/soc/apb_saradc_reg.h:549, :568-573): TSENS_OUT [7:0], which
             // `temperature_sensor_ll_get_raw_value` reads without waiting for a ready bit
-            // (hal/esp32c3/include/hal/temperature_sensor_ll.h:116-119), with the model on. The C6, and the
-            // C3 until the host takes the sensor over, keep upstream's RAM.
-            0x58 if !self.c6 && self.chip_temp.on => (self.ram.read(off) & !0xff) | self.chip_temp.tsens_code(),
+            // (hal/esp32c3/include/hal/temperature_sensor_ll.h:116-119), with the model on. The C3
+            // until the host takes the sensor over keeps upstream's RAM. Jumperly patch J37: the C6
+            // too (the same register and field: soc/esp32c6/register/soc/apb_saradc_reg.h:736-743,
+            // read the same way: hal/esp32c6/include/hal/temperature_sensor_ll.h:130-134); only the
+            // host turns `chip_temp.on` on, so upstream's C6 (the P4's co-processor too) keeps its RAM.
+            0x58 if self.chip_temp.on => (self.ram.read(off) & !0xff) | self.chip_temp.tsens_code(),
             _ => self.ram.read(off),
         }
     }
@@ -204,10 +207,13 @@ mod chip_temp_tests {
         assert_eq!(adc.read(0x58) & 0xff, 255);
         assert!(adc.chip_temp.set(-4000));
         assert_eq!(adc.read(0x58) & 0xff, 0);
+        // Jumperly patch J37: the C6 the same way, upstream's register until the host takes it over
         let mut c6 = SarAdc::new(true, 160_000_000);
-        assert!(c6.chip_temp.set(6000));
         c6.write(0x58, 0x1234);
-        assert_eq!(c6.read(0x58), 0x1234, "the C6 keeps upstream's register");
+        assert_eq!(c6.read(0x58), 0x1234, "the C6 keeps upstream's register until then");
+        assert!(c6.chip_temp.set(6000));
+        c6.chip_temp.dac = Some(15);
+        assert_eq!((c6.read(0x58) & !0xff, idf::celsius(c6.read(0x58) & 0xff, 0)), (0x1200, 60));
     }
 }
 

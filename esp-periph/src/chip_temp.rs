@@ -1,5 +1,9 @@
 //! Jumperly patch J30: the die temperature the host sets, as the internal temperature sensor codes
 //! Arduino-ESP32 3.3.12 (ESP-IDF v5.5.5) reads back as that temperature on the S3, C3 and classic.
+//! Jumperly patch J37: and on the C6, whose driver has the C3's factors
+//! (hal/esp32c6/include/hal/temperature_sensor_ll.h:37-45) and the same five ranges (the C6's
+//! `temperature_sensor_attributes`, 100 bytes in `temperature_sensor_periph.c.obj` of the core's
+//! `esp32c6-libs/3.3.12/lib/libsoc.a`: offset / reg_val -2 / 5, -1 / 7, 0 / 15, 1 / 11, 2 / 10).
 
 /// Jumperly patch J30: the die temperature in hundredths of a degree Celsius, 25.00 °C until the
 /// host sets another, within -40.00..=125.00 (the range ESP-IDF's driver measures:

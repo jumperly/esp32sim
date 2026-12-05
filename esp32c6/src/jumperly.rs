@@ -94,6 +94,49 @@ impl PinWatch {
     }
 }
 
+/// Jumperly patch J37: the host log line when the guest asks the PMU to sleep. Light and deep sleep
+/// both end in `pmu_sleep_start`, which sets PMU_SLEEP_REQ (`pmu_ll_hp_set_sleep_enable`,
+/// hal/esp32c6/include/hal/pmu_ll.h:464-467) and waits for the PMU's wake-up or reject interrupt;
+/// upstream's PMU is register RAM, so the sketch stays in that loop.
+pub const SLEEP_NOTE: &str = "[emu] sleep: ESP32-C6 sleep is not modelled: the sketch stops in esp_light_sleep_start() / esp_deep_sleep_start()";
+/// Jumperly patch J37: the host log line when the guest first writes a TWAI controller, which
+/// upstream has only as register RAM (`Peripherals::block_name`).
+pub const TWAI_NOTE: &str = "[emu] twai: the ESP32-C6 TWAI controller is not modelled: no frame is sent or received";
+
+/// PMU_SLP_WAKEUP_CNTL0_REG, DR_REG_PMU_BASE 0x600B0000 + 0x120, with PMU_SLEEP_REQ at bit 31
+/// (register/soc/pmu_reg.h:2257-2264; register/soc/reg_base.h:61).
+const PMU_SLP_WAKEUP_CNTL0: u32 = 0x600B_0120;
+const PMU_SLEEP_REQ: u32 = 1 << 31;
+/// The 4 KB blocks of TWAI0 and TWAI1: DR_REG_TWAI0_BASE 0x6000B000, DR_REG_TWAI1_BASE 0x6000D000
+/// (register/soc/reg_base.h:24, :26); SOC_TWAI_CONTROLLER_NUM 2 (include/soc/soc_caps.h:470).
+const TWAI0_BLOCK: u32 = 0x6000B;
+const TWAI1_BLOCK: u32 = 0x6000D;
+
+/// Jumperly patch J37: the emulator notes of one run, for the host log (`take`): what the guest
+/// started that the model lacks, each note at most once, also across chip resets (the bus keeps
+/// this, not the peripherals). They only watch the guest's register writes; what the guest reads
+/// and does is upstream's.
+#[derive(Default)]
+pub struct Notes { sleep: bool, twai: bool, lines: Vec<&'static str> }
+
+impl Notes {
+    /// The guest wrote `v` (the whole word) to the register at `addr`.
+    #[inline]
+    pub fn check(&mut self, addr: u32, v: u32) {
+        if addr == PMU_SLP_WAKEUP_CNTL0 && v & PMU_SLEEP_REQ != 0 && !self.sleep {
+            self.sleep = true;
+            self.lines.push(SLEEP_NOTE);
+        }
+        if matches!(addr >> 12, TWAI0_BLOCK | TWAI1_BLOCK) && !self.twai {
+            self.twai = true;
+            self.lines.push(TWAI_NOTE);
+        }
+    }
+
+    /// The notes since the last call.
+    pub fn take(&mut self) -> Vec<String> { self.lines.drain(..).map(String::from).collect() }
+}
+
 /// Jumperly patch J37: the C6's UARTs for the host, from upstream's route (`UartPins::C6`), as the
 /// C3's J19 / J21. Two HP UARTs (SOC_UART_HP_NUM 2, include/soc/soc_caps.h:511); the LP UART is
 /// not a console port.
@@ -169,6 +212,41 @@ mod tests {
         assert!(w.check(&p, 30));
         assert_eq!(w.events, vec![(30, 30, state::PULL_UP | (state::PLAIN_GPIO << state::SIGNAL_SHIFT))]);
         assert!(!w.check(&p, 40));
+    }
+
+    /// The sleep note at a write of PMU_SLP_WAKEUP_CNTL0 (0x600B_0120) with PMU_SLEEP_REQ (bit 31),
+    /// the TWAI note at any write into TWAI0 (0x6000_B000) or TWAI1 (0x6000_D000), each once a run.
+    #[test]
+    fn notes_come_once_from_a_sleep_request_and_a_twai_write() {
+        let mut n = Notes::default();
+        n.check(0x600B_0120, 0x7fff_ffff);                               // the other bits: no request
+        n.check(0x600B_0124, 1 << 31);                                   // PMU_SLP_WAKEUP_CNTL1
+        n.check(0x6000_C000, 1);                                         // I2S, between the TWAI blocks
+        n.check(0x6000_E058, 1);                                         // APB_SARADC
+        assert!(n.take().is_empty());
+        n.check(0x600B_0120, 1 << 31);
+        n.check(0x600B_0120, 1 << 31);
+        n.check(0x6000_DFFC, 0);                                         // TWAI1's last word
+        n.check(0x6000_B000, 1);                                         // TWAI0
+        assert_eq!(n.take(), vec![SLEEP_NOTE.to_string(), TWAI_NOTE.to_string()]);
+        n.check(0x600B_0120, 1 << 31);
+        n.check(0x6000_B000, 1);
+        assert!(n.take().is_empty(), "once a run");
+    }
+
+    /// The bus hands its register writes to the notes in Jumperly mode only, and the registers
+    /// (upstream's RAM behind the PMU and the TWAI blocks) read back what was written either way.
+    #[test]
+    fn the_note_hook_only_observes() {
+        use riscv_rv32::bus::Bus;
+        for on in [false, true] {
+            let mut bus = crate::bus::SocBus::new(1024, [0; 6]);
+            if on { bus.notes = Some(Notes::default()); }
+            bus.write32(0x600B_0120, 1 << 31).unwrap();
+            bus.write32(0x6000_D008, 0x5a).unwrap();
+            assert_eq!((bus.read32(0x600B_0120).unwrap(), bus.read32(0x6000_D008).unwrap()), (1 << 31, 0x5a));
+            assert_eq!(bus.notes.as_mut().map(Notes::take).unwrap_or_default().len(), if on { 2 } else { 0 });
+        }
     }
 
     #[test]

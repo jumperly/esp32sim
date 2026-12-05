@@ -96,6 +96,13 @@ pub struct SocBus {
     pub pin_watch: Option<crate::jumperly::PinWatch>,
     pub pwm_tap: Option<crate::pwm::PwmTap>,
     pub(crate) slice_yield: bool,
+    /// Jumperly patch J37: RMT frames (cycle, pin, bits) for the host, one per routed pin (J2 / J9).
+    pub rmt_tap: Option<Vec<(u64, u8, Vec<bool>)>>,
+    /// Jumperly patch J37: Wire and SPI2 transactions wait for the host instead of the board (J6 / J7).
+    pub i2c_host: bool,
+    pub spi_host: bool,
+    /// Jumperly patch J37: the host log notes of what the model lacks (`crate::jumperly::Notes`).
+    pub notes: Option<crate::jumperly::Notes>,
 }
 
 impl SocBus {
@@ -125,7 +132,7 @@ impl SocBus {
             mmu: [0; MMU_ENTRIES], mmu_index: 0, mmu_power_ctrl: 0,
             periph: Peripherals::new(mac), code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES], board: Box::new(esp_soc::NoBoard), uart_pins: false,
             cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(), board_edges: false,
-            pin_watch: None, pwm_tap: None, slice_yield: false,   // Jumperly patch J37
+            pin_watch: None, pwm_tap: None, slice_yield: false, rmt_tap: None, i2c_host: false, spi_host: false, notes: None,   // Jumperly patch J37
         }
     }
 
@@ -285,6 +292,8 @@ impl SocBus {
         }
         if matches!(a >> 12, 0x60090 | 0x60091) { self.note_pin_write(); }   // Jumperly patch J37: IO_MUX, GPIO (reg_base.h:47-48)
         if self.pwm_tap.is_some() && pwm_commit(a, v) { self.note_pwm(); }   // Jumperly patch J37
+        if self.periph.i2c.deferred { self.slice_yield = true; }             // Jumperly patch J37 (J6): the host runs it
+        if let Some(n) = &mut self.notes { n.check(a, v); }                  // Jumperly patch J37: sleep, TWAI
         if self.periph.sha.dma_pending { self.sha_dma_write(a); }
         if matches!(a >> 12, 0x60015 | 0x60080) || a == PERIPH_BASE + 0x960ac { self.parlio_dma_write(a); }
         if a >> 12 == 0x60017 { self.sdio_slc_write(); }
@@ -518,6 +527,8 @@ impl SocBus {
     /// GPIO edges precede SPI transfers and completed RMT frames.
     fn deliver_board_events(&mut self) {
         if !self.periph.gpio.changes.is_empty() { self.deliver_gpio_output(); }
+        // Jumperly patch J37 (J7): with the host bridge the transfer waits (USR busy) for `bus_service`
+        if self.spi_host { if let Some(t) = self.periph.spi2.take_transfer() { self.periph.spi2.host_wait = Some(t); self.slice_yield = true; } }
         if let Some(transfer) = self.periph.spi2.take_transfer() {
             let rx = if self.board.uses_spi_pins() {
                 // IDF v5.5.4 components/soc/esp32c6/include/soc/gpio_sig_map.h:115-126,197-209;
@@ -538,7 +549,10 @@ impl SocBus {
     #[inline(never)]
     fn deliver_rmt_frames(&mut self) {
         for (ch, bits) in std::mem::take(&mut self.periph.rmt.rmt.done) {
-            for pin in esp_soc::pins::ChipPins::C6.routes(&self.periph.gpio, &self.periph.io_mux).output_pins(RMT_SIG_OUT0 + ch as u32) { self.board.rmt_frame(pin, &bits); }
+            for pin in esp_soc::pins::ChipPins::C6.routes(&self.periph.gpio, &self.periph.io_mux).output_pins(RMT_SIG_OUT0 + ch as u32) {
+                if let Some(tap) = &mut self.rmt_tap { tap.push((self.cycles, pin, bits.clone())); self.slice_yield = true; }   // Jumperly patch J37 (J2)
+                self.board.rmt_frame(pin, &bits);
+            }
         }
         self.irq_dirty = true;
     }
