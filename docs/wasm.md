@@ -852,7 +852,8 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   byte at 9600 baud) and nothing comes in. A write past the 16 free FIFO bytes takes its next part
   at the TXFIFO_EMPTY interrupt, as the driver does with no TX buffer, which is what Arduino gives
   it; no fixture writes that much to `Serial2` yet, so that path is checked at the register level
-  only. The port reaches no pad and no console port (the XIAO ESP32C6 has no pads for GPIO4 / 5).
+  only. The port reaches no pad and no console port (on the XIAO ESP32C6 GPIO4 / 5 are pads on the
+  bottom of the board, which the product's part does not carry).
   The first write of REG_UPDATE with bit 0 (0x600B_1498) gives the host log note `[emu] lp-uart:
   the ESP32-C6 LP UART (Serial2) is not modelled: nothing is sent or received`, once per emulator
   as the other two. Not the block's first write: every power-on boot clears LP_UART_CLK_CONF's
@@ -878,8 +879,11 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   line and nobody connects, a scan finds nothing, a client finds no server), and the first start of
   an encryption (0x600A_9404 bit 0) gives the host log note `[emu] bluetooth: the ESP32-C6 Bluetooth
   controller has no radio without the application ELF: nothing is sent or received`, once per
-  emulator as the others. The S3 and C3 do not restart without the ELF either, but their
-  controller's start never returns, so their sketches stay at `Ready`.
+  emulator as the others. The note depends on that encryption: the 3.3.12 `BLE` library's host
+  start makes one (`r_ble_ll_resolv_list_add`), a host that starts without one runs with no radio
+  and no note. When the ELF was given and refused, the note still says "without the application
+  ELF"; the reason is in the `[emu] ble:` line before it. The S3 and C3 do not restart without the
+  ELF either, but their controller's start never returns, so their sketches stay at `Ready`.
 - Not yet: host I2S, octal flash, DAC, touch; the MCPWM is not tapped.
 
 A sketch's `loop()` on the C6 loses 5 ms about every 2 s, and so it does on silicon: on a

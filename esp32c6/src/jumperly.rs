@@ -133,9 +133,10 @@ const TWAI1_BLOCK: u32 = 0x6000D;
 const LP_UART_REG_UPDATE: u32 = 0x600B_1498;
 /// The start register (+0x04, bit 0) of the Bluetooth controller's AES block (`periph::BleAes`), which
 /// `r_ble_hw_encrypt_block` writes for each block it encrypts. Jumperly patch J40 notes the controller
-/// there: no other function of the `c6-ble-server` image stores to that register, and the first
-/// encryption comes with the NimBLE host's start, before any advertising, scan or connection
-/// (`r_ble_ll_resolv_list_add`).
+/// there: in the esp32c6-libs 3.3.12 libraries no other function stores to that register
+/// (lib/libble_app.a ble_hw.c.o, `r_ble_hw_encrypt_block` +0xc4), and with the 3.3.12 `BLE` library
+/// the first encryption comes with the NimBLE host's start, before any advertising, scan or
+/// connection (`r_ble_ll_resolv_list_add`). A host that starts without an encryption gets no note.
 const BLE_AES_START: u32 = 0x600A_9404;
 
 /// Jumperly patch J40: J26's air between the boards of a project on the C6's native NimBLE
