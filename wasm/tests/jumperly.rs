@@ -2681,10 +2681,11 @@ fn c6_floating_input_reads_low() {
 const C6_SLEEP_NOTE: &str = "[emu] sleep: ESP32-C6 sleep is not modelled: the sketch stops in esp_light_sleep_start() / esp_deep_sleep_start()";
 const C6_TWAI_NOTE: &str = "[emu] twai: the ESP32-C6 TWAI controller is not modelled: no frame is sent or received";
 
-/// A host log line of either note. A sketch that neither sleeps nor touches TWAI must not get one:
-/// a false warning is a bug the user sees (Wi-Fi power management, a peripheral's driver writing
-/// near the PMU or the TWAI blocks).
-fn is_c6_note(line: &str) -> bool { line.starts_with("[emu] sleep") || line.starts_with("[emu] twai") }
+/// A host log line of any of the notes (Jumperly patch J39: the LP UART's too). A sketch that neither
+/// sleeps, touches TWAI nor uses `Serial2` must not get one: a false warning is a bug the user sees
+/// (Wi-Fi power management, a peripheral's driver writing near the PMU or the TWAI blocks, the boot's
+/// write of LP_UART_CLK_CONF).
+fn is_c6_note(line: &str) -> bool { ["[emu] sleep", "[emu] twai", "[emu] lp-uart"].iter().any(|p| line.starts_with(p)) }
 
 impl Emu {
     /// `boot_c6_with` outside Jumperly mode (the page's plain ABI): the console goes to the JSON
@@ -3131,4 +3132,62 @@ fn c6_wifi_rf_pll_calibration_ends() {
     }
     assert!(text.contains("scan: 0 network(s)"), "{text}");
     assert_eq!(text.matches(PLL_CAL).count(), 3, "upstream's three lines outside Jumperly mode: {text}");
+}
+
+// ------------------------------------------------------------------ Jumperly patch J39: the C6's LP UART
+
+/// The host log line of the LP UART note (`esp32c6::jumperly::LP_UART_NOTE`), written out once more.
+const C6_LP_UART_NOTE: &str = "[emu] lp-uart: the ESP32-C6 LP UART (Serial2) is not modelled: nothing is sent or received";
+
+/// The `<n>` of a line that is exactly `<prefix><n>`.
+fn us_of(line: &str, prefix: &str) -> u64 {
+    line.strip_prefix(prefix).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("not `{prefix}<n>`: {line:?}"))
+}
+
+/// `c6-lp-checks` (XIAO ESP32C6) runs Serial1, then `Wire1` (the LP I2C), then `Serial2`, the LP UART
+/// (DR_REG_LP_UART_BASE 0x600B1400, ESP-IDF 5.5 soc/esp32c6/register/soc/reg_base.h:66): `begin(9600)`,
+/// `print` of 14 bytes, `flush()`. Upstream has the block as register RAM, and `begin()` never returns:
+/// `uart_ll_update` (hal/esp32c6/include/hal/uart_ll.h:102-106) sets LP_UART_REG_UPDATE (+0x98 bit 0,
+/// self-clearing on silicon: register/soc/lp_uart_reg.h:1315-1322) and spins until it reads clear. In
+/// Jumperly mode the LP UART is a port with nothing connected (`esp32c6::periph::LpUart`): the sketch
+/// reaches `done`, the three lines after the `wire1` one are `serial2 begin us=<n>`, `serial2 sent
+/// us=<m>` and `done`. The 14 bytes vanish at once, so `m` is the calls' own time, far below the
+/// 14583 us they take on the line at 9600 baud (10 bits a byte); `n` is the driver's install without
+/// a wait. Both are device time of the driver's code and move with it (`m` is 10 us in the first boot
+/// and 9 in the second here), so they are bounded, not pinned. The host log has the note once, also
+/// after a chip reset in the same emulator, whose second boot runs to `done` the same way. Outside
+/// Jumperly mode the sketch still stops in `Serial2.begin()`: `wire1` is its last line and no note
+/// comes. `c6-blink` and `c6-serial1`, which never use `Serial2`, get no note (their boots write the
+/// block too: LP_UART_CLK_CONF in `esp_perip_clk_init`); `c6-wifi` is checked by `c6_wifi_station`
+/// through `is_c6_note`.
+#[test]
+fn c6_lp_uart_serial2_runs_unconnected() {
+    take_native_log();
+    let mut e = Emu::boot_c6("c6-lp-checks");
+    for boot in ["first boot", "after a chip reset"] {
+        let text = e.run_c6_until("done", 3_000_000).usb.replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("lp")).collect();
+        assert!(lines.len() == 6 && lines[..2] == ["lp", "serial1 rx=4 tx=5"] && lines[2].starts_with("wire1 begin=1 err=5 us="), "{boot}: {text}");
+        assert!(us_of(lines[3], "serial2 begin us=") < 5_000, "{boot}: {text}");
+        assert!(us_of(lines[4], "serial2 sent us=") < 100, "{boot}: the bytes take no line time: {text}");
+        assert_eq!(lines[5], "done", "{boot}: {text}");
+        let log = take_native_log();
+        let notes = log.iter().filter(|l| *l == C6_LP_UART_NOTE).count();
+        assert_eq!(notes, if boot == "first boot" { 1 } else { 0 }, "{boot}: once per emulator: {log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("[emu] sleep") || l.starts_with("[emu] twai")), "{log:?}");
+        if boot == "first boot" { assert_eq!(unsafe { esp32sim_reset(e.0) }, 0); }
+    }
+
+    let mut plain = Emu::boot_c6_plain("c6-lp-checks", |_| {});
+    let text = plain.outbox_usb(1_500_000).replace("\r\n", "\n");
+    assert!(text.contains("wire1 begin=1 err=5") && !text.contains("serial2") && !text.contains("done"), "outside Jumperly mode the sketch stops in Serial2.begin(): {text}");
+    assert!(!take_native_log().iter().any(|l| l.starts_with("[emu] lp-uart")), "no note outside Jumperly mode");
+
+    for app in ["c6-blink", "c6-serial1"] {
+        let mut e = Emu::boot_c6(app);
+        let r = e.run_c6(1_500_000);
+        assert!(r.usb.contains("Ready"), "{app}: {}", r.usb);
+        let log = take_native_log();
+        assert!(!log.iter().any(|l| is_c6_note(l)), "{app}: no false note: {log:?}");
+    }
 }

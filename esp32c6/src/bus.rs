@@ -293,7 +293,7 @@ impl SocBus {
         if matches!(a >> 12, 0x60090 | 0x60091) { self.note_pin_write(); }   // Jumperly patch J37: IO_MUX, GPIO (reg_base.h:47-48)
         if self.pwm_tap.is_some() && pwm_commit(a, v) { self.note_pwm(); }   // Jumperly patch J37
         if self.periph.i2c.deferred { self.slice_yield = true; }             // Jumperly patch J37 (J6): the host runs it
-        if let Some(n) = &mut self.notes { n.check(a, v); }                  // Jumperly patch J37: sleep, TWAI
+        if let Some(n) = &mut self.notes { n.check(a, v); }                  // Jumperly patch J37: sleep, TWAI; J39: LP UART
         if self.periph.sha.dma_pending { self.sha_dma_write(a); }
         if matches!(a >> 12, 0x60015 | 0x60080) || a == PERIPH_BASE + 0x960ac { self.parlio_dma_write(a); }
         if a >> 12 == 0x60017 { self.sdio_slc_write(); }

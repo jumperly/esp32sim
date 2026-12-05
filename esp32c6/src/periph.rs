@@ -26,6 +26,9 @@ pub mod src {
     pub const WIFI_MAC: usize = 0; pub const WIFI_PWR: usize = 2;
     pub const LP_TIMER: usize = 7; pub const ZB_MAC: usize = 12; pub const PMU: usize = 13; pub const EFUSE: usize = 14;
     pub const LP_RTC_TIMER: usize = 15; pub const LP_WDT: usize = 18;
+    /// Jumperly patch J39: ETS_LP_UART_INTR_SOURCE (IDF v5.5.5 soc/esp32c6/include/soc/interrupts.h:34),
+    /// INTMTX_CORE0_LP_UART_INTR_MAP_REG at +0x40 (register/soc/interrupt_matrix_reg.h:205-208).
+    pub const LP_UART: usize = 16;
     /// software interrupts, raised by writing `INTPRI_CPU_INTR_FROM_CPU_n`: the FreeRTOS yield
     pub const FROM_CPU0: usize = 22;
     pub const GPIO: usize = 30; pub const MSPI: usize = 40; pub const I2S: usize = 41;
@@ -284,6 +287,59 @@ impl Device for AnaMst {
     }
 }
 
+/// Jumperly patch J39: the LP UART at DR_REG_LP_UART_BASE 0x600B1400 (IDF v5.5.5
+/// soc/esp32c6/register/soc/reg_base.h:66), the C6's third UART (SOC_UART_NUM 3, SOC_UART_HP_NUM 2:
+/// include/soc/soc_caps.h:510-511) and so Arduino's `Serial2` (`HardwareSerial Serial2(2)`,
+/// HardwareSerial.cpp:68 of the 3.3.12 core) on its fixed pads GPIO4 RX / GPIO5 TX
+/// (include/soc/uart_pins.h:25-26). Upstream maps no device here: the block is register RAM, and with
+/// `unconnected` off it stays exactly that. On (Jumperly mode) it is a port with nothing on its pads:
+/// what the guest writes to the FIFO is dropped as if it went out at once, nothing is ever received.
+/// What the driver waits for (hal/esp32c6/include/hal/uart_ll.h of the C6 libs):
+/// - LP_UART_REG_UPDATE (+0x98) bit 0 clears itself once the registers are synchronised (R/W/SC,
+///   register/soc/lp_uart_reg.h:1315-1322); `uart_ll_update` sets it and spins until it reads clear
+///   (uart_ll.h:102-106). Register RAM keeps it set, so `Serial2.begin()` never returned (the spin at
+///   0x4201bbb4..0x4201bbba of the `c6-lp-checks` fixture, after `uart_ll_set_rx_tout`).
+/// - STATUS (+0x1c) TXFIFO_CNT [23:19] and FSM_STATUS (+0x70) ST_UTX_OUT [7:4] read 0
+///   (lp_uart_reg.h:583-645, :1218-1232): the transmitter is idle, which `flush()` spins for
+///   (`uartFlushTxOnly`, esp32-hal-uart.c:1791; `uart_ll_is_tx_idle`, uart_ll.h:1230-1233), and all
+///   16 FIFO bytes are free (`uart_ll_get_txfifo_len`, uart_ll.h:624-629; SOC_LP_UART_FIFO_LEN 16,
+///   soc_caps.h:514). The other STATUS bits read their reset values (CTSN, RXD, DTRN, RTSN, TXD 1).
+/// - INT_RAW (+0x04) keeps TXFIFO_EMPTY (bit 1) and TX_DONE (bit 14) raised (lp_uart_reg.h:29-149),
+///   INT_ST (+0x08) is INT_RAW & INT_ENA (+0x0c), and the interrupt source follows INT_ST. Arduino
+///   gives the driver no TX buffer (`_txBufferSize(0)`, HardwareSerial.cpp:142), so a write longer
+///   than the free FIFO waits for the TXFIFO_EMPTY interrupt before the next part: the IDF driver's
+///   `uart_tx_all` takes `tx_fifo_sem`, fills the FIFO and, with bytes left, enables that interrupt
+///   and takes the semaphore again (esp32c6-libs/3.3.12 lib/libesp_driver_uart.a,
+///   `uart_tx_all.part.0` +0xc8..+0x116), which its handler gives back on TXFIFO_EMPTY
+///   (`uart_rx_intr_handler_default` +0x68..+0xaa).
+/// - FIFO (+0x00) reads 0 and no receive interrupt bit rises: nothing comes in. A byte written there
+///   goes nowhere (the register RAM behind the block keeps it, which nothing reads back).
+///
+/// An optional device: it raises its source only after the guest writes INT_ENA, and the table caches
+/// the bits on each write, so the per-round source scan does not read it.
+pub struct LpUart { ram: RegRam, pub unconnected: bool }
+/// INT_RAW of the unconnected port: TXFIFO_EMPTY and TX_DONE.
+const LP_UART_TX_IDLE: u32 = (1 << 1) | (1 << 14);
+impl Default for LpUart { fn default() -> Self { Self::new() } }
+impl LpUart {
+    pub fn new() -> Self { LpUart { ram: RegRam::new(), unconnected: false } }
+    fn int_st(&self) -> u32 { LP_UART_TX_IDLE & self.ram.read(0x0c) }
+}
+impl Device for LpUart {
+    fn read(&mut self, off: u32) -> u32 {
+        if !self.unconnected { return self.ram.read(off); }
+        match off {
+            0x00 | 0x70 | 0x98 => 0,
+            0x04 => LP_UART_TX_IDLE,
+            0x08 => self.int_st(),
+            0x1c => 0xe000_c000,
+            _ => self.ram.read(off),
+        }
+    }
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect { self.ram.write(off, v); WriteEffect::NONE }
+    fn irq_sources(&self) -> u64 { (self.unconnected && self.int_st() != 0) as u64 }
+}
+
 /// ASSIST_DEBUG: the ROM enables PC recording at boot and, after a reset, prints the last
 /// recorded PC as `Saved PC` — the instruction after the store that requested the reset.
 pub struct AssistDebug { pub saved_pc: u32, ram: RegRam }
@@ -393,6 +449,9 @@ pub struct Peripherals {
     pub lpsys: LpSys,
     pub pcr: Pcr,
     pub ana_mst: AnaMst,
+    /// Jumperly patch J39: `Serial2`, register RAM unless Jumperly mode makes it a port with nothing
+    /// connected (`LpUart`).
+    pub lp_uart: LpUart,
     pub assist_debug: AssistDebug,
     pub rng: Rng,
     /// the CPU-subsystem window behind the PLIC: user-level PLIC and the CLINT, unmodelled
@@ -454,6 +513,7 @@ device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::
     0xb0 "EFUSE" (efuse) delta -0x800 @ 0x800..=0xbff => [];
     0xb0 "LP_TIMER" alias (lpsys) @ 0xc00..=0xfff => [];
     0xb1 "LP_AON" alias (lpsys) delta 0x400 @ 0x000..=0x3ff => [];
+    0xb1 "LP_UART" optional (lp_uart) delta -0x400 @ 0x400..=0x7ff => [src::LP_UART];   // Jumperly patch J39
     0xb1 "LP_WDT" alias (lpsys) delta -0x400 @ 0xc00..=0xfff => [];
     0xb2 "LPPERI_RNG" (rng) @ 0x808..=0x80b => [];
     0xc2 "ASSIST_DEBUG" (assist_debug) => [];
@@ -505,7 +565,7 @@ impl Peripherals {
             spi1: SpiMemC6({ let mut s = SpiMem::new(true); s.has_psram = false; s }),   // no PSRAM on the C6
             sha: Sha::new(), aes: Aes::new(), rsa: Rsa::new(),
             rmt: RmtC6::new(CPU_HZ), gdma: GdmaC6::new(esp_periph::gdma::AhbLayout::C6, 0x4080_0000), spi2: GpSpi::new(), radio: Ieee802154::new(), modem_bb: ModemBb::new(), wifi_mac: WifiMac::new(),
-            intmtx: IntMatrix::new(), intc: Intc::new(), cache: Cache::new(), lpsys: LpSys::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), assist_debug: AssistDebug::new(),
+            intmtx: IntMatrix::new(), intc: Intc::new(), cache: Cache::new(), lpsys: LpSys::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), lp_uart: LpUart::new(), assist_debug: AssistDebug::new(),
             rng: Rng::new(), cpu_sub: RegRam::new(),
             misc: Misc::new(), spi_exec: false, clock: Self::new_clock(),
             optional: Box::new(OptionalPeripherals { i2s0: esp_periph::I2s::new(CPU_HZ), ecc: Default::default(), parlio: crate::parlio::Parlio::new(), sdio: Default::default() }), work_pending: false,

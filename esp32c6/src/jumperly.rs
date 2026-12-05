@@ -102,6 +102,9 @@ pub const SLEEP_NOTE: &str = "[emu] sleep: ESP32-C6 sleep is not modelled: the s
 /// Jumperly patch J37: the host log line when the guest first writes a TWAI controller, which
 /// upstream has only as register RAM (`Peripherals::block_name`).
 pub const TWAI_NOTE: &str = "[emu] twai: the ESP32-C6 TWAI controller is not modelled: no frame is sent or received";
+/// Jumperly patch J39: the host log line when the guest first uses the LP UART, Arduino's `Serial2` on
+/// the C6, which Jumperly mode has only as a port with nothing connected (`periph::LpUart`).
+pub const LP_UART_NOTE: &str = "[emu] lp-uart: the ESP32-C6 LP UART (Serial2) is not modelled: nothing is sent or received";
 
 /// PMU_SLP_WAKEUP_CNTL0_REG, DR_REG_PMU_BASE 0x600B0000 + 0x120, with PMU_SLEEP_REQ at bit 31
 /// (register/soc/pmu_reg.h:2257-2264; register/soc/reg_base.h:61).
@@ -111,13 +114,26 @@ const PMU_SLEEP_REQ: u32 = 1 << 31;
 /// (register/soc/reg_base.h:24, :26); SOC_TWAI_CONTROLLER_NUM 2 (include/soc/soc_caps.h:470).
 const TWAI0_BLOCK: u32 = 0x6000B;
 const TWAI1_BLOCK: u32 = 0x6000D;
+/// LP_UART_REG_UPDATE_REG, DR_REG_LP_UART_BASE 0x600B1400 + 0x98, with LP_UART_REG_UPDATE at bit 0
+/// (register/soc/lp_uart_reg.h:1315-1322; register/soc/reg_base.h:66). Jumperly patch J39 notes the
+/// LP UART here, not at its block's first write: a power-on boot writes the block too, clearing
+/// LP_UART_CLK_CONF's TX_SCLK_EN and RX_SCLK_EN (+0x88, bits 24 / 25, lp_uart_reg.h:1237-1251) in
+/// `esp_perip_clk_init` (`lp_uart_ll_sclk_disable`, hal/esp32c6/include/hal/uart_ll.h:214-219;
+/// esp32c6-libs/3.3.12 lib/libesp_system.a, .text.esp_perip_clk_init +0x262..+0x27c, run for the
+/// reset reasons 0x01 CHIP_POWER_ON, 0x10 SYS_RTC_WDT and 0x12 SYS_SUPER_WDT, +0x3e..+0x4a and
+/// +0x23c..+0x24a; include/soc/reset_reasons.h:30, :42, :44). That register is the only one of the
+/// block 3 s runs of `c6-blink`, `c6-serial1`, `c6-wifi` and `c6-sleep` write, and the only one
+/// `c6-lp-checks` writes before `Serial2.begin()` (`esp32sim --log-periph`). The driver ends each
+/// configuration of the port with this sync (`uart_ll_update`, uart_ll.h:102-106), `Serial2.begin()`
+/// within its first few register writes (after INT_ENA, INT_CLR and TOUT_CONF).
+const LP_UART_REG_UPDATE: u32 = 0x600B_1498;
 
 /// Jumperly patch J37: the emulator notes of one run, for the host log (`take`): what the guest
 /// started that the model lacks, each note at most once, also across chip resets (the bus keeps
 /// this, not the peripherals). They only watch the guest's register writes; what the guest reads
 /// and does is upstream's.
 #[derive(Default)]
-pub struct Notes { sleep: bool, twai: bool, lines: Vec<&'static str> }
+pub struct Notes { sleep: bool, twai: bool, lp_uart: bool, lines: Vec<&'static str> }
 
 impl Notes {
     /// The guest wrote `v` (the whole word) to the register at `addr`.
@@ -130,6 +146,10 @@ impl Notes {
         if matches!(addr >> 12, TWAI0_BLOCK | TWAI1_BLOCK) && !self.twai {
             self.twai = true;
             self.lines.push(TWAI_NOTE);
+        }
+        if addr == LP_UART_REG_UPDATE && v & 1 != 0 && !self.lp_uart {   // Jumperly patch J39
+            self.lp_uart = true;
+            self.lines.push(LP_UART_NOTE);
         }
     }
 
@@ -283,6 +303,89 @@ mod tests {
             esp_soc::SocBus::reboot(&mut bus, [0; 6]);
             assert_eq!(bus.periph.ana_mst.rf_pll_done, on);
         }
+    }
+
+    /// Jumperly patch J39: the LP UART block (0x600B_1400..0x600B_17FF) is upstream's register RAM
+    /// while `unconnected` is off: REG_UPDATE (+0x98) keeps the bit the driver set, the FIFO (+0x00)
+    /// reads back its last write, no interrupt. On: REG_UPDATE reads clear, FIFO writes vanish and it
+    /// reads 0, INT_RAW (+0x04) has TXFIFO_EMPTY and TX_DONE (0x4002), INT_ST (+0x08) and source 16
+    /// (ETS_LP_UART_INTR_SOURCE) follow INT_ENA (+0x0c), STATUS (+0x1c) has no FIFO counts and the
+    /// lines' reset levels, FSM_STATUS (+0x70) is idle; configuration (CONF0_SYNC +0x20, CLKDIV_SYNC
+    /// +0x14) reads back. Its neighbours LP_AON (below) and LP_I2C (0x600B_1800, register RAM) are not
+    /// touched either way.
+    #[test]
+    fn lp_uart_is_register_ram_until_unconnected() {
+        const LP_UART: u32 = 0x600B_1400;
+        let src16 = |p: &Peripherals| p.source_status()[0] & (1 << crate::periph::src::LP_UART) != 0;
+        let mut p = periph();
+        assert!(!p.lp_uart.unconnected, "off by default: upstream's model");
+        for (off, v) in [(0x98, 1), (0x00, 0x41), (0x1c, 0x5a), (0x70, 0x30), (0x04, 0), (0x0c, 0x2)] {
+            p.write32(LP_UART + off, v);
+        }
+        for (off, v) in [(0x98, 1), (0x00, 0x41), (0x1c, 0x5a), (0x70, 0x30), (0x04, 0), (0x08, 0)] {
+            assert_eq!(p.read32(LP_UART + off), v, "off: +{off:#x} reads back");
+        }
+        assert!(!src16(&p), "off: no interrupt");
+        let mut p = periph();
+        p.lp_uart.unconnected = true;
+        p.write32(LP_UART + 0x98, 1);
+        assert_eq!(p.read32(LP_UART + 0x98), 0, "REG_UPDATE clears itself");
+        p.write32(LP_UART, 0x41);
+        assert_eq!(p.read32(LP_UART), 0, "nothing received; the byte went nowhere");
+        p.write32(LP_UART + 0x1c, 0xffff_ffff);
+        p.write32(LP_UART + 0x70, 0xff);
+        assert_eq!((p.read32(LP_UART + 0x1c), p.read32(LP_UART + 0x70)), (0xe000_c000, 0), "idle, empty FIFOs");
+        p.write32(LP_UART + 0x10, 0x7ffff);                                   // INT_CLR: the TX bits stay
+        assert_eq!((p.read32(LP_UART + 0x04), p.read32(LP_UART + 0x08)), (0x4002, 0));
+        assert!(!src16(&p));
+        p.write32(LP_UART + 0x0c, 0x2);                                       // TXFIFO_EMPTY_INT_ENA
+        assert_eq!(p.read32(LP_UART + 0x08), 0x2);
+        assert!(src16(&p), "the driver's TX interrupt comes");
+        p.write32(LP_UART + 0x0c, 0x1 | 0x100);                               // RXFIFO_FULL, RXFIFO_TOUT
+        assert!(!src16(&p) && p.read32(LP_UART + 0x08) == 0, "nothing received, no RX interrupt");
+        p.write32(LP_UART + 0x20, 0x1c);
+        p.write32(LP_UART + 0x14, 0x7d0);
+        assert_eq!((p.read32(LP_UART + 0x20), p.read32(LP_UART + 0x14)), (0x1c, 0x7d0), "configuration reads back");
+        p.write32(0x600B_1898, 1);                                            // LP_I2C's +0x98
+        assert_eq!(p.read32(0x600B_1898), 1, "LP_I2C stays register RAM");
+        p.write32(0x600B_1024, 0x1234);                                       // LP_AON_STORE9 (register/soc/lp_aon_reg.h:125)
+        assert_eq!(p.read32(0x600B_1024), 0x1234);
+    }
+
+    /// Jumperly patch J39: the bus carries `unconnected` across a chip reset (`SocBus::reboot`), as it
+    /// does J38's switch; the registers start again from reset, as upstream's RAM behind them did.
+    #[test]
+    fn lp_uart_unconnected_survives_a_chip_reset() {
+        for on in [false, true] {
+            let mut bus = crate::bus::SocBus::new(1024, [0; 6]);
+            bus.periph.lp_uart.unconnected = on;
+            bus.periph.write32(0x600B_140C, 0x2);
+            esp_soc::SocBus::reboot(&mut bus, [0; 6]);
+            assert_eq!(bus.periph.lp_uart.unconnected, on);
+            assert_eq!(bus.periph.read32(0x600B_140C), 0, "INT_ENA from reset");
+        }
+    }
+
+    /// Jumperly patch J39: the LP UART note at the first write of LP_UART_REG_UPDATE (0x600B_1498) with
+    /// bit 0, once a run. Not at the write of LP_UART_CLK_CONF (0x600B_1488) every power-on boot makes,
+    /// not at REG_UPDATE written 0, not at the other LP_UART registers a configuration writes before it
+    /// (INT_ENA, INT_CLR, TOUT_CONF), not at LP_I2C's REG_UPDATE (0x600B_1898).
+    #[test]
+    fn the_lp_uart_note_comes_once_from_its_register_sync() {
+        let mut n = Notes::default();
+        n.check(0x600B_1488, 0);
+        n.check(0x600B_1498, 0);
+        n.check(0x600B_1498, 0xffff_fffe);
+        n.check(0x600B_140C, 0);
+        n.check(0x600B_1410, 0x7ffff);
+        n.check(0x600B_1464, 0x118);
+        n.check(0x600B_1898, 1);
+        assert!(n.take().is_empty());
+        n.check(0x600B_1498, 1);
+        n.check(0x600B_1498, 1);
+        assert_eq!(n.take(), vec![LP_UART_NOTE.to_string()]);
+        n.check(0x600B_1498, 1);
+        assert!(n.take().is_empty(), "once a run");
     }
 
     #[test]

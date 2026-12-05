@@ -832,6 +832,26 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   `error: pll_cal exceeds 2ms!!!` three times on UART0 and USB-Serial/JTAG. Outside Jumperly mode
   the lines stay, as upstream's C6 goldens (`wifi-station-c6`, `crypto-tls-c6`, `hosted-p4`...)
   have them.
+- The LP UART, Arduino's `Serial2` on the C6 (J39; DR_REG_LP_UART_BASE 0x600B_1400, the fixed
+  pads GPIO4 RX / GPIO5 TX). Upstream has the block as register RAM, where `Serial2.begin()` never
+  returns: the driver's `uart_ll_update` sets LP_UART_REG_UPDATE (+0x98 bit 0, which silicon clears
+  once the registers are synchronised) and spins until it reads clear. In Jumperly mode the block is
+  a port with nothing connected (`esp32c6::periph::LpUart::unconnected`, kept across a chip reset):
+  REG_UPDATE reads clear, STATUS and FSM_STATUS show an idle transmitter and empty FIFOs, INT_RAW
+  keeps TXFIFO_EMPTY and TX_DONE raised, the interrupt source (16) follows INT_ENA, and the FIFO
+  reads 0. So `begin()`, `print()` / `write()`, `flush()`, `available()` (0), `read()` (-1),
+  `setPins()` and `end()` return: the bytes go nowhere at once (without the line time, about 1 ms a
+  byte at 9600 baud) and nothing comes in. A write past the 16 free FIFO bytes takes its next part
+  at the TXFIFO_EMPTY interrupt, as the driver does with no TX buffer, which is what Arduino gives
+  it; no fixture writes that much to `Serial2` yet, so that path is checked at the register level
+  only. The port reaches no pad and no console port (the XIAO ESP32C6 has no pads for GPIO4 / 5).
+  The first write of REG_UPDATE with bit 0 (0x600B_1498) gives the host log note `[emu] lp-uart:
+  the ESP32-C6 LP UART (Serial2) is not modelled: nothing is sent or received`, once per emulator
+  as the other two. Not the block's first write: every power-on boot clears LP_UART_CLK_CONF's
+  clock enables (+0x88, `esp_perip_clk_init`), which would warn every sketch. Outside Jumperly mode
+  the block stays register RAM and `begin()` waits forever, as before. `Wire1`, the LP I2C next to
+  it (0x600B_1800), is still register RAM in either mode: a transaction there ends after the core's
+  own 50 ms timeout with error 5 (a board with nothing on the bus answers 2, NACK).
 - Not yet: BLE (`esp32sim_ble_*` refuse: BLE needs another chip), host I2S, octal flash, DAC,
   touch; the MCPWM is not tapped.
 
@@ -860,3 +880,7 @@ plain run's values unchanged (`c6_chip_temp`), and the two notes once each with 
 the same as in a plain run (`c6_sleep_note`, `c6_twai_note`) and never in the other tests' runs.
 J38: `c6-wifi` scans and joins with no `pll_cal` line on any console port in Jumperly mode and
 with the ROM's three outside it (`c6_wifi_rf_pll_calibration_ends`).
+J39: `c6-lp-checks` runs `Serial2.begin(9600)`, a 14-byte `print` and `flush()` to its `done` line
+in Jumperly mode, again after a chip reset, with one `lp-uart` note in all; outside Jumperly mode it
+still stops in `begin()` with no note, and `c6-blink` and `c6-serial1` get none
+(`c6_lp_uart_serial2_runs_unconnected`; the other tests' runs count it among their false notes).

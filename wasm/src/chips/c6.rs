@@ -2,8 +2,9 @@
 //! UARTs and USB-Serial/JTAG, the linear ADC, the LEDC tap, the host reset and the slice yield
 //! (the C3's J9 / J19 / J21 / J5 / J4 / J8 / J1-J2). Part 2: the I2C0 and SPI2 host bridges (J6 /
 //! J7), RMT frames (J2), the Wi-Fi station link with the LAN and the MAC (J11 / J13 / J14), the
-//! temperature sensor (J30) and the host log notes for sleep and TWAI. Not yet: BLE (None), host
-//! I2S, octal flash (the trait's defaults); the MCPWM is not tapped.
+//! temperature sensor (J30) and the host log notes for sleep and TWAI. J39: the LP UART (`Serial2`)
+//! as a port with nothing connected, and its note. Not yet: BLE (None), host I2S, octal flash (the
+//! trait's defaults); the MCPWM is not tapped.
 //!
 //! Register facts: ESP-IDF 5.5.5 as the Arduino-ESP32 3.3.12 core ships it
 //! (`tools/esp32c6-libs/3.3.12/include/soc/esp32c6/`).
@@ -51,6 +52,9 @@ impl JumperlyChip for esp32c6::Machine {
         // Jumperly patch J38: the RF PLL's calibrations end at once, so a radio start logs no
         // `error: pll_cal exceeds 2ms!!!` from the mask ROM (`esp32c6::periph::AnaMst`).
         self.bus.periph.ana_mst.rf_pll_done = true;
+        // Jumperly patch J39: the LP UART (`Serial2`) is a port with nothing connected, so its driver's
+        // waits end (`esp32c6::periph::LpUart`); the first use gets the `lp-uart` note.
+        self.bus.periph.lp_uart.unconnected = true;
     }
 
     fn set_pin_watch(&mut self, mask: u64) -> bool {
