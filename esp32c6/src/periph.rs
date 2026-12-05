@@ -347,6 +347,37 @@ impl Device for LpUart {
     fn irq_sources(&self) -> u64 { (self.unconnected && self.int_st() != 0) as u64 }
 }
 
+/// Jumperly patch J40: the Bluetooth controller's AES block at 0x600A_9400, below MODEM_SYSCON
+/// (DR_REG_MODEM_SYSCON_BASE 0x600A9800, IDF v5.5.5 soc/esp32c6/include/modem/reg_base.h:8); the
+/// IDF headers do not describe it. In the `c6-ble-server` image three controller functions store into
+/// +0x00..+0xff: `r_ble_phy_init_registers` (+0x00), `r_ble_phy_ccm_encrypt_block` (+0x28..+0x60,
+/// +0xb8; link encryption) and `r_ble_hw_encrypt_block` (esp32c6-libs/3.3.12 lib/libble_app.a,
+/// ble_hw.c.o), the only one that waits on it (the other two load only +0x00, to change bits of it):
+/// the controller's link-layer task calls it to make a resolvable private address when the NimBLE
+/// host adds its resolving-list entry (`r_ble_ll_resolv_list_add` -> `r_ble_ll_resolv_gen_priv_addr`,
+/// the return addresses on the stack of the `c6-ble-server` assert).
+/// The function (at 0x408059fe in that fixture) writes the key to +0x10..+0x1c, 1 to +0x08, bits 0-1
+/// into +0xb8, the source and destination pointers to +0x20 / +0x24, the length 16 to +0x0c and 1 to
+/// +0x04 (its +0x38..+0xc4), then polls +0xc4 up to 0x100_0000 times for a nonzero value (+0xc8..+0xda)
+/// and, failing, calls `r_ll_assert` with line 443 (+0x100): "BLE assert: line 443 in function
+/// r_ble_hw_encrypt_block", then `osi_assert_wrapper` aborts and the chip restarts, every half second.
+///
+/// The controller runs only when the host did not give the image's symbols to the native transport
+/// (`crate::ble::Ble` replaces `esp_bt_controller_init`). Upstream maps no device here: the block is
+/// register RAM, and with `done_at_once` off it stays exactly that. On (Jumperly mode) +0xc4 reads 1, so
+/// each encryption ends at once and the controller's start returns; no cipher text is made (the
+/// destination keeps what it held) and no radio is modelled, so the sketch runs on with nothing sent or
+/// received.
+pub struct BleAes { ram: RegRam, pub done_at_once: bool }
+impl Default for BleAes { fn default() -> Self { Self::new() } }
+impl BleAes {
+    pub fn new() -> Self { BleAes { ram: RegRam::new(), done_at_once: false } }
+}
+impl Device for BleAes {
+    fn read(&mut self, off: u32) -> u32 { if self.done_at_once && off == 0xc4 { 1 } else { self.ram.read(off) } }
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect { self.ram.write(off, v); WriteEffect::NONE }
+}
+
 /// ASSIST_DEBUG: the ROM enables PC recording at boot and, after a reset, prints the last
 /// recorded PC as `Saved PC` — the instruction after the store that requested the reset.
 pub struct AssistDebug { pub saved_pc: u32, ram: RegRam }
@@ -459,6 +490,9 @@ pub struct Peripherals {
     /// Jumperly patch J39: `Serial2`, register RAM unless Jumperly mode makes it a port with nothing
     /// connected (`LpUart`).
     pub lp_uart: LpUart,
+    /// Jumperly patch J40: the Bluetooth controller's AES block, register RAM unless Jumperly mode makes
+    /// it end each encryption at once (`BleAes`).
+    pub ble_aes: BleAes,
     pub assist_debug: AssistDebug,
     pub rng: Rng,
     /// the CPU-subsystem window behind the PLIC: user-level PLIC and the CLINT, unmodelled
@@ -514,6 +548,7 @@ device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::
     0xa0 "MODEM_BB" (modem_bb) => [];
     0xa3 "IEEE802154" (radio) => [src::ZB_MAC];
     0xa4 "WIFI_MAC" (wifi_mac) => [src::WIFI_MAC];
+    0xa9 "BLE_AES" (ble_aes) delta -0x400 @ 0x400..=0x4ff => [];   // Jumperly patch J40
     0xaf "I2C_ANA_MST" (ana_mst) delta -0x800 @ 0x800..=0xfff => [];
     // the LP address space: PMU at 0xb0000 is generic; the four LP blocks below are one device
     0xb0 "LP_CLKRST" (lpsys) delta -0x400 @ 0x400..=0x7ff => [];
@@ -572,7 +607,7 @@ impl Peripherals {
             spi1: SpiMemC6({ let mut s = SpiMem::new(true); s.has_psram = false; s }),   // no PSRAM on the C6
             sha: Sha::new(), aes: Aes::new(), rsa: Rsa::new(),
             rmt: RmtC6::new(CPU_HZ), gdma: GdmaC6::new(esp_periph::gdma::AhbLayout::C6, 0x4080_0000), spi2: GpSpi::new(), radio: Ieee802154::new(), modem_bb: ModemBb::new(), wifi_mac: WifiMac::new(),
-            intmtx: IntMatrix::new(), intc: Intc::new(), cache: Cache::new(), lpsys: LpSys::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), lp_uart: LpUart::new(), assist_debug: AssistDebug::new(),
+            intmtx: IntMatrix::new(), intc: Intc::new(), cache: Cache::new(), lpsys: LpSys::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), lp_uart: LpUart::new(), ble_aes: BleAes::new(), assist_debug: AssistDebug::new(),
             rng: Rng::new(), cpu_sub: RegRam::new(),
             misc: Misc::new(), spi_exec: false, clock: Self::new_clock(),
             optional: Box::new(OptionalPeripherals { i2s0: esp_periph::I2s::new(CPU_HZ), ecc: Default::default(), parlio: crate::parlio::Parlio::new(), sdio: Default::default() }), work_pending: false,

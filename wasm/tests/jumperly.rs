@@ -1164,6 +1164,10 @@ fn i2s_host_is_refused_on_the_c3_and_bad_ports_need_nothing() {
     unsafe { esp32sim_delete(c3) };
 }
 
+/// The console port a BLE fixture's `Serial` prints on: USB-Serial/JTAG (3) on the XIAO ESP32C6,
+/// whose builds have CDC on boot (Jumperly patch J40); UART0 on the other boards.
+fn ble_console(chip: &str) -> u32 { if chip == "c6" { 3 } else { 0 } }
+
 /// The virtual BLE controller's log lines since the last call.
 fn ble_log(e: &mut Emu) -> Vec<String> {
     let mut out = Vec::new();
@@ -1178,7 +1182,12 @@ fn ble_command(e: &mut Emu, cmd: &str) -> u32 { unsafe { esp32sim_ble_virtual_co
 /// The ble-server fixture as a phone would use it: advertising, connect, discover, read, write,
 /// subscribe, notifications; the log of the virtual peer comes to the host, not to stderr.
 fn ble_server_through_the_virtual_peer(chip: &str, mhz: u64) {
-    let elf_name = match chip { "c3" => "fixtures/bin/c3-ble-server.elf", "esp32" => "fixtures/bin/esp32-ble-server.elf", _ => "fixtures/bin/ble-server.elf" };
+    let elf_name = match chip {
+        "c3" => "fixtures/bin/c3-ble-server.elf",
+        "c6" => "fixtures/bin/c6-ble-server.elf",
+        "esp32" => "fixtures/bin/esp32-ble-server.elf",
+        _ => "fixtures/bin/ble-server.elf",
+    };
     let elf = read(elf_name);
     // The classic's BLE library is Bluedroid, which numbers the GATT table differently from the
     // NimBLE host of the S3/C3 core: (characteristic declaration, value, CCCD).
@@ -1189,6 +1198,7 @@ fn ble_server_through_the_virtual_peer(chip: &str, mhz: u64) {
     };
     let mut e = match chip {
         "c3" => Emu::boot_c3_with("c3-ble-server", enable),
+        "c6" => Emu::boot_c6_with("c6-ble-server", enable),
         "esp32" => Emu::boot_esp32_with("esp32-ble-server", enable),
         _ => Emu::boot_with("ble-server", enable),
     };
@@ -1198,7 +1208,7 @@ fn ble_server_through_the_virtual_peer(chip: &str, mhz: u64) {
         while e.cycles() < end {
             let left = (end - e.cycles()).min(u32::MAX as u64) as u32;
             assert_eq!(e.run(left), 0);
-            text += &e.uart(0);
+            text += &e.uart(ble_console(chip));
         }
         text
     };
@@ -1233,6 +1243,10 @@ fn ble_server_on_the_s3_through_the_virtual_peer() { ble_server_through_the_virt
 #[test]
 fn ble_server_on_the_c3_through_the_virtual_peer() { ble_server_through_the_virtual_peer("c3", C3_MHZ); }
 
+/// The ble-server service 4fafc201-1fb5-459e-8fcc-c5c9c331914b, least significant byte first, as a
+/// 128-bit UUID is in advertising data.
+const SERVER_SERVICE_LE: [u8; 16] = [0x4b, 0x91, 0x31, 0xc3, 0xc9, 0xc5, 0xcc, 0x8f, 0x9e, 0x45, 0xb5, 0x1f, 0x01, 0xc2, 0xaf, 0x4f];
+
 /// One device of `esp32sim_ble_nearby`'s list (a `--ble-nearby` spec): its address least significant
 /// byte first, as the controller has it.
 fn nearby(addr_le: [u8; 6], random: bool, rssi: i8, adv: &[u8], rsp: &[u8]) -> String {
@@ -1246,9 +1260,13 @@ fn set_nearby(e: &Emu, specs: &str) -> u32 { unsafe { esp32sim_ble_nearby(e.0, s
 /// A scanning sketch hears the devices around the user (and the virtual `esp32sim`), with their
 /// names (also from a scan response), services and signal; a new list reaches a running scan.
 fn ble_scan_hears_the_devices_around(chip: &str, mhz: u64) {
-    let elf = read(if chip == "c3" { "fixtures/bin/c3-ble-scan.elf" } else { "fixtures/bin/ble-scan.elf" });
+    let elf = read(match chip { "c3" => "fixtures/bin/c3-ble-scan.elf", "c6" => "fixtures/bin/c6-ble-scan.elf", _ => "fixtures/bin/ble-scan.elf" });
     let enable = |e: *mut esp32sim_wasm::Emu| assert_eq!(unsafe { esp32sim_ble_virtual(e, elf.as_ptr(), elf.len()) }, 0);
-    let mut e = if chip == "c3" { Emu::boot_c3_with("c3-ble-scan", enable) } else { Emu::boot_with("ble-scan", enable) };
+    let mut e = match chip {
+        "c3" => Emu::boot_c3_with("c3-ble-scan", enable),
+        "c6" => Emu::boot_c6_with("c6-ble-scan", enable),
+        _ => Emu::boot_with("ble-scan", enable),
+    };
     // Heart rate: flags, the 0x180d service, a complete name; Tag: its name only in the scan response.
     let hr = nearby([0x55, 0x44, 0x33, 0x22, 0x11, 0xc2], true, -60, &[[2, 1, 6, 3, 3, 0x0d, 0x18, 10, 9].as_slice(), b"HeartRate"].concat(), b"");
     let tag = nearby([0x66, 0x55, 0x44, 0x33, 0x22, 0xd1], true, -80, &[2, 1, 6], &[[4u8, 9].as_slice(), b"Tag"].concat());
@@ -1261,7 +1279,7 @@ fn ble_scan_hears_the_devices_around(chip: &str, mhz: u64) {
         while e.cycles() < end {
             let left = (end - e.cycles()).min(u32::MAX as u64) as u32;
             assert_eq!(e.run(left), 0);
-            text += &e.uart(0);
+            text += &e.uart(ble_console(chip));
         }
         text
     };
@@ -1305,15 +1323,20 @@ fn two_boards_talk_ble(server_chip: &str, client_chip: &str) {
     let addr_server = [0x01, 0x00, 0x00, 0x28, 0x6f, 0x24];
     let addr_client = [0x02, 0x00, 0x00, 0x28, 0x6f, 0x24];
     let boot = |chip: &str, app: &str, addr: [u8; 6]| {
-        let name = if chip == "c3" { format!("c3-{app}") } else { app.to_string() };
+        let name = if chip == "c3" || chip == "c6" { format!("{chip}-{app}") } else { app.to_string() };
         let elf = read(&format!("fixtures/bin/{name}.elf"));
         let setup = |e: *mut esp32sim_wasm::Emu| unsafe {
             assert_eq!(esp32sim_ble_virtual(e, elf.as_ptr(), elf.len()), 0);
             assert_eq!(esp32sim_ble_air(e, addr.as_ptr()), 0);
         };
-        if chip == "c3" { Emu::boot_c3_with(&name, setup) } else { Emu::boot_with(&name, setup) }
+        match chip {
+            "c3" => Emu::boot_c3_with(&name, setup),
+            "c6" => Emu::boot_c6_with(&name, setup),
+            _ => Emu::boot_with(&name, setup),
+        }
     };
-    let mhz = |chip: &str| if chip == "c3" { C3_MHZ } else { MHZ };
+    let mhz = |chip: &str| match chip { "c3" => C3_MHZ, "c6" => C6_MHZ, _ => MHZ };
+    let consoles = [ble_console(server_chip), ble_console(client_chip)];
     let mut boards = [boot(server_chip, "ble-server", addr_server), boot(client_chip, "ble-client", addr_client)];
     let (mhzs, addrs) = ([mhz(server_chip), mhz(client_chip)], [addr_server, addr_client]);
     let mut texts = [String::new(), String::new()];
@@ -1326,7 +1349,7 @@ fn two_boards_talk_ble(server_chip: &str, client_chip: &str) {
                 let left = (end - boards[i].cycles()) as u32;
                 assert_eq!(boards[i].run(left), 0);
             }
-            texts[i] += &boards[i].uart(0);
+            texts[i] += &boards[i].uart(consoles[i]);
             for f in air_take(&mut boards[i]) {
                 let other = 1 - i;
                 match f[0] {
@@ -1376,27 +1399,31 @@ fn two_s3_boards_talk_ble() { two_boards_talk_ble("s3", "s3"); }
 fn an_s3_server_and_a_c3_client_talk_ble() { two_boards_talk_ble("s3", "c3"); }
 
 #[test]
-fn a_sketch_asks_the_host_for_a_device_around() {
+fn a_sketch_asks_the_host_for_a_device_around() { sketch_asks_the_host_for_a_device_around("s3", MHZ); }
+
+fn sketch_asks_the_host_for_a_device_around(chip: &str, mhz: u64) {
     // J27: a device around the user (a random address, the page found it) is the host's to connect.
-    let elf = read("fixtures/bin/ble-client.elf");
-    let mut e = Emu::boot_with("ble-client", |e| unsafe {
+    let name = if chip == "c6" { "c6-ble-client" } else { "ble-client" };
+    let elf = read(&format!("fixtures/bin/{name}.elf"));
+    let setup = |e: *mut esp32sim_wasm::Emu| unsafe {
         assert_eq!(esp32sim_ble_virtual(e, elf.as_ptr(), elf.len()), 0);
         assert_eq!(esp32sim_ble_air(e, [0x02, 0x00, 0x00, 0x28, 0x6f, 0x24].as_ptr()), 0);
-    });
+    };
+    let mut e = if chip == "c6" { Emu::boot_c6_with(name, setup) } else { Emu::boot_with(name, setup) };
     let device = [0x55, 0x44, 0x33, 0x22, 0x11, 0xc2];
     // Flags, then the ble-server service (128-bit, least significant byte first).
     let mut adv = vec![2, 1, 6, 17, 7];
-    adv.extend_from_slice(&[0x4b, 0x91, 0x31, 0xc3, 0xc9, 0xc5, 0xcc, 0x8f, 0x9e, 0x45, 0xb5, 0x1f, 0x01, 0xc2, 0xaf, 0x4f]);
+    adv.extend_from_slice(&SERVER_SERVICE_LE);
     assert_eq!(set_nearby(&e, &nearby(device, true, -60, &adv, &[])), 0);
     let mut text = String::new();
     let mut asked = false;
     for _ in 0..6000 {
-        let end = e.cycles() + 1000 * MHZ;
+        let end = e.cycles() + 1000 * mhz;
         while e.cycles() < end {
             let left = (end - e.cycles()) as u32;
             assert_eq!(e.run(left), 0);
         }
-        text += &e.uart(0);
+        text += &e.uart(ble_console(chip));
         for f in air_take(&mut e) {
             if f[0] == 3 {
                 assert_eq!(&f[1..7], &device);
@@ -2681,11 +2708,12 @@ fn c6_floating_input_reads_low() {
 const C6_SLEEP_NOTE: &str = "[emu] sleep: ESP32-C6 sleep is not modelled: the sketch stops in esp_light_sleep_start() / esp_deep_sleep_start()";
 const C6_TWAI_NOTE: &str = "[emu] twai: the ESP32-C6 TWAI controller is not modelled: no frame is sent or received";
 
-/// A host log line of any of the notes (Jumperly patch J39: the LP UART's too). A sketch that neither
-/// sleeps, touches TWAI nor uses `Serial2` must not get one: a false warning is a bug the user sees
+/// A host log line of any of the notes (Jumperly patch J39: the LP UART's too; J40: the Bluetooth
+/// controller's). A sketch that neither sleeps, touches TWAI, uses `Serial2` nor starts the image's
+/// own Bluetooth controller must not get one: a false warning is a bug the user sees
 /// (Wi-Fi power management, a peripheral's driver writing near the PMU or the TWAI blocks, the boot's
 /// write of LP_UART_CLK_CONF).
-fn is_c6_note(line: &str) -> bool { ["[emu] sleep", "[emu] twai", "[emu] lp-uart"].iter().any(|p| line.starts_with(p)) }
+fn is_c6_note(line: &str) -> bool { ["[emu] sleep", "[emu] twai", "[emu] lp-uart", "[emu] bluetooth"].iter().any(|p| line.starts_with(p)) }
 
 impl Emu {
     /// `boot_c6_with` outside Jumperly mode (the page's plain ABI): the console goes to the JSON
@@ -3204,5 +3232,197 @@ fn c6_lp_uart_serial2_runs_unconnected() {
         assert!(r.usb.contains("Ready"), "{app}: {}", r.usb);
         let log = take_native_log();
         assert!(!log.iter().any(|l| is_c6_note(l)), "{app}: no false note: {log:?}");
+    }
+}
+
+// ------------------------------------------------------------------ Jumperly patch J40: BLE on the C6
+
+/// `c6-ble-server` as a phone would use it, through the host's central (the virtual peer's
+/// commands): advertising, connect, discover, read, write, subscribe, notifications, the same lines
+/// and GATT handles as the S3 and C3 builds (NimBLE on all three).
+#[test]
+fn c6_ble_server_through_the_virtual_peer() { ble_server_through_the_virtual_peer("c6", C6_MHZ); }
+
+/// `c6-ble-scan` hears the devices around the user and the virtual `esp32sim`, as the C3 build.
+#[test]
+fn c6_ble_scan_hears_the_devices_around() { ble_scan_hears_the_devices_around("c6", C6_MHZ); }
+
+/// J26 between two C6 boards: `c6-ble-client` finds `c6-ble-server`, connects, reads, subscribes,
+/// writes.
+#[test]
+fn two_c6_boards_talk_ble() { two_boards_talk_ble("c6", "c6"); }
+
+/// J26 between chips, both ways round: a C6 server with a C3 client, an S3 server with a C6 client.
+#[test]
+fn a_c6_server_and_a_c3_client_talk_ble() { two_boards_talk_ble("c6", "c3"); }
+
+#[test]
+fn an_s3_server_and_a_c6_client_talk_ble() { two_boards_talk_ble("s3", "c6"); }
+
+/// J27 on the C6: a device around the user is the host's to connect; the host's failure answer
+/// reaches the sketch as a failed connection.
+#[test]
+fn a_c6_sketch_asks_the_host_for_a_device_around() { sketch_asks_the_host_for_a_device_around("c6", C6_MHZ); }
+
+/// J32 on the C6: a C6 client's connection to a board that does not advertise yet waits. The client
+/// hears the server's advertising from the host's list and asks to connect; the host holds the
+/// request for 3 s (no answer, so NimBLE's 30 s `ble_gap_connect` duration, BLEClient.cpp:122, is
+/// still running): nothing is connected, failed or cancelled. Then the server board starts, and when
+/// it advertises the host connects the two: the client reads, subscribes and writes as in
+/// `two_boards_talk_ble`. With the ELF the image's own controller never starts: no Bluetooth note.
+#[test]
+fn a_c6_clients_connection_waits_for_the_server_to_advertise() {
+    take_native_log();
+    let addr_server = [0x01, 0x00, 0x00, 0x28, 0x6f, 0x24];
+    let addr_client = [0x02, 0x00, 0x00, 0x28, 0x6f, 0x24];
+    let boot = |app: &str, addr: [u8; 6]| {
+        let elf = read(&format!("fixtures/bin/{app}.elf"));
+        Emu::boot_c6_with(app, |e| unsafe {
+            assert_eq!(esp32sim_ble_virtual(e, elf.as_ptr(), elf.len()), 0);
+            assert_eq!(esp32sim_ble_air(e, addr.as_ptr()), 0);
+        })
+    };
+    let step = |e: &mut Emu| {
+        let end = e.cycles() + 1000 * C6_MHZ;
+        while e.cycles() < end {
+            let left = (end - e.cycles()) as u32;
+            assert_eq!(e.run(left), 0);
+        }
+        (e.uart(3), air_take(e))
+    };
+    let mut client = boot("c6-ble-client", addr_client);
+    let mut adv = vec![2, 1, 6, 17, 7];
+    adv.extend_from_slice(&SERVER_SERVICE_LE);
+    assert_eq!(set_nearby(&client, &nearby(addr_server, false, -50, &adv, &[])), 0);
+    let (mut text, mut asked_at) = (String::new(), None);
+    for ms in 0..8000 {
+        let (t, frames) = step(&mut client);
+        text += &t;
+        for f in frames {
+            assert_ne!(f[0], 8, "the request is not cancelled: {text}");
+            if f[0] == 3 {
+                assert_eq!(&f[1..7], &addr_server);
+                asked_at.get_or_insert(ms);
+            }
+        }
+        if asked_at.is_some_and(|at| ms >= at + 3000) { break; }
+    }
+    assert!(asked_at.is_some(), "{text}");
+    assert!(text.contains("client: found 24:6f:28:00:00:01"), "{text}");
+    assert!(!text.contains("client: connected") && !text.contains("client: connect failed"), "the request waits: {text}");
+
+    let mut boards = [boot("c6-ble-server", addr_server), client];
+    let addrs = [addr_server, addr_client];
+    let mut texts = [String::new(), text];
+    let mut linked = false;
+    for _ in 0..9000 {
+        for i in 0..2 {
+            let (t, frames) = step(&mut boards[i]);
+            texts[i] += &t;
+            for f in frames {
+                match f[0] {
+                    1 if i == 0 && !linked => {
+                        linked = true;
+                        air_put(&mut boards[0], &[&[4u8][..], &addrs[1], &[0]].concat());
+                        air_put(&mut boards[1], &[&[4u8][..], &addrs[0], &[1]].concat());
+                    }
+                    3 => panic!("one request only: {}", texts[1]),
+                    6 | 7 => air_put(&mut boards[1 - i], &f),
+                    8 => panic!("the request is not cancelled: {}", texts[1]),
+                    _ => {}
+                }
+            }
+        }
+        if texts[1].matches("client: notify").count() >= 2 && texts[0].contains("ble: write hello from client") { break; }
+    }
+    let (server, client) = (&texts[0], &texts[1]);
+    assert!(linked, "{server}");
+    assert!(client.contains("client: connected") && !client.contains("client: connect failed"), "{client}");
+    assert!(client.contains("client: read hello") || client.contains("client: read n="), "{client}");
+    assert!(server.contains("ble: connected") && server.contains("ble: write hello from client"), "{server}");
+    assert!(client.matches("client: notify n=").count() >= 2, "{client}");
+    assert!(ble_log(&mut boards[1]).iter().any(|l| l.contains("remote connected guest=central peer=24:6f:28:00:00:01")));
+    let log = take_native_log();
+    assert!(!log.iter().any(|l| is_c6_note(l)), "no false note: {log:?}");
+}
+
+/// J40: the C6's air exports answer as the S3's / C3's: refused before `esp32sim_ble_virtual` (the
+/// reason on the host log), a bad frame refused, nothing taken from a board that sent nothing.
+#[test]
+fn c6_ble_air_needs_the_virtual_controller() {
+    take_native_log();
+    let addr = [0x02, 0x00, 0x00, 0x28, 0x6f, 0x24];
+    let mut e = Emu::boot_c6_with("c6-ble-server", |e| assert_eq!(unsafe { esp32sim_ble_air(e, addr.as_ptr()) }, 1));
+    assert!(take_native_log().iter().any(|l| l == "[emu] ble air: BLE requires --ble and the application ELF"));
+    assert!(air_take(&mut e).is_empty());
+    assert_eq!(unsafe { esp32sim_ble_air_put(e.0, [9u8].as_ptr(), 1) }, 1);
+    assert!(take_native_log().iter().any(|l| l == "[emu] ble air: an unknown air frame"));
+}
+
+/// The host log line of the Bluetooth note (`esp32c6::jumperly::BLE_RADIO_NOTE`), written out once more.
+const C6_BLE_RADIO_NOTE: &str = "[emu] bluetooth: the ESP32-C6 Bluetooth controller has no radio without the application ELF: nothing is sent or received";
+
+/// J40: a BLE sketch whose host gave no ELF (no `esp32sim_ble_virtual`; the product can lose it) runs
+/// the image's own Bluetooth controller. Outside Jumperly mode the C6 then restarts every half second:
+/// the controller's first encryption, for the NimBLE host's resolving-list entry, waits on the
+/// controller's AES block, which upstream has as register RAM, and asserts ("BLE assert: line 443 in
+/// function r_ble_hw_encrypt_block"). In Jumperly mode that block ends each encryption at once
+/// (`esp32c6::periph::BleAes`): no chip reset in 6 s, the host log has the Bluetooth note once, and each
+/// sketch runs on with no radio. `c6-ble-server` prints `ble: advertising` (and nothing connects),
+/// `c6-ble-client` scans for 2 s again and again and prints nothing after `Ready`, `c6-ble-scan` prints
+/// `scan done n=0` after each 2 s scan, 3 s apart. After a host reset of the same emulator (its one
+/// `chip reset` line, a power-on) the server runs the same way without a second note. The S3 and C3 builds do not restart either: their
+/// controller start never returns, so they stay at `Ready`, which is not asserted here.
+#[test]
+fn a_c6_ble_sketch_without_the_elf_runs_on_without_a_radio() {
+    let after_ready = |text: &str| -> Vec<String> {
+        text.replace("\r\n", "\n").lines().skip_while(|l| *l != "Ready").map(String::from).collect()
+    };
+    let resets = |log: &[String]| log.iter().filter(|l| l.starts_with("[emu] chip reset")).count();
+    let notes = |log: &[String]| log.iter().filter(|l| *l == C6_BLE_RADIO_NOTE).count();
+    for (app, lines) in [
+        ("c6-ble-server", &["Ready", "ble: advertising"][..]),
+        ("c6-ble-client", &["Ready"][..]),
+        ("c6-ble-scan", &["Ready", "scan done n=0", "scan done n=0"][..]),
+    ] {
+        take_native_log();
+        let mut e = Emu::boot_c6(app);
+        let text = e.run_c6(6_000_000).usb;
+        let log = take_native_log();
+        assert_eq!(after_ready(&text), lines, "{app}: {text}");
+        assert!(!text.contains("BLE assert") && !text.contains("rst:0xc"), "{app}: {text}");
+        assert_eq!((resets(&log), notes(&log)), (0, 1), "{app}: {log:?}");
+        if app == "c6-ble-server" {
+            assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);
+            let text = e.run_c6(6_000_000).usb;
+            let log = take_native_log();
+            assert_eq!(after_ready(&text), lines, "after a chip reset: {text}");
+            assert_eq!(log, ["[emu] chip reset at t=6.000s: cause 0x1 (POWERON)"], "only the host's reset, no second note");
+        }
+    }
+
+    take_native_log();
+    let mut plain = Emu::boot_c6_plain("c6-ble-server", |_| {});
+    let text = plain.outbox_usb(1_500_000);
+    let log = take_native_log();
+    assert!(text.contains("BLE assert: line 443 in function r_ble_hw_encrypt_block, param: 0x0, 0x0"), "{text}");
+    assert!(text.contains("assert failed: osi_assert_wrapper bt.c:579 (0)") && !text.contains("ble: advertising"), "{text}");
+    assert!(log.iter().any(|l| l.starts_with("[emu] chip reset at t=0.") && l.ends_with(": cause 0xc (RTC_SW_CPU_RESET)")), "{log:?}");
+    assert!(resets(&log) >= 2, "outside Jumperly mode the C6 restarts again and again: {log:?}");
+    assert_eq!(notes(&log), 0, "no note outside Jumperly mode: {log:?}");
+
+    for (chip, app) in [("s3", "ble-server"), ("c3", "c3-ble-server")] {
+        take_native_log();
+        let mut e = if chip == "s3" { Emu::boot_with(app, |_| {}) } else { Emu::boot_c3_with(app, |_| {}) };
+        let mhz = if chip == "s3" { MHZ } else { C3_MHZ };
+        let end = e.cycles() + 3_000_000 * mhz;
+        let mut text = String::new();
+        while e.cycles() < end {
+            let left = (end - e.cycles()).min(u32::MAX as u64) as u32;
+            assert_eq!(e.run(left), 0);
+            text += &e.uart(0);
+        }
+        assert!(text.contains("Ready") && !text.contains("rst:0xc"), "{chip}: {text}");
+        assert_eq!(resets(&take_native_log()), 0, "{chip}: no restart either");
     }
 }

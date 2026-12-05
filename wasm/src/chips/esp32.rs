@@ -161,7 +161,7 @@ impl JumperlyChip for ::esp32::Machine {
         true
     }
 
-    fn ble(&mut self) -> Option<&mut esp_soc::ble::vhci::Ble> { Some(&mut self.bus.ble) }
+    fn ble(&mut self) -> Option<&mut dyn esp_soc::ble::peer::AirPort> { Some(&mut self.bus.ble) }
 
     fn take_dac(&mut self) -> Vec<(u8, u32)> { self.bus.periph.adc.take_dac_changes() }
 

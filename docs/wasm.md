@@ -390,6 +390,14 @@ after the Command Complete, and kind 8 tells the host to forget it. Data and the
 the other board of the link. The log has
 `remote connected guest=<central|peripheral> peer=<address>` and `remote connect failed addr=…`.
 
+Jumperly patch J40: the air takes the ESP32-C6 too, on upstream's native NimBLE transport
+(`esp32c6::ble::Ble`), as well as the VHCI controller of the S3, C3 and classic ESP32.
+`JumperlyChip::ble` returns an `esp_soc::ble::peer::AirPort`, which both transports implement over
+the same peer session and log, with J26's code for the three exports. The frames, J27's devices
+around the user and J32's waiting request are the same on every chip, so boards of different chips
+talk to each other (a C6 server with a C3 client, an S3 server with a C6 client). C6 specifics are
+[below](#esp32-c6-in-the-jumperly-abi).
+
 ### C3 full BLE observation
 
 Call `esp32sim_ble_full(emu)` before boot (0 = enabled, 1 = wrong chip or already
@@ -852,8 +860,27 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   the block stays register RAM and `begin()` waits forever, as before. `Wire1`, the LP I2C next to
   it (0x600B_1800), is still register RAM in either mode: a transaction there ends after the core's
   own 50 ms timeout with error 5 (a board with nothing on the bus answers 2, NACK).
-- Not yet: BLE (`esp32sim_ble_*` refuse: BLE needs another chip), host I2S, octal flash, DAC,
-  touch; the MCPWM is not tapped.
+- BLE (J40) on upstream's native NimBLE transport (`esp32c6::ble::Ble`, which takes the image's
+  controller over once `esp32sim_ble_virtual` has found its symbols): the virtual peer and
+  `esp32sim_ble_nearby` as upstream has them, and the air between boards (`esp32sim_ble_air`,
+  `_air_take`, `_air_put`) as on the S3, C3 and classic ESP32 ([above](#virtual-ble-controller-the-forks-additions)).
+  The XIAO ESP32C6's `Serial` is USB-Serial/JTAG (port 3). The ELF must keep its `.flash.appdesc`
+  section besides the symbols: the transport reads `esp_app_desc.idf_ver` and takes v5.5.x only, so
+  an ELF cut down to its symbol tables is refused (`C6 BLE requires esp_app_desc.idf_ver v5.5.x, got
+  ""` on the host log). Arduino-ESP32 3.3.12 images (ESP-IDF v5.5.5) run since upstream's transport
+  takes their controller pools from `os_mempool_init` and picks them by OS_MEMPOOL_F_LOW_PRIO.
+  Without the ELF (no `esp32sim_ble_virtual`) the image's own controller runs. Its first encryption,
+  for the NimBLE host's resolving-list entry, waits on the controller's AES block at 0x600A_9400,
+  which upstream has as register RAM, so it asserts (`BLE assert: line 443 in function
+  r_ble_hw_encrypt_block`) and the chip restarts every half second. In Jumperly mode that block ends
+  each encryption at once (`esp32c6::periph::BleAes::done_at_once`, kept across a chip reset): the
+  controller's start returns and the sketch runs on with no radio (a server prints its advertising
+  line and nobody connects, a scan finds nothing, a client finds no server), and the first start of
+  an encryption (0x600A_9404 bit 0) gives the host log note `[emu] bluetooth: the ESP32-C6 Bluetooth
+  controller has no radio without the application ELF: nothing is sent or received`, once per
+  emulator as the others. The S3 and C3 do not restart without the ELF either, but their
+  controller's start never returns, so their sketches stay at `Ready`.
+- Not yet: host I2S, octal flash, DAC, touch; the MCPWM is not tapped.
 
 A sketch's `loop()` on the C6 loses 5 ms about every 2 s, and so it does on silicon: on a
 single-core chip (CONFIG_FREERTOS_UNICORE, the C6 and the C3, not the S3) the 3.3.12 core's

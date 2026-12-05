@@ -68,8 +68,9 @@ pub(crate) trait JumperlyChip {
     fn wifi_link(&mut self) -> Option<&mut esp_soc::wifi::StationLink>;
     /// The station's MAC (efuse and machine); false when the chip cannot take one.
     fn set_mac(&mut self, mac: [u8; 6]) -> bool { let _ = mac; false }
-    /// The virtual BLE controller; None for a chip without Bluetooth (J29: the ESP8266).
-    fn ble(&mut self) -> Option<&mut esp_soc::ble::vhci::Ble>;
+    /// The virtual BLE controller's air (J26), whatever its HCI transport (J40: the S3, C3 and classic
+    /// VHCI glue, the C6's native NimBLE transport); None for a chip without Bluetooth (J29: the ESP8266).
+    fn ble(&mut self) -> Option<&mut dyn esp_soc::ble::peer::AirPort>;
     /// Octal SPI flash (J16) when `on`; false when the chip has no octal flash.
     fn flash_octal(&mut self, on: bool) -> bool { let _ = on; false }
     /// The DAC output changes since the last call: (GPIO, mV) for an enabled output, (GPIO,
@@ -260,8 +261,9 @@ mod tests {
     /// Jumperly patch J37: the ESP32-C6 has the host ABI: GPIO0..30 (SOC_GPIO_PIN_COUNT 31, ESP-IDF
     /// 5.5 soc/esp32c6/include/soc/soc_caps.h:191), two HP UARTs (SOC_UART_HP_NUM 2, :511) and
     /// USB-Serial/JTAG as on the C3, the 160 MHz clock; since part 2 the station link, the MAC and
-    /// the temperature sensor (which `chips_report_their_shape...` checks with the others). BLE keeps
-    /// the default (a later task); no notes outside Jumperly mode.
+    /// the temperature sensor (which `chips_report_their_shape...` checks with the others); since
+    /// J40 the BLE air, refused until `--ble` found the controller symbols; no notes outside Jumperly
+    /// mode.
     #[test]
     fn c6_has_host_abi() {
         let c6 = new("esp32c6");
@@ -276,7 +278,8 @@ mod tests {
         assert_eq!(c.uart_in(2, b"x"), None, "the C6 has two HP UARTs");
         assert_eq!(c.gpio_in_pin(9999), 255);
         assert!(c.wifi_link().is_some(), "the station link");
-        assert!(c.ble().is_none(), "BLE on the C6 is a later task");
+        let air = c.ble().expect("J40: the C6 has the BLE air");
+        assert_eq!(air.enable_air([2, 0, 0, 0, 0, 1]).unwrap_err(), "BLE requires --ble and the application ELF");
         assert!(c.set_mac([2, 0, 0, 0, 0, 1]), "eFuse BLK1 MAC_0 / MAC_1");
         assert!(c.take_notes().is_empty(), "no notes outside Jumperly mode");
         assert!(!c.bus_pending() && c.bus_service() == 0, "nothing waits for the host");

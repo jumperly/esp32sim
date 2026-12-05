@@ -135,6 +135,7 @@ impl esp_soc::SocBus for SocBus {
         p.adc.chip_temp = old.adc.chip_temp;     // Jumperly patch J37 (J30): the die does not cool down with a reset
         p.ana_mst.rf_pll_done = old.ana_mst.rf_pll_done;   // Jumperly patch J38: Jumperly mode survives a reset
         p.lp_uart.unconnected = old.lp_uart.unconnected;   // Jumperly patch J39: so does the unconnected LP UART
+        p.ble_aes.done_at_once = old.ble_aes.done_at_once; // Jumperly patch J40: and the BLE AES block's
         if let Some(tap) = &mut self.pwm_tap { if tap.reset(self.cycles) { self.slice_yield = true; } }   // Jumperly patch J37
         p.i2c.defer = self.i2c_host;             // Jumperly patch J37 (J6): the bridge survives a chip reset
         p.optional.sdio.stats = old.optional.sdio.stats;   // counts for the whole run

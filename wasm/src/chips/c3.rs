@@ -122,7 +122,7 @@ impl JumperlyChip for esp32c3::Machine {
         true
     }
 
-    fn ble(&mut self) -> Option<&mut esp_soc::ble::vhci::Ble> { Some(&mut self.bus.ble) }
+    fn ble(&mut self) -> Option<&mut dyn esp_soc::ble::peer::AirPort> { Some(&mut self.bus.ble) }
 
     /// Jumperly patch J30: APB_SARADC_APB_TSENS_CTRL's TSENS_OUT.
     fn chip_temp_set(&mut self, centi: i32) -> bool { self.bus.periph.adc.chip_temp.set(centi) }

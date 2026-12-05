@@ -154,7 +154,7 @@ impl JumperlyChip for ::esp8266::Machine {
         true
     }
 
-    fn ble(&mut self) -> Option<&mut esp_soc::ble::vhci::Ble> { None }
+    fn ble(&mut self) -> Option<&mut dyn esp_soc::ble::peer::AirPort> { None }
 
     /// The ROM model's `[emu] rom: ...` lines (an unmodelled ROM entry, a ROM stop) and the
     /// Jumperly notes (Wi-Fi, deep sleep).

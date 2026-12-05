@@ -133,7 +133,7 @@ impl JumperlyChip for esp32s3::Machine {
         true
     }
 
-    fn ble(&mut self) -> Option<&mut esp_soc::ble::vhci::Ble> { Some(&mut self.bus.ble) }
+    fn ble(&mut self) -> Option<&mut dyn esp_soc::ble::peer::AirPort> { Some(&mut self.bus.ble) }
 
     /// Jumperly patch J16: ESP32-S3-WROOM-2's octal flash.
     fn flash_octal(&mut self, on: bool) -> bool {

@@ -172,27 +172,13 @@ impl Ble {
     fn log(&mut self, cycles: u64, hz: u64) {
         for line in self.session.drain_log() { self.lines.note(format!("t={:.6}s {line}", cycles as f64 / hz as f64)); }
     }
+}
 
-    /// Jumperly patch J26: the air between the boards of a project, with this board's address.
-    pub fn enable_air(&mut self, address: [u8; 6]) -> Result<(), String> {
-        if self.hooks.is_empty() { return Err("BLE requires --ble and the application ELF".into()); }
-        self.session.enable_air(address);
-        Ok(())
+/// Jumperly patch J26 / J40: the air between the boards of a project (`AirPort`'s methods).
+impl crate::ble::peer::AirPort for Ble {
+    fn air_parts(&mut self) -> (&mut crate::ble::peer::Session, &mut crate::ble::log::BleLog, bool) {
+        (&mut self.session, &mut self.lines, !self.hooks.is_empty())
     }
-    /// Jumperly patch J26: a frame from another board.
-    pub fn air_in(&mut self, frame: crate::ble::peer::Air, cycles: u64, hz: u64) {
-        self.session.advance_to(cycles);
-        self.session.air_in(frame);
-        self.log(cycles, hz);
-    }
-    /// Jumperly patch J26: the frames this board sent into the air.
-    pub fn take_air(&mut self, cycles: u64, hz: u64) -> Vec<crate::ble::peer::Air> {
-        self.session.advance_to(cycles);
-        let out = self.session.take_air();
-        self.log(cycles, hz);
-        out
-    }
-
 }
 
 pub fn install<B: VhciBus>(bus: &mut B) -> Result<(), String> {

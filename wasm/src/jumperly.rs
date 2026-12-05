@@ -2,7 +2,8 @@
 //! raw console bytes per port, RMT frames, PWM, the ADC and the bus bridges. ESP32-S3, (patch J9)
 //! ESP32-C3 and (patch J28) the classic ESP32, which adds the DAC outputs and the touch pads.
 //! Jumperly patch J37: the ESP32-C6 has the pins, consoles, UARTs, ADC, PWM, reset and slice yield,
-//! the I2C / SPI bridges, RMT frames, the station link and MAC and the temperature sensor; no BLE.
+//! the I2C / SPI bridges, RMT frames, the station link and MAC and the temperature sensor, and
+//! (patch J40) the BLE air between boards.
 //! Variable-size results go to `Emu::buf`, read through `esp32sim_buf_ptr` until the next `*_take`
 //! call. Jumperly patch J28: every export dispatches once (`MachineKind::chip_mut`) to the chip's
 //! `JumperlyChip` (`chip.rs`, `chips/*.rs`); what differs between chips lives there.
@@ -14,7 +15,7 @@ pub use crate::chip::set_native_bus_host;
 pub(crate) const USB_PORT: u32 = 3;
 
 /// Why a BLE export refuses: the chip has no virtual controller (J28), or no Bluetooth (J29).
-fn no_ble() -> String { "BLE needs an ESP32-S3, ESP32-C3 or ESP32".into() }
+fn no_ble() -> String { "BLE needs an ESP32-S3, ESP32-C3, ESP32-C6 or ESP32".into() }
 
 /// Switch an emulator to Jumperly mode before boot: no JSON outbox, raw console bytes, every pin
 /// watched, RMT frames and PWM changes recorded, the linear ADC. ESP32-S3, ESP32-C3, (J28) the

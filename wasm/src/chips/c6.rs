@@ -3,8 +3,10 @@
 //! (the C3's J9 / J19 / J21 / J5 / J4 / J8 / J1-J2). Part 2: the I2C0 and SPI2 host bridges (J6 /
 //! J7), RMT frames (J2), the Wi-Fi station link with the LAN and the MAC (J11 / J13 / J14), the
 //! temperature sensor (J30) and the host log notes for sleep and TWAI. J39: the LP UART (`Serial2`)
-//! as a port with nothing connected, and its note. Not yet: BLE (None), host I2S, octal flash (the
-//! trait's defaults); the MCPWM is not tapped.
+//! as a port with nothing connected, and its note. J40: the BLE air between boards (J26) on the
+//! native NimBLE transport; without the ELF the controller's AES block ends each encryption at once,
+//! with the `bluetooth` note. Not yet: host I2S, octal flash (the trait's defaults); the MCPWM is not
+//! tapped.
 //!
 //! Register facts: ESP-IDF 5.5.5 as the Arduino-ESP32 3.3.12 core ships it
 //! (`tools/esp32c6-libs/3.3.12/include/soc/esp32c6/`).
@@ -55,6 +57,10 @@ impl JumperlyChip for esp32c6::Machine {
         // Jumperly patch J39: the LP UART (`Serial2`) is a port with nothing connected, so its driver's
         // waits end (`esp32c6::periph::LpUart`); the first use gets the `lp-uart` note.
         self.bus.periph.lp_uart.unconnected = true;
+        // Jumperly patch J40: without the ELF symbols the image's own Bluetooth controller runs, and its
+        // AES block ends each encryption at once (`esp32c6::periph::BleAes`): the controller's start
+        // returns instead of asserting and restarting the chip; the first one gets the `bluetooth` note.
+        self.bus.periph.ble_aes.done_at_once = true;
     }
 
     fn set_pin_watch(&mut self, mask: u64) -> bool {
@@ -165,8 +171,8 @@ impl JumperlyChip for esp32c6::Machine {
         true
     }
 
-    /// BLE on the C6 is a later task.
-    fn ble(&mut self) -> Option<&mut esp_soc::ble::vhci::Ble> { None }
+    /// Jumperly patch J40: the native NimBLE transport's air (`esp32c6::jumperly`'s `AirPort`).
+    fn ble(&mut self) -> Option<&mut dyn esp_soc::ble::peer::AirPort> { Some(&mut self.bus.ble) }
 
     /// J30: TSENS_OUT of APB_SARADC_APB_TSENS_CTRL_REG (register/soc/apb_saradc_reg.h:733-743), its
     /// range from the analog register before each read (`esp32c6::periph`'s `tsens_range`).

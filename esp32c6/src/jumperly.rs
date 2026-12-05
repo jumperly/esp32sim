@@ -105,6 +105,10 @@ pub const TWAI_NOTE: &str = "[emu] twai: the ESP32-C6 TWAI controller is not mod
 /// Jumperly patch J39: the host log line when the guest first uses the LP UART, Arduino's `Serial2` on
 /// the C6, which Jumperly mode has only as a port with nothing connected (`periph::LpUart`).
 pub const LP_UART_NOTE: &str = "[emu] lp-uart: the ESP32-C6 LP UART (Serial2) is not modelled: nothing is sent or received";
+/// Jumperly patch J40: the host log line when the image's own Bluetooth controller starts, which it
+/// does only when the host gave the native transport no ELF symbols (`esp32sim_ble_virtual`). Jumperly
+/// mode lets its start finish (`periph::BleAes`), but it has no radio.
+pub const BLE_RADIO_NOTE: &str = "[emu] bluetooth: the ESP32-C6 Bluetooth controller has no radio without the application ELF: nothing is sent or received";
 
 /// PMU_SLP_WAKEUP_CNTL0_REG, DR_REG_PMU_BASE 0x600B0000 + 0x120, with PMU_SLEEP_REQ at bit 31
 /// (register/soc/pmu_reg.h:2257-2264; register/soc/reg_base.h:61).
@@ -127,13 +131,28 @@ const TWAI1_BLOCK: u32 = 0x6000D;
 /// configuration of the port with this sync (`uart_ll_update`, uart_ll.h:102-106), `Serial2.begin()`
 /// within its first few register writes (after INT_ENA, INT_CLR and TOUT_CONF).
 const LP_UART_REG_UPDATE: u32 = 0x600B_1498;
+/// The start register (+0x04, bit 0) of the Bluetooth controller's AES block (`periph::BleAes`), which
+/// `r_ble_hw_encrypt_block` writes for each block it encrypts. Jumperly patch J40 notes the controller
+/// there: no other function of the `c6-ble-server` image stores to that register, and the first
+/// encryption comes with the NimBLE host's start, before any advertising, scan or connection
+/// (`r_ble_ll_resolv_list_add`).
+const BLE_AES_START: u32 = 0x600A_9404;
+
+/// Jumperly patch J40: J26's air between the boards of a project on the C6's native NimBLE
+/// transport, as on the S3 / C3 / classic VHCI controller: the same session and log, enabled when
+/// `--ble` (`esp32sim_ble_virtual`) found the image's controller symbols.
+impl esp_soc::ble::peer::AirPort for crate::ble::Ble {
+    fn air_parts(&mut self) -> (&mut esp_soc::ble::peer::Session, &mut esp_soc::ble::log::BleLog, bool) {
+        (&mut self.session, &mut self.lines, !self.hooks.is_empty())
+    }
+}
 
 /// Jumperly patch J37: the emulator notes of one run, for the host log (`take`): what the guest
 /// started that the model lacks, each note at most once, also across chip resets (the bus keeps
 /// this, not the peripherals). They only watch the guest's register writes; what the guest reads
 /// and does is upstream's.
 #[derive(Default)]
-pub struct Notes { sleep: bool, twai: bool, lp_uart: bool, lines: Vec<&'static str> }
+pub struct Notes { sleep: bool, twai: bool, lp_uart: bool, ble_radio: bool, lines: Vec<&'static str> }
 
 impl Notes {
     /// The guest wrote `v` (the whole word) to the register at `addr`.
@@ -150,6 +169,10 @@ impl Notes {
         if addr == LP_UART_REG_UPDATE && v & 1 != 0 && !self.lp_uart {   // Jumperly patch J39
             self.lp_uart = true;
             self.lines.push(LP_UART_NOTE);
+        }
+        if addr == BLE_AES_START && v & 1 != 0 && !self.ble_radio {   // Jumperly patch J40
+            self.ble_radio = true;
+            self.lines.push(BLE_RADIO_NOTE);
         }
     }
 
@@ -385,6 +408,65 @@ mod tests {
         n.check(0x600B_1498, 1);
         assert_eq!(n.take(), vec![LP_UART_NOTE.to_string()]);
         n.check(0x600B_1498, 1);
+        assert!(n.take().is_empty(), "once a run");
+    }
+
+    /// Jumperly patch J40: the BLE AES block (0x600A_9400..0x600A_94FF) is upstream's register RAM while
+    /// `done_at_once` is off: the done register (+0xc4) reads 0 after a start (+0x04 = 1) and reads back
+    /// its own last write. On: it reads 1, before and after a start, whatever was written there; the
+    /// other registers (key +0x10, length +0x0c, +0xb8) read back. MODEM_SYSCON above (0x600A_9800) and
+    /// the rest of the block below (0x600A_93FC) stay register RAM either way.
+    #[test]
+    fn ble_aes_is_register_ram_until_done_at_once() {
+        const BLE_AES: u32 = 0x600A_9400;
+        for on in [false, true] {
+            let mut p = periph();
+            assert!(!p.ble_aes.done_at_once, "off by default: upstream's model");
+            p.ble_aes.done_at_once = on;
+            assert_eq!(p.read32(BLE_AES + 0xc4), on as u32, "on {on}: before a start");
+            for (off, v) in [(0x10, 0x0302_0100), (0x0c, 16), (0xb8, 3), (0x04, 1)] { p.write32(BLE_AES + off, v); }
+            assert_eq!(p.read32(BLE_AES + 0xc4), on as u32, "on {on}: after a start");
+            for (off, v) in [(0x10, 0x0302_0100), (0x0c, 16), (0xb8, 3), (0x04, 1)] {
+                assert_eq!(p.read32(BLE_AES + off), v, "on {on}: +{off:#x} reads back");
+            }
+            p.write32(BLE_AES + 0xc4, 0x5a);
+            assert_eq!(p.read32(BLE_AES + 0xc4), if on { 1 } else { 0x5a }, "on {on}: a write to the done register");
+            for addr in [0x600A_9800, 0x600A_93FC, 0x600A_9500] {
+                p.write32(addr, 0x1234);
+                assert_eq!(p.read32(addr), 0x1234, "on {on}: {addr:#x} stays register RAM");
+            }
+        }
+    }
+
+    /// Jumperly patch J40: the bus carries `done_at_once` across a chip reset (`SocBus::reboot`), as it
+    /// does J39's switch; the registers start again from reset.
+    #[test]
+    fn ble_aes_done_at_once_survives_a_chip_reset() {
+        for on in [false, true] {
+            let mut bus = crate::bus::SocBus::new(1024, [0; 6]);
+            bus.periph.ble_aes.done_at_once = on;
+            bus.periph.write32(0x600A_940C, 16);
+            esp_soc::SocBus::reboot(&mut bus, [0; 6]);
+            assert_eq!(bus.periph.ble_aes.done_at_once, on);
+            assert_eq!(bus.periph.read32(0x600A_940C), 0, "the length register from reset");
+        }
+    }
+
+    /// Jumperly patch J40: the Bluetooth note at the first write of the BLE AES start register
+    /// (0x600A_9404) with bit 0, once a run. Not at that register written 0, not at the block's other
+    /// registers `r_ble_hw_encrypt_block` writes first (key +0x10, +0x08, +0xb8, length +0x0c), not at
+    /// `r_ble_phy_init_registers`'s +0x00, not at MODEM_SYSCON's +0x04 (0x600A_9804).
+    #[test]
+    fn the_bluetooth_note_comes_once_from_the_aes_start() {
+        let mut n = Notes::default();
+        n.check(0x600A_9404, 0);
+        n.check(0x600A_9404, 0xffff_fffe);
+        for addr in [0x600A_9410, 0x600A_9408, 0x600A_94B8, 0x600A_940C, 0x600A_9400, 0x600A_9804] { n.check(addr, 1); }
+        assert!(n.take().is_empty());
+        n.check(0x600A_9404, 1);
+        n.check(0x600A_9404, 1);
+        assert_eq!(n.take(), vec![BLE_RADIO_NOTE.to_string()]);
+        n.check(0x600A_9404, 1);
         assert!(n.take().is_empty(), "once a run");
     }
 

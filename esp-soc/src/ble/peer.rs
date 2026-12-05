@@ -98,6 +98,41 @@ impl Air {
     }
 }
 
+/// Jumperly patch J40: J26's air on a virtual controller, whatever carries its HCI packets (the
+/// S3, C3 and classic VHCI glue, `vhci::Ble`; the C6's native NimBLE transport). The host's air
+/// exports take any of them through this.
+pub trait AirPort {
+    /// The controller's session, its `[ble]` lines, and whether `--ble` enabled it (the
+    /// application ELF had its symbols).
+    fn air_parts(&mut self) -> (&mut Session, &mut super::log::BleLog, bool);
+    /// J26: this board's public address, and the air on.
+    fn enable_air(&mut self, address: [u8; 6]) -> Result<(), String> {
+        let (session, _, enabled) = self.air_parts();
+        if !enabled { return Err("BLE requires --ble and the application ELF".into()); }
+        session.enable_air(address);
+        Ok(())
+    }
+    /// J26: a frame from another board, at `cycles` of a `hz` CPU clock.
+    fn air_in(&mut self, frame: Air, cycles: u64, hz: u64) {
+        let (session, lines, _) = self.air_parts();
+        session.advance_to(cycles);
+        session.air_in(frame);
+        air_log(session, lines, cycles, hz);
+    }
+    /// J26: the frames this board sent into the air.
+    fn take_air(&mut self, cycles: u64, hz: u64) -> Vec<Air> {
+        let (session, lines, _) = self.air_parts();
+        session.advance_to(cycles);
+        let out = session.take_air();
+        air_log(session, lines, cycles, hz);
+        out
+    }
+}
+/// The session's new log lines, stamped with the time as the controllers stamp theirs.
+fn air_log(session: &mut Session, lines: &mut super::log::BleLog, cycles: u64, hz: u64) {
+    for line in session.drain_log() { lines.note(format!("t={:.6}s {line}", cycles as f64 / hz as f64)); }
+}
+
 impl Nearby {
     /// `--ble-nearby`'s `key=value,...`: `name` (a Complete Local Name after the LE General
     /// Discoverable Flags, at most 26 bytes so both fit the 31-byte advertising data), `adv` and
