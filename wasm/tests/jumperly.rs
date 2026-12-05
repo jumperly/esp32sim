@@ -2405,7 +2405,7 @@ fn c6_blink_pin_events() {
 #[test]
 fn c6_blink_periods_include_the_cores_yield() {
     let mut e = Emu::boot_c6("c6-blink");
-    let r = e.run_c6(11_500_000);
+    let r = e.run_c6(13_000_000);                                          // the 12th `led=on` comes at about 11.1 s
     let ons: Vec<u64> = r.usb.lines().filter_map(|l| l.trim_end().strip_prefix("t=")?.strip_suffix(" led=on")?.parse().ok()).collect();
     assert!(ons.len() >= 12, "{}", r.usb);
     assert!(ons[1] <= 2000, "the second loop() began before the first yield could fall due: {ons:?}");
@@ -2710,9 +2710,11 @@ impl Emu {
     /// Outside Jumperly mode: run `us` more microseconds at the C6 clock and return the text of the
     /// outbox's `serial` messages from USB-Serial/JTAG (`{"t":"serial","src":"usb","data":"..."}`,
     /// esp-soc machine.rs, escaped by `web::json_escape`).
-    fn outbox_usb(&mut self, us: u64) -> String {
+    fn outbox_usb(&mut self, us: u64) -> String { self.outbox_ports(us).usb }
+    /// `outbox_usb` for the three console ports the outbox names: `usb`, `uart0` and `uart1`.
+    fn outbox_ports(&mut self, us: u64) -> C6Run {
         let end = self.cycles() + us * C6_MHZ;
-        let mut text = String::new();
+        let mut r = C6Run { ev: Vec::new(), usb: String::new(), uart0: String::new(), uart1: String::new() };
         while self.cycles() < end {
             let left = (end - self.cycles()).min(u32::MAX as u64) as u32;
             assert_eq!(self.run(left), 0);
@@ -2724,7 +2726,13 @@ impl Emu {
                     if esp32sim_out_kind(self.0, i) != 1 { continue; }
                     String::from_utf8_lossy(std::slice::from_raw_parts(esp32sim_out_ptr(self.0, i), esp32sim_out_len(self.0, i))).into_owned()
                 };
-                let Some(data) = msg.strip_prefix("{\"t\":\"serial\",\"src\":\"usb\",\"data\":\"") else { continue };
+                let Some(rest) = msg.strip_prefix("{\"t\":\"serial\",\"src\":\"") else { continue };
+                let (text, data) = match rest.split_once("\",\"data\":\"") {
+                    Some(("usb", data)) => (&mut r.usb, data),
+                    Some(("uart0", data)) => (&mut r.uart0, data),
+                    Some(("uart1", data)) => (&mut r.uart1, data),
+                    _ => continue,
+                };
                 let mut chars = data.chars();
                 while let Some(c) = chars.next() {
                     match c {
@@ -2741,7 +2749,7 @@ impl Emu {
                 }
             }
         }
-        text
+        r
     }
 }
 
@@ -3109,8 +3117,10 @@ fn c6_twai_note() {
 /// master reads that never-written register as 0, so the PHY's three calibrations each wait the 2 ms
 /// out and the ROM's `ets_printf` puts three lines on UART0 and USB-Serial/JTAG before `scan:`. In
 /// Jumperly mode the bit reads set, the calibration is done at the first poll, and `c6-wifi` scans
-/// and joins with no such line on any console port. Outside Jumperly mode the three lines stay,
-/// as upstream's goldens have them.
+/// and joins with no such line on USB-Serial/JTAG or UART0. Outside Jumperly mode the three lines
+/// stay, as upstream's goldens have them: the plain run, collected from the same three ports, has
+/// them on exactly those two, which makes it the control for their absence in Jumperly mode. UART1
+/// shows none in either mode (the ROM does not print there), so its check alone proves nothing.
 #[test]
 fn c6_wifi_rf_pll_calibration_ends() {
     const PLL_CAL: &str = "error: pll_cal exceeds 2ms!!!";
@@ -3125,13 +3135,18 @@ fn c6_wifi_rf_pll_calibration_ends() {
     }
 
     let mut plain = Emu::boot_c6_plain("c6-wifi", |_| {});
-    let mut text = String::new();
+    let (mut usb, mut uart0, mut uart1) = (String::new(), String::new(), String::new());
     for _ in 0..100 {
-        if text.contains("scan:") { break; }
-        text += &plain.outbox_usb(100_000);
+        if usb.contains("scan:") { break; }
+        let r = plain.outbox_ports(100_000);
+        usb += &r.usb;
+        uart0 += &r.uart0;
+        uart1 += &r.uart1;
     }
-    assert!(text.contains("scan: 0 network(s)"), "{text}");
-    assert_eq!(text.matches(PLL_CAL).count(), 3, "upstream's three lines outside Jumperly mode: {text}");
+    assert!(usb.contains("scan: 0 network(s)"), "{usb}");
+    for (port, text, lines) in [("USB-Serial/JTAG", &usb, 3), ("UART0", &uart0, 3), ("UART1", &uart1, 0)] {
+        assert_eq!(text.matches(PLL_CAL).count(), lines, "outside Jumperly mode, {port}: {text}");
+    }
 }
 
 // ------------------------------------------------------------------ Jumperly patch J39: the C6's LP UART

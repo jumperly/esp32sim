@@ -254,7 +254,14 @@ impl AnaMst {
 
 /// Jumperly patch J38: the done bits of the RF PLL block (slave 0x62) a read control word `c`
 /// ([7:0] block, [15:8] register) gets ORed into its data byte ([23:16]); 0 for any other register.
-/// The polls, both through `rom_phyFuns` + 92 = `rom_i2c_readReg_Mask` (0x4000412c, host 1):
+/// It matches the block and the register only (`c & 0xffff`): neither the control register that
+/// carried the word (I2C_ANA_MST_I2C0_CTRL / _I2C1_CTRL, +0x0 / +0x4, register/soc/i2c_ana_mst_reg.h:16,
+/// :30; the `host` argument of the ROM's `rom_i2c_readReg*`) nor its bits above 23 count, and
+/// `ctrl_read` asks only for a read (bit 24 clear). That is safe because `AnaMst` has one register
+/// file for both hosts (`ctrl_read` and `write` pass host 0 to `Regi2c`): before the patch block 0x62
+/// register 7 or 14 read the same through either control register, and now it reads that value with
+/// the done bit set through either. Both polls that wait for the bits pass host 1 to
+/// `rom_i2c_readReg_Mask` (`rom_phyFuns` + 92 = 0x4000412c):
 /// - register 7 bit 1, the RF PLL calibration's end: the C6 mask ROM's `wait_rfpll_cal_end`
 ///   (0x40005984) reads `(0x62, 1, 7, 1, 1)` up to 100 times, `ets_delay_us(20)` before each
 ///   (0x400059a4..0x400059be), and `ets_printf`s "error: pll_cal exceeds 2ms!!!" at the 100th

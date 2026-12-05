@@ -878,8 +878,9 @@ transaction waits and the bridges across a host reset
 with the MAC set before boot, then a TCP and UDP LAN between a C6 server and an S3 client (`c6_wifi_station`), `temperatureRead()` across the five ranges and before boot, with the
 plain run's values unchanged (`c6_chip_temp`), and the two notes once each with the sketch's output
 the same as in a plain run (`c6_sleep_note`, `c6_twai_note`) and never in the other tests' runs.
-J38: `c6-wifi` scans and joins with no `pll_cal` line on any console port in Jumperly mode and
-with the ROM's three outside it (`c6_wifi_rf_pll_calibration_ends`).
+J38: `c6-wifi` scans and joins with no `pll_cal` line on USB-Serial/JTAG or UART0 in Jumperly mode,
+where the plain run of the same sketch has the ROM's three on each; UART1 has none in either mode
+(the ROM does not print there), so its check proves nothing alone (`c6_wifi_rf_pll_calibration_ends`).
 J39: `c6-lp-checks` runs `Serial2.begin(9600)`, a 14-byte `print` and `flush()` to its `done` line
 in Jumperly mode, again after a chip reset, with one `lp-uart` note in all; outside Jumperly mode it
 still stops in `begin()` with no note, and `c6-blink` and `c6-serial1` get none
