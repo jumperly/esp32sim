@@ -1189,9 +1189,6 @@ fn ble_server_through_the_virtual_peer(chip: &str, mhz: u64) {
         _ => "fixtures/bin/ble-server.elf",
     };
     let elf = read(elf_name);
-    // The classic's BLE library is Bluedroid, which numbers the GATT table differently from the
-    // NimBLE host of the S3/C3 core: (characteristic declaration, value, CCCD).
-    let (declaration, value, cccd) = if chip == "esp32" { ("0x0029", "0x002a", "0x002b") } else { ("0x000f", "0x0010", "0x0011") };
     let enable = |e: *mut esp32sim_wasm::Emu| {
         assert_eq!(unsafe { esp32sim_ble_virtual(e, b"junk".as_ptr(), 4) }, 1, "not an ELF");
         assert_eq!(unsafe { esp32sim_ble_virtual(e, elf.as_ptr(), elf.len()) }, 0);
@@ -1201,6 +1198,19 @@ fn ble_server_through_the_virtual_peer(chip: &str, mhz: u64) {
         "c6" => Emu::boot_c6_with("c6-ble-server", enable),
         "esp32" => Emu::boot_esp32_with("esp32-ble-server", enable),
         _ => Emu::boot_with("ble-server", enable),
+    };
+    ble_central_session(&mut e, chip, mhz);
+}
+
+/// The virtual central's session with a ble-server build that has just (re)booted: its advertising
+/// within 1.2 s, then connect, discover, read, write and subscribe, with the lines both sides log.
+/// Returns the console text and the peer's log.
+fn ble_central_session(e: &mut Emu, chip: &str, mhz: u64) -> (String, Vec<String>) {
+    // The classic's BLE library is Bluedroid, which numbers the GATT table differently from the
+    // NimBLE host of the S3/C3 core: (characteristic declaration, value, CCCD).
+    let (declaration, value, cccd) = match chip {
+        "esp32" => ("0x0029", "0x002a", "0x002b"),
+        _ => ("0x000f", "0x0010", "0x0011"),
     };
     let run = |e: &mut Emu, us: u64| {
         let end = e.cycles() + us * mhz;
@@ -1212,19 +1222,22 @@ fn ble_server_through_the_virtual_peer(chip: &str, mhz: u64) {
         }
         text
     };
-    let mut text = run(&mut e, 1_200_000);
-    let mut log = ble_log(&mut e);
+    let mut text = run(e, 1_200_000);
+    let mut log = ble_log(e);
     assert!(text.contains("ble: advertising"), "{text}");
     assert!(log.iter().any(|l| l.contains("advertising service=4fafc201-1fb5-459e-8fcc-c5c9c331914b name=\"Jumperly\"")), "{log:?}");
-    assert_eq!(ble_command(&mut e, "connect"), 0);
-    text += &run(&mut e, 200_000);
-    assert_eq!(ble_command(&mut e, "discover"), 0);
-    text += &run(&mut e, 400_000);
-    for cmd in [format!("read {value}"), format!("write {value} 6869"), format!("subscribe {cccd}")] { assert_eq!(ble_command(&mut e, &cmd), 0); }
-    text += &run(&mut e, 2_500_000);
-    log.extend(ble_log(&mut e));
-    assert_eq!(ble_command(&mut e, "read nothing"), 1);
-    let last = ble_log(&mut e);
+    assert_eq!(ble_command(e, "connect"), 0);
+    text += &run(e, 200_000);
+    assert_eq!(ble_command(e, "discover"), 0);
+    text += &run(e, 400_000);
+    for cmd in [format!("read {value}"), format!("write {value} 6869"), format!("subscribe {cccd}")]
+    {
+        assert_eq!(ble_command(e, &cmd), 0);
+    }
+    text += &run(e, 2_500_000);
+    log.extend(ble_log(e));
+    assert_eq!(ble_command(e, "read nothing"), 1);
+    let last = ble_log(e);
     assert!(last.iter().all(|l| l.starts_with("t=")), "the reason goes to host_log, not the log: {last:?}");
     log.extend(last);
     let has = |s: &str| log.iter().any(|l| l.contains(s));
@@ -1235,6 +1248,7 @@ fn ble_server_through_the_virtual_peer(chip: &str, mhz: u64) {
     assert!(has(&format!("notification handle={value} value=")), "{log:?}");
     assert!(log.iter().all(|l| l.starts_with("t=")), "{log:?}");
     assert!(text.contains("ble: connected") && text.contains("ble: write hi"), "{text}");
+    (text, log)
 }
 
 #[test]
@@ -1317,28 +1331,35 @@ fn air_take(e: &mut Emu) -> Vec<Vec<u8>> {
 }
 fn air_put(e: &mut Emu, f: &[u8]) { assert_eq!(unsafe { esp32sim_ble_air_put(e.0, f.as_ptr(), f.len()) }, 0); }
 
+/// A board of `chip` running the `app` BLE fixture (`ble-server`, `ble-client`) with the virtual
+/// controller and the air on at `addr` (J26).
+fn ble_air_board(chip: &str, app: &str, addr: [u8; 6]) -> Emu {
+    let name = if chip == "c3" || chip == "c6" { format!("{chip}-{app}") } else { app.to_string() };
+    let elf = read(&format!("fixtures/bin/{name}.elf"));
+    let setup = |e: *mut esp32sim_wasm::Emu| unsafe {
+        assert_eq!(esp32sim_ble_virtual(e, elf.as_ptr(), elf.len()), 0);
+        assert_eq!(esp32sim_ble_air(e, addr.as_ptr()), 0);
+    };
+    match chip {
+        "c3" => Emu::boot_c3_with(&name, setup),
+        "c6" => Emu::boot_c6_with(&name, setup),
+        _ => Emu::boot_with(&name, setup),
+    }
+}
+/// Cycles per microsecond of a BLE board's chip.
+fn ble_mhz(chip: &str) -> u64 { match chip { "c3" => C3_MHZ, "c6" => C6_MHZ, _ => MHZ } }
+
 /// Two boards: ble-server advertises, ble-client finds it, connects, reads, subscribes, writes;
 /// the host (this test) carries the air between them as the web simulator's worker does.
 fn two_boards_talk_ble(server_chip: &str, client_chip: &str) {
     let addr_server = [0x01, 0x00, 0x00, 0x28, 0x6f, 0x24];
     let addr_client = [0x02, 0x00, 0x00, 0x28, 0x6f, 0x24];
-    let boot = |chip: &str, app: &str, addr: [u8; 6]| {
-        let name = if chip == "c3" || chip == "c6" { format!("{chip}-{app}") } else { app.to_string() };
-        let elf = read(&format!("fixtures/bin/{name}.elf"));
-        let setup = |e: *mut esp32sim_wasm::Emu| unsafe {
-            assert_eq!(esp32sim_ble_virtual(e, elf.as_ptr(), elf.len()), 0);
-            assert_eq!(esp32sim_ble_air(e, addr.as_ptr()), 0);
-        };
-        match chip {
-            "c3" => Emu::boot_c3_with(&name, setup),
-            "c6" => Emu::boot_c6_with(&name, setup),
-            _ => Emu::boot_with(&name, setup),
-        }
-    };
-    let mhz = |chip: &str| match chip { "c3" => C3_MHZ, "c6" => C6_MHZ, _ => MHZ };
     let consoles = [ble_console(server_chip), ble_console(client_chip)];
-    let mut boards = [boot(server_chip, "ble-server", addr_server), boot(client_chip, "ble-client", addr_client)];
-    let (mhzs, addrs) = ([mhz(server_chip), mhz(client_chip)], [addr_server, addr_client]);
+    let mut boards = [
+        ble_air_board(server_chip, "ble-server", addr_server),
+        ble_air_board(client_chip, "ble-client", addr_client),
+    ];
+    let (mhzs, addrs) = ([ble_mhz(server_chip), ble_mhz(client_chip)], [addr_server, addr_client]);
     let mut texts = [String::new(), String::new()];
     let mut adv: Option<(Vec<u8>, Vec<u8>)> = None;
     let mut linked = false;
@@ -2678,6 +2699,40 @@ fn c6_reset_keeps_a_high_host_input() {
     assert!(text.contains("Ready\nsleep deep\n") && !text.contains("sleep light"), "D0 still held high after the reset: {text}");
 }
 
+/// The host's reset is the board's RESET button, EN (CHIP_PU) pulled low: a power-on reset whatever
+/// the guest's last reset was (`JumperlyChip::reset` of `wasm/src/chips/c6.rs` has the sources).
+/// `c6-storage` restarts itself three times with `ESP.restart()`, each a software CPU reset (cause
+/// 0xc on the host log, `rst:0xc (SW_CPU)` and `Saved PC` from the ROM), and prints `done` in its
+/// fourth boot. After the host's reset the log has cause 0x1 and the ROM prints `rst:0x1 (POWERON)`
+/// without `Saved PC`: it reads LP_CLKRST_RESET_CAUSE, as IDF's `esp_reset_reason()` does through
+/// the same ROM function, which maps 0x01 to ESP_RST_POWERON (1). Before the fix the host's reset
+/// took the guest's 0xc again, and the sketch would have read ESP_RST_SW (3). The flash is on the
+/// board, so the fifth boot counts on from the fourth.
+#[test]
+fn c6_host_reset_is_a_power_on_reset() {
+    take_native_log();
+    let resets = |log: &[String]| {
+        log.iter().filter(|l| l.starts_with("[emu] chip reset at t=")).cloned().collect::<Vec<_>>()
+    };
+    let mut e = Emu::boot_c6("c6-storage");
+    let text = e.run_c6_until("done", 3_000_000).usb.replace("\r\n", "\n");
+    assert!(text.contains("boot=4 prefs=3 eeprom=3 spiffs=3\ndone\n"), "{text}");
+    let restarts = (text.matches("rst:0xc (SW_CPU),").count(), text.matches("Saved PC:").count());
+    assert_eq!(restarts, (3, 3), "{text}");
+    let log = resets(&take_native_log());
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert!(log.iter().all(|l| l.ends_with(": cause 0xc (RTC_SW_CPU_RESET)")), "{log:?}");
+    assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);
+    let log = take_native_log();
+    assert!(log.len() == 1 && resets(&log).len() == 1, "{log:?}");
+    assert!(log[0].ends_with(": cause 0x1 (POWERON)"), "{log:?}");
+    let text = e.run_c6_until("done", 3_000_000).usb.replace("\r\n", "\n");
+    assert!(text.contains("rst:0x1 (POWERON),"), "{text}");
+    assert!(!text.contains("rst:0xc") && !text.contains("Saved PC"), "{text}");
+    assert!(text.contains("boot=5 prefs=4 eeprom=4 spiffs=4\ndone\n"), "{text}");
+    assert!(resets(&take_native_log()).is_empty(), "the fifth boot does not restart");
+}
+
 /// `esp32sim_gpio_set_input(pin, 2)`, a floating net, reads as level 0 on the C6 (docs/wasm.md).
 /// `c6-pins`' D4 (GPIO22) and D5 (GPIO23) are INPUTs without a pull, which read high while nothing
 /// drives them (upstream's pad: floating keeps HIGH, esp-periph gpio.rs `Gpio::resolve`), so the low
@@ -2954,6 +3009,84 @@ fn c6_bridges_survive_a_host_reset() {
         assert!(text.contains("Ready") && text.contains(want), "{app} after the reset: {text}");
         if i2c == 1 { assert!(text.contains("found 0x50\n") && waited >= 0x78 - 0x08, "{app}: {waited} waited: {text}"); }
         assert!(waited > 0 && (mem.borrow().3, mem.borrow().4) > before, "{app}: the host is reached after the reset");
+    }
+}
+
+/// A host reset while a transaction waits for the host (`esp32sim_bus_pending` 1) drops it with the
+/// guest that started it (`reboot` makes the I2C0 and SPI2 controllers anew; the bridges stay on):
+/// `esp32sim_bus_pending` reads 0 at once, and a late `esp32sim_bus_service`, the ABI's only answer
+/// to a waiting transaction, runs nothing and calls no host import, so the host's devices see no
+/// part of it. The second boot's transactions wait and complete as before: `c6-i2c` reset at the
+/// scan's first address, then the whole scan finds 0x50 and the register reads back 0x42;
+/// `c6-spi` reset while `SPI.transfer(0xA5)` waits, then the host gets 0xA5 and 0x1234 again and
+/// the sketch reads `spi=5a edcb`.
+#[test]
+fn c6_a_host_reset_drops_the_waiting_transaction() {
+    use std::{cell::RefCell, rc::Rc};
+    /// The host's devices: a memory at I2C 0x50 and an SPI device that answers each byte inverted.
+    struct Host { regs: [u8; 256], ptr: usize, expect_reg: bool, i2c_ops: usize, spi: Vec<Vec<u8>> }
+    let host = Host { regs: [0; 256], ptr: 0, expect_reg: false, i2c_ops: 0, spi: Vec::new() };
+    let mem = Rc::new(RefCell::new(host));
+    let (m, n) = (mem.clone(), mem.clone());
+    set_native_bus_host(move |_bus, op, arg| {
+        let mut s = m.borrow_mut();
+        s.i2c_ops += 1;
+        match op {
+            0 => {
+                if arg >> 1 != 0x50 { return 0; }
+                s.expect_reg = arg & 1 == 0;
+                1
+            }
+            1 => {
+                if s.expect_reg {
+                    s.ptr = arg as usize;
+                    s.expect_reg = false;
+                } else {
+                    let p = s.ptr;
+                    s.regs[p & 255] = arg as u8;
+                    s.ptr += 1;
+                }
+                1
+            }
+            2 => {
+                let p = s.ptr;
+                s.ptr += 1;
+                u32::from(s.regs[p & 255])
+            }
+            _ => 0,
+        }
+    }, move |_host, tx, rx| {
+        n.borrow_mut().spi.push(tx.to_vec());
+        for (r, t) in rx.iter_mut().zip(tx) { *r = !t; }
+    });
+    let seen = |m: &Rc<RefCell<Host>>| (m.borrow().i2c_ops, m.borrow().spi.len());
+    let apps = [("c6-i2c", 1, 0, "rd=", "rd=66\n"), ("c6-spi", 0, 1, "spi=", "spi=5a edcb\n")];
+    for (app, i2c, spi, until, want) in apps {
+        let mut e = Emu::boot_c6(app);
+        assert_eq!(unsafe { esp32sim_bus_host(e.0, i2c, spi) }, 0);
+        c6_run_until_pending(&mut e);
+        let before = seen(&mem);
+        assert_eq!(before, (0, 0), "{app}: the host has seen nothing of the first transaction yet");
+        assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);
+        let pending = unsafe { esp32sim_bus_pending(e.0) };
+        assert_eq!(pending, 0, "{app}: the reset dropped the waiting transaction");
+        assert_eq!(unsafe { esp32sim_bus_service(e.0) }, 0, "{app}: a late service runs nothing");
+        assert_eq!(unsafe { esp32sim_bus_pending(e.0) }, 0);
+        assert_eq!(seen(&mem), before, "{app}: and calls no host import");
+        let (text, waited) = c6_run_with_bus_service(&mut e, until);
+        let done = text.contains("Ready") && text.contains(want) && waited > 0;
+        assert!(done, "{app} after the reset: {waited} waited: {text}");
+        if i2c == 1 {
+            let scanned = text.contains("found 0x50\n") && waited >= 0x78 - 0x08;
+            assert!(scanned, "{app}: {waited} waited: {text}");
+        }
+        if spi == 1 {
+            let first = [vec![0xa5], vec![0x12, 0x34]];
+            let got = mem.borrow().spi[..2].to_vec();
+            assert_eq!(got, first, "{app}: the second boot's transfers from the first");
+        }
+        mem.borrow_mut().i2c_ops = 0;
+        mem.borrow_mut().spi.clear();
     }
 }
 
@@ -3344,6 +3477,160 @@ fn a_c6_clients_connection_waits_for_the_server_to_advertise() {
     assert!(ble_log(&mut boards[1]).iter().any(|l| l.contains("remote connected guest=central peer=24:6f:28:00:00:01")));
     let log = take_native_log();
     assert!(!log.iter().any(|l| is_c6_note(l)), "no false note: {log:?}");
+}
+
+/// J40 across a chip reset, with the host's central: `c6-ble-server` with the virtual controller is
+/// connected, discovered, read, written and notified (`ble_central_session`), then reset by the
+/// host. The link went with the chip: the central's `disconnect` finds no connection to end (`not
+/// connected`). The sketch boots again (a power-on boot), advertises again, and a new connection
+/// gets the same handles, reads, writes and notifications as the first. The peer itself logs no
+/// `disconnected` line at the reset: the session is made anew (`Session::reset`, shared with the
+/// S3, C3 and classic transports), so the host learns of it from its own reset call.
+#[test]
+fn a_c6_server_is_connected_again_after_a_host_reset() {
+    take_native_log();
+    let elf = read("fixtures/bin/c6-ble-server.elf");
+    let enable = |e| assert_eq!(unsafe { esp32sim_ble_virtual(e, elf.as_ptr(), elf.len()) }, 0);
+    let mut e = Emu::boot_c6_with("c6-ble-server", enable);
+    let (_, before) = ble_central_session(&mut e, "c6", C6_MHZ);
+    assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);
+    assert_eq!(ble_command(&mut e, "disconnect"), 0);
+    let log = ble_log(&mut e);
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].starts_with("t=") && log[0].ends_with(" not connected"), "{log:?}");
+    let (text, after) = ble_central_session(&mut e, "c6", C6_MHZ);
+    let text = text.replace("\r\n", "\n");
+    assert!(text.contains("rst:0x1 (POWERON)"), "{text}");
+    assert!(text.contains("\nReady\nble: advertising\n"), "{text}");
+    let connections =
+        |log: &[String]| log.iter().filter(|l| l.contains(" connected handle=")).count();
+    assert_eq!((connections(&before), connections(&after)), (1, 1), "{after:?}");
+    let dropped = before.iter().chain(&after).any(|l| l.ends_with(" disconnected"));
+    assert!(!dropped, "{before:?} {after:?}");
+    // the session's `read nothing` twice, the reset between: no restart of the guest, no note
+    let log = take_native_log();
+    let refused = "[emu] ble: invalid BLE attribute handle";
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert!(log[0] == refused && log[2] == refused, "{log:?}");
+    assert!(log[1].ends_with(": cause 0x1 (POWERON)"), "{log:?}");
+}
+
+/// The host's side of the air between a server board (0) and a client board (1), as the product's
+/// router carries it: the server's advertising goes into the client's list of devices around (frame
+/// 1, cleared by 2), a connect request from the client waits until the server advertises (J32) and
+/// then both get frame 4, data (6) and the end of the link (7) go to the other board.
+#[derive(Default)]
+struct AirHost {
+    advertising: bool,
+    linked: bool,
+    waiting: bool,
+    requests: u32,
+    waited_ms: u32,
+    ends: [u32; 2],
+}
+
+impl AirHost {
+    /// One millisecond of each board; their console text is appended to `texts`.
+    fn ms(&mut self, boards: &mut [Emu; 2], texts: &mut [String; 2], chips: [&str; 2],
+          addrs: [[u8; 6]; 2]) {
+        for i in 0..2 {
+            let end = boards[i].cycles() + 1000 * ble_mhz(chips[i]);
+            while boards[i].cycles() < end {
+                let left = (end - boards[i].cycles()) as u32;
+                assert_eq!(boards[i].run(left), 0);
+            }
+            texts[i] += &boards[i].uart(ble_console(chips[i]));
+            for f in air_take(&mut boards[i]) {
+                match f[0] {
+                    1 if i == 0 => {
+                        self.advertising = true;
+                        let n = f[1] as usize;
+                        let spec = nearby(addrs[0], false, -50, &f[2..2 + n], &f[3 + n..]);
+                        assert_eq!(set_nearby(&boards[1], &spec), 0);
+                    }
+                    2 if i == 0 => {
+                        self.advertising = false;
+                        assert_eq!(set_nearby(&boards[1], ""), 0);
+                    }
+                    3 if i == 1 => {
+                        assert_eq!(&f[1..7], &addrs[0]);
+                        let idle = !self.linked && !self.waiting;
+                        assert!(idle, "one request at a time: {}", texts[1]);
+                        (self.waiting, self.requests) = (true, self.requests + 1);
+                    }
+                    6 => air_put(&mut boards[1 - i], &f),
+                    7 => {
+                        (self.linked, self.ends[i]) = (false, self.ends[i] + 1);
+                        air_put(&mut boards[1 - i], &f);
+                    }
+                    8 if i == 1 => self.waiting = false,
+                    _ => {}
+                }
+            }
+            if self.waiting && self.advertising {
+                (self.waiting, self.linked) = (false, true);
+                air_put(&mut boards[0], &[&[4u8][..], &addrs[1], &[0]].concat());
+                air_put(&mut boards[1], &[&[4u8][..], &addrs[0], &[1]].concat());
+            }
+        }
+        if self.waiting { self.waited_ms += 1; }
+    }
+}
+
+/// J40 across a chip reset, between two boards: `c6-ble-client` connects to `c6-ble-server`, reads,
+/// subscribes and writes (as `two_boards_talk_ble`), then the host resets the server. The reset
+/// board ends its link in the air (frame 7, `Session::reset`), the client hears it (`client:
+/// disconnected`) and, as the sketch does, asks for the same server at once; the request waits
+/// while the server reboots (J32) and is connected when the server advertises again. The client
+/// reads, subscribes and writes again and gets notifications from the server's second boot.
+fn ble_client_reconnects_after_the_server_resets(chips: [&str; 2]) {
+    let addrs = [[0x01, 0x00, 0x00, 0x28, 0x6f, 0x24], [0x02, 0x00, 0x00, 0x28, 0x6f, 0x24]];
+    let mut boards = [
+        ble_air_board(chips[0], "ble-server", addrs[0]),
+        ble_air_board(chips[1], "ble-client", addrs[1]),
+    ];
+    let mut texts = [String::new(), String::new()];
+    let mut air = AirHost::default();
+    let talked = |t: &[String; 2]| {
+        t[1].matches("client: notify").count() >= 2 && t[0].contains("ble: write hello from client")
+    };
+    for _ in 0..9000 {
+        air.ms(&mut boards, &mut texts, chips, addrs);
+        if talked(&texts) { break; }
+    }
+    assert!(talked(&texts) && air.linked, "{}\n---\n{}", texts[1], texts[0]);
+    assert_eq!((air.requests, air.ends), (1, [0, 0]));
+    assert_eq!(unsafe { esp32sim_reset(boards[0].0) }, 0);
+    air.waited_ms = 0;
+    let mut after = [String::new(), String::new()];
+    for _ in 0..12000 {
+        air.ms(&mut boards, &mut after, chips, addrs);
+        if talked(&after) { break; }
+    }
+    let (server, client) = (after[0].replace("\r\n", "\n"), after[1].replace("\r\n", "\n"));
+    assert_eq!(air.ends, [1, 0], "the reset server ended the link in the air");
+    assert_eq!(air.requests, 2, "one request after the disconnection: {client}");
+    assert!(air.waited_ms >= 100, "it waited {} ms for the server's second boot", air.waited_ms);
+    assert!(air.linked && talked(&after), "{client}\n---\n{server}");
+    let at = |text: &str, line: &str| {
+        text.find(line).unwrap_or_else(|| panic!("no {line:?} in {text}"))
+    };
+    assert!(at(&client, "client: disconnected\n") < at(&client, "client: connected\n"), "{client}");
+    assert!(!client.contains("client: connect failed"), "{client}");
+    assert!(!client.contains("client: found"), "{client}");
+    let read = client.contains("client: read hello") || client.contains("client: read n=");
+    assert!(read, "{client}");
+    assert!(server.contains("\nReady\nble: advertising\nble: connected\n"), "{server}");
+    let again = client.contains("client: notify n=1\n");
+    assert!(again, "the server's second boot counts from 1 again: {client}");
+    let log = ble_log(&mut boards[1]).join("\n");
+    let connected = log.matches("remote connected guest=central peer=24:6f:28:00:00:01").count();
+    assert_eq!(connected, 2, "{log}");
+}
+
+#[test]
+fn a_c6_client_reconnects_after_the_c6_server_resets() {
+    ble_client_reconnects_after_the_server_resets(["c6", "c6"]);
 }
 
 /// J40: the C6's air exports answer as the S3's / C3's: refused before `esp32sim_ble_virtual` (the

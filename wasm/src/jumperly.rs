@@ -203,8 +203,10 @@ pub unsafe extern "C" fn esp32sim_pwm_take(e: *mut Emu) -> u32 {
 }
 
 /// Jumperly patch J8: restart the chip from the host (the board's RESET button / EN pin) the way a
-/// guest software reset does — same reboot, same `chip reset` log line; the cycle count keeps
-/// going. Returns 1 for other chips or before boot. Call it between runs.
+/// guest software reset does - same reboot, same `chip reset` log line; the cycle count keeps
+/// going. The ESP32-C6 takes it as the chip reset EN low is (J37): the power-on cause 0x01 and the
+/// LP domain as at power-on (`JumperlyChip::reset` of `chips/c6.rs`). Returns 1 for other chips or
+/// before boot. Call it between runs.
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access.

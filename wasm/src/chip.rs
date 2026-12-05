@@ -45,7 +45,8 @@ pub(crate) trait JumperlyChip {
     fn take_pwm(&mut self) -> Vec<PwmEvent>;
     /// The pad voltage of ADC pin `gpio`; false for another pin or outside Jumperly mode.
     fn adc_set(&mut self, gpio: u32, mv: u32) -> bool;
-    /// Restart the chip from the host (RESET / EN), like a guest software reset.
+    /// Restart the chip from the host (RESET / EN), like a guest software reset; on the C6 a chip
+    /// reset with the power-on cause (Jumperly patch J37).
     fn reset(&mut self);
     /// Jumperly patch J29: restart the chip from the host with the ROM's reset cause `cause`;
     /// false, and nothing done, for a cause the chip does not take (only `reset` by default).

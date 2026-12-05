@@ -1,12 +1,12 @@
 //! Jumperly patch J37: the ESP32-C6 behind the Jumperly ABI. Part 1: pins, the GPIO inputs, two
-//! UARTs and USB-Serial/JTAG, the linear ADC, the LEDC tap, the host reset and the slice yield
-//! (the C3's J9 / J19 / J21 / J5 / J4 / J8 / J1-J2). Part 2: the I2C0 and SPI2 host bridges (J6 /
-//! J7), RMT frames (J2), the Wi-Fi station link with the LAN and the MAC (J11 / J13 / J14), the
-//! temperature sensor (J30) and the host log notes for sleep and TWAI. J39: the LP UART (`Serial2`)
-//! as a port with nothing connected, and its note. J40: the BLE air between boards (J26) on the
-//! native NimBLE transport; without the ELF the controller's AES block ends each encryption at once,
-//! with the `bluetooth` note. Not yet: host I2S, octal flash (the trait's defaults); the MCPWM is not
-//! tapped.
+//! UARTs and USB-Serial/JTAG, the linear ADC, the LEDC tap, the host reset (a chip reset: the
+//! power-on cause and the LP domain anew) and the slice yield (the C3's J9 / J19 / J21 / J5 / J4 /
+//! J8 / J1-J2). Part 2: the I2C0 and SPI2 host bridges (J6 / J7), RMT frames (J2), the Wi-Fi
+//! station link with the LAN and the MAC (J11 / J13 / J14), the temperature sensor (J30) and the
+//! host log notes for sleep and TWAI. J39: the LP UART (`Serial2`) as a port with nothing
+//! connected, and its note. J40: the BLE air between boards (J26) on the native NimBLE transport;
+//! without the ELF the controller's AES block ends each encryption at once, with the `bluetooth`
+//! note. Not yet: host I2S, octal flash (the trait's defaults); the MCPWM is not tapped.
 //!
 //! Register facts: ESP-IDF 5.5.5 as the Arduino-ESP32 3.3.12 core ships it
 //! (`tools/esp32c6-libs/3.3.12/include/soc/esp32c6/`).
@@ -120,7 +120,30 @@ impl JumperlyChip for esp32c6::Machine {
         true
     }
 
-    fn reset(&mut self) { crate::machine::reboot(self); }
+    /// The board's RESET button pulls EN (CHIP_PU) low: a chip reset, "the whole chip, including
+    /// the analog part" (include/soc/reset_reasons.h:17), and of the C6's reset causes only 0x01
+    /// RESET_REASON_CHIP_POWER_ON is a chip reset; none names an external pin (:29-49). So the
+    /// host's reset gives the guest 0x01, whatever its own last reset was. The ROM's
+    /// `rtc_get_reset_reason` (0x40019680, which ESP-IDF calls as `esp_rom_get_reset_reason`:
+    /// ld/esp32c6.rom.api.ld:52) reads it from LP_CLKRST_RESET_CAUSE (0x600B_0410 [4:0]) for its
+    /// `rst:` line, and `esp_reset_reason_init` maps 0x01 to ESP_RST_POWERON whatever reset hint
+    /// LP_AON_STORE6 holds, then clears the hint (esp32c6-libs 3.3.12 lib/libesp_system.a
+    /// reset_reason.c.obj, `.text.startup.esp_reset_reason_init` +0x40..+0x48, +0xc4..+0xc8). The
+    /// LP domain starts again as at power-on (`LpSys::new`): the STORE registers and the RTC timer.
+    /// The wall clock is the boot time in LP_AON_STORE2 / 3
+    /// (esp_rom/esp32c6/include/esp32c6/rom/rtc.h:61-62, read by libnewlib.a esp_time_impl.c.obj
+    /// `esp_time_impl_get_boot_time` +0x18..+0x1e) plus the RTC time `esp_set_time_from_rtc`
+    /// takes, so `time()` starts again as after power-on. And ASSIST_DEBUG_CORE_0_RCD_PDEBUGPC has
+    /// its reset value 0 (register/soc/assist_debug_reg.h:547-552) instead of the PC the reset
+    /// stopped (`AssistDebug::saved_pc`): the ROM prints `Saved PC` only for a nonzero one
+    /// (0x40018ac2..0x40018ada), and not after power-on. A guest's reset (software, watchdog, deep
+    /// sleep) keeps all of it and its cause (`SocBus::reboot`). The SRAMs keep their bytes either
+    /// way, which EN low does not promise: a board may lose them.
+    fn reset(&mut self) {
+        self.bus.periph.lpsys = esp32c6::periph::LpSys::new();
+        crate::machine::reboot(self);
+        self.bus.periph.assist_debug.saved_pc = 0;
+    }
 
     /// One I2C controller (SOC_HP_I2C_NUM 1, include/soc/soc_caps.h:246) and SPI2, the one general
     /// purpose SPI (SOC_SPI_PERIPH_NUM 2 with SPI1 for the flash, soc_caps.h:400), as on the C3.
@@ -206,6 +229,62 @@ mod tests {
                 assert_eq!(m.gpio_in_pin(U1RXD_IN), pad, "IN_SEL_CFG {sel:#x}");
             }
         }
+        // SAFETY: as above; nothing borrows it any more.
+        unsafe { esp32sim_delete(e) };
+    }
+
+    /// Jumperly patch J37: the host's reset is a chip reset. LP_CLKRST_RESET_CAUSE (0x600B_0410
+    /// [4:0], register/soc/lp_clkrst_reg.h:170-174) reads 0x01 after it, whatever the guest's
+    /// last reset was, the log line says so, and the LP domain starts again: LP_AON_STORE0..9
+    /// (0x600B_1000 to 0x600B_1024, register/soc/lp_aon_reg.h:17-125; the reset hint in STORE6,
+    /// the boot time in STORE2 / 3) read 0 and the RTC timer counts from 0;
+    /// ASSIST_DEBUG_CORE_0_RCD_PDEBUGPC (0x600C_2048, register/soc/assist_debug_reg.h:547) reads
+    /// 0, so the ROM prints no `Saved PC`. A guest's software CPU reset (LP_AON_CPUCORE0_CFG_REG
+    /// 0x600B_1038 bit 28, lp_aon_reg.h:192-203) keeps all of the LP domain and the cause 0x0C,
+    /// and the PC is the one the reset stopped.
+    #[test]
+    fn a_host_reset_is_a_chip_reset_of_the_lp_domain() {
+        const CAUSE: u32 = 0x600B_0410;
+        const STORE0: u32 = 0x600B_1000;
+        const SAVED_PC: u32 = 0x600C_2048;
+        let board = "esp32c6";
+        // SAFETY: the board name is readable for the call.
+        let e = unsafe { esp32sim_new(board.as_ptr(), board.len(), 4, 0) };
+        assert!(!e.is_null());
+        crate::take_native_log();
+        let lp = |m: &mut esp32c6::Machine| {
+            let p = &mut m.bus.periph;
+            let stores: Vec<u32> = (0..10).map(|n| p.read32(STORE0 + 4 * n)).collect();
+            (p.read32(CAUSE) & 0x1f, stores, p.lpsys.slow_ticks)
+        };
+        let saved_pc = |m: &mut esp32c6::Machine| m.bus.periph.read32(SAVED_PC);
+        let stored: Vec<u32> = (0..10).map(|n| 0x5a00 + n).collect();
+        {
+            // SAFETY: the test owns the live emulator until it deletes it.
+            let MachineKind::C6(m) = &mut unsafe { &mut *e }.m else { panic!("not a bare C6") };
+            assert_eq!((lp(m), saved_pc(m)), ((0x01, vec![0; 10], 0), 0), "power-on");
+            for (n, &v) in stored.iter().enumerate() {
+                m.bus.periph.write32(STORE0 + 4 * n as u32, v);
+            }
+            m.bus.periph.lpsys.slow_ticks = 1234;
+            m.bus.periph.write32(0x600B_1038, 1 << 28);
+            let pc = m.cores[0].pc;
+            crate::machine::reboot(m.as_mut()); // the guest's reset path
+            let kept = ((0x0c, stored.clone(), 1234), pc);
+            assert_eq!((lp(m), saved_pc(m)), kept, "a software reset keeps the LP domain");
+            assert_ne!(pc, 0);
+        }
+        // SAFETY: as above.
+        unsafe { &mut *e }.m.chip_mut().unwrap().reset();
+        {
+            // SAFETY: as above.
+            let MachineKind::C6(m) = &mut unsafe { &mut *e }.m else { panic!("not a bare C6") };
+            assert_eq!((lp(m), saved_pc(m)), ((0x01, vec![0; 10], 0), 0), "the host's reset");
+        }
+        let log = crate::take_native_log();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(log[0].ends_with(": cause 0xc (RTC_SW_CPU_RESET)"), "{log:?}");
+        assert!(log[1].ends_with(": cause 0x1 (POWERON)"), "{log:?}");
         // SAFETY: as above; nothing borrows it any more.
         unsafe { esp32sim_delete(e) };
     }
