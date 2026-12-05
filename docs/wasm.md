@@ -795,10 +795,21 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   PCR (PCR_LEDC_CONF / PCR_LEDC_SCLK_CONF). A channel or timer write with PARA_UP (CHn_CONF0 bit 4,
   TIMERn_CONF bit 26) or a write of those two PCR registers checks the channels; a hardware fade's
   steps reach the host after each peripheral tick. The MCPWM is not tapped.
-- `esp32sim_reset` reboots the chip as a guest software reset does (the `chip reset` log line).
-  It keeps Jumperly mode, the pin watch and its mask, the circuit's input levels (upstream's
-  `Gpio::restore_external`), the ADC voltages with the straight line, and reports the pins the
-  reset released and every running PWM channel as off at the reset's cycle.
+- `esp32sim_reset` is the board's RESET button, EN (CHIP_PU) pulled low: a chip reset, which on
+  the C6 has the power-on cause 0x01 (`include/soc/reset_reasons.h:17`, :29-49; the sources are at
+  `JumperlyChip::reset` in `wasm/src/chips/c6.rs`). LP_CLKRST_RESET_CAUSE reads 0x01 whatever the
+  guest's last reset was, so the ROM prints `rst:0x1 (POWERON)`, `esp_reset_reason()` returns
+  ESP_RST_POWERON and the log line is `[emu] chip reset at t=...: cause 0x1 (POWERON)`. The LP
+  domain starts as at power-on: LP_AON_STORE0..9 read 0 (among them the reset hint and the boot
+  time `time()` counts from) and the RTC timer counts from 0. ASSIST_DEBUG's recorded PC reads its
+  reset value 0, so the ROM prints no `Saved PC`. A guest's own reset (software, watchdog, deep
+  sleep) still keeps all of that and its cause. The HP and LP SRAMs keep their bytes across either,
+  which EN low does not promise on a board; the device time keeps going. The S3, C3 and classic
+  ESP32 keep the guest's last cause on a host reset. The host's reset also keeps Jumperly mode, the
+  pin watch and its mask, the circuit's input levels (upstream's `Gpio::restore_external`), the ADC
+  voltages with the straight line, and reports the pins the reset released and every running PWM
+  channel as off at the reset's cycle. A transaction waiting for the host goes with the guest that
+  started it: `esp32sim_bus_pending` reads 0 and a late `esp32sim_bus_service` runs nothing.
 - The bus bridges, as on the C3 (part 2): one I2C controller (I2C0, `SOC_HP_I2C_NUM` 1; matrix
   signals I2CEXT0_SCL 45 / SDA 46) and SPI2 (FSPI: FSPICLK 63, FSPIQ 64, FSPID 65). With
   `esp32sim_bus_host(i2c, ...)` an I2C transaction stops at TRANS_START, with `(..., spi)` a SPI2
@@ -825,13 +836,14 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   driver's measuring range from the analog register I2C_SARADC_TSENS_DAC (block 0x69, register 6,
   through upstream's `AnaMst`). The C6 driver has the C3's factors and five ranges. Until then the
   register stays upstream's RAM, so plain runs still read their garbage temperatures.
-- Two host log notes, only in Jumperly mode and each once per emulator (the bus keeps them across
-  chip resets); they only watch writes, what the guest reads and does is upstream's:
+- Four host log notes, only in Jumperly mode and each once per emulator (the bus keeps them across
+  chip resets). Two only watch writes, and what the guest reads and does stays upstream's:
   `[emu] sleep: ESP32-C6 sleep is not modelled: the sketch stops in esp_light_sleep_start() /
   esp_deep_sleep_start()` on the first write of PMU_SLEEP_REQ (PMU_SLP_WAKEUP_CNTL0_REG bit 31,
   0x600B_0120; upstream's PMU is RAM, so `pmu_sleep_start` waits forever), and `[emu] twai: the
   ESP32-C6 TWAI controller is not modelled: no frame is sent or received` on the first write to
-  TWAI0 (0x6000_B000) or TWAI1 (0x6000_D000).
+  TWAI0 (0x6000_B000) or TWAI1 (0x6000_D000). The LP UART's (J39) and the Bluetooth controller's
+  (J40) come with their Jumperly devices, below.
 - The RF PLL's calibrations end at once (J38): in Jumperly mode the analog master answers the RF
   PLL block's (0x62) done bits set, register 7 bit 1 and register 14 bit 7 (`AnaMst::rf_pll_done`,
   kept across a chip reset). Upstream's model reads those never-written registers as 0, so each
@@ -851,13 +863,18 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   `setPins()` and `end()` return: the bytes go nowhere at once (without the line time, about 1 ms a
   byte at 9600 baud) and nothing comes in. A write past the 16 free FIFO bytes takes its next part
   at the TXFIFO_EMPTY interrupt, as the driver does with no TX buffer, which is what Arduino gives
-  it; no fixture writes that much to `Serial2` yet, so that path is checked at the register level
-  only. The port reaches no pad and no console port (on the XIAO ESP32C6 GPIO4 / 5 are pads on the
-  bottom of the board, which the product's part does not carry).
+  it. The fixture `c6-serial2-long` does that: a 100-character `Serial2.print()` and a `flush()`
+  (its source expects about 87.5 and 16.7 ms on a board at 9600 baud). The product's session test
+  runs it
+  (`packages/sim-runtime/src/esp32c6-checks.test.ts`, which bounds both below one byte's line
+  time, 1041.7 us): at the product's default 40 MHz simulated CPU the print returns in 147 us and
+  the flush in 10 us. The port reaches no pad and no console port (on the XIAO ESP32C6 GPIO4 / 5
+  are pads on the bottom of the board, which the product's part does not carry).
   The first write of REG_UPDATE with bit 0 (0x600B_1498) gives the host log note `[emu] lp-uart:
   the ESP32-C6 LP UART (Serial2) is not modelled: nothing is sent or received`, once per emulator
-  as the other two. Not the block's first write: every power-on boot clears LP_UART_CLK_CONF's
-  clock enables (+0x88, `esp_perip_clk_init`), which would warn every sketch. Outside Jumperly mode
+  as the sleep and TWAI notes. Not the block's first write: every power-on boot clears
+  LP_UART_CLK_CONF's clock enables (+0x88, `esp_perip_clk_init`), which would warn every sketch.
+  Outside Jumperly mode
   the block stays register RAM and `begin()` waits forever, as before. `Wire1`, the LP I2C next to
   it (0x600B_1800), is still register RAM in either mode: a transaction there ends after the core's
   own 50 ms timeout with error 5 (a board with nothing on the bus answers 2, NACK).
@@ -884,7 +901,28 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   and no note. When the ELF was given and refused, the note still says "without the application
   ELF"; the reason is in the `[emu] ble:` line before it. The S3 and C3 do not restart without the
   ELF either, but their controller's start never returns, so their sketches stay at `Ready`.
+  A chip reset ends the board's link. A link to another board ends in the air with frame 7, which
+  the other board takes as a disconnection; the virtual central's session is made anew without a
+  `disconnected` line in the peer's log (`Session::reset`, as on the S3, C3 and classic ESP32), so
+  a host learns of it from its own reset call. The sketch boots and advertises again.
 - Not yet: host I2S, octal flash, DAC, touch; the MCPWM is not tapped.
+- Known limits, kept as they are:
+  - No round cut on a pin change. A pin write the watch notices (`note_pin_write`) only sets
+    `slice_yield`, which ends the slice after the round; `round_cut()`, which ends the round after
+    the instruction, is the ESP8266's alone (J35). So the host learns of a change up to one round
+    later (`QUANTUM`, 256 instructions on wasm32; 64 on the product's timing path at its default
+    40 MHz, which gives `esp32sim_set_approximate_jit_timing` a quantum of 256 / CPI), and two
+    writes in one round share a cycle stamp. A pin read right after a write to a pin the circuit
+    wires back reads the previous level: on `c6-pins` consecutive `digitalRead()` calls are 64
+    instructions apart, `pinMode()` to `digitalRead()` 761 and 952. The C3 and S3 do the same.
+  - The strapping pins do not follow the circuit: BOOT (GPIO9) held low through a reset boots
+    normally, and there is no download mode. `reboot` keeps the strap value (board wiring in
+    `esp32c6/src/soc.rs`), and no ABI call sets it (`set_strap`).
+  - After a host reset between two runs `slice_yield` stays set, so the next `esp32sim_run`
+    returns at once with only the reset's release events, as on the C3.
+  - The full pin watch (`C6_ALL_PINS`, GPIO0..30) also reports the flash pins GPIO24..30 and the
+    USB pads GPIO12 / 13, which no board part carries. That is harmless: the host maps only its
+    own pads.
 
 A sketch's `loop()` on the C6 loses 5 ms about every 2 s, and so it does on silicon: on a
 single-core chip (CONFIG_FREERTOS_UNICORE, the C6 and the C3, not the S3) the 3.3.12 core's
@@ -907,8 +945,9 @@ transaction waits and the bridges across a host reset
 (`c6_bridge_off_finishes_the_waiting_transaction`, `c6_bridges_survive_a_host_reset`),
 `rgbLedWrite` frames on D0 (`c6_rmt_frames`), a scan, DHCP, DNS and HTTP through the NAT relay
 with the MAC set before boot, then a TCP and UDP LAN between a C6 server and an S3 client (`c6_wifi_station`), `temperatureRead()` across the five ranges and before boot, with the
-plain run's values unchanged (`c6_chip_temp`), and the two notes once each with the sketch's output
-the same as in a plain run (`c6_sleep_note`, `c6_twai_note`) and never in the other tests' runs.
+plain run's values unchanged (`c6_chip_temp`), and the sleep and TWAI notes once each with the
+sketch's output the same as in a plain run (`c6_sleep_note`, `c6_twai_note`) and never in the other
+tests' runs.
 J38: `c6-wifi` scans and joins with no `pll_cal` line on USB-Serial/JTAG or UART0 in Jumperly mode,
 where the plain run of the same sketch has the ROM's three on each; UART1 has none in either mode
 (the ROM does not print there), so its check proves nothing alone (`c6_wifi_rf_pll_calibration_ends`).
@@ -916,3 +955,20 @@ J39: `c6-lp-checks` runs `Serial2.begin(9600)`, a 14-byte `print` and `flush()` 
 in Jumperly mode, again after a chip reset, with one `lp-uart` note in all; outside Jumperly mode it
 still stops in `begin()` with no note, and `c6-blink` and `c6-serial1` get none
 (`c6_lp_uart_serial2_runs_unconnected`; the other tests' runs count it among their false notes).
+J40: `c6-ble-server` through the virtual central (`c6_ble_server_through_the_virtual_peer`) and
+again after a host reset (`a_c6_server_is_connected_again_after_a_host_reset`: the central's
+`disconnect` finds no link, the second boot advertises and a new connection reads, writes and
+notifies), `c6-ble-scan` (`c6_ble_scan_hears_the_devices_around`), two C6 boards and a C6 with a
+C3 or S3 (`two_c6_boards_talk_ble`, `a_c6_server_and_a_c3_client_talk_ble`,
+`an_s3_server_and_a_c6_client_talk_ble`), a client whose server the host resets
+(`a_c6_client_reconnects_after_the_c6_server_resets`: frame 7 in the air, `client: disconnected`,
+the new request waits while the server reboots and is linked when it advertises again), a device
+around the user (`a_c6_sketch_asks_the_host_for_a_device_around`), a request that waits for the
+advertising (`a_c6_clients_connection_waits_for_the_server_to_advertise`), the air refused before
+the virtual controller (`c6_ble_air_needs_the_virtual_controller`) and the three sketches without
+the ELF (`a_c6_ble_sketch_without_the_elf_runs_on_without_a_radio`). The host's reset: `c6-storage`
+after three `ESP.restart()` boots comes up with `rst:0x1 (POWERON)`, no `Saved PC` and the log's
+cause 0x1 (`c6_host_reset_is_a_power_on_reset`; the LP registers in
+`chips::c6::tests::a_host_reset_is_a_chip_reset_of_the_lp_domain`), and a host reset while an I2C
+or SPI transaction waits drops it, a late `esp32sim_bus_service` runs nothing and the next boot's
+transactions complete (`c6_a_host_reset_drops_the_waiting_transaction`).
