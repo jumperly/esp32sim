@@ -80,6 +80,7 @@ impl esp_soc::SocBus for SocBus {
         if self.periph.work_pending && self.periph.optional.i2s0.rx_running() { Some(deadline.unwrap_or(u64::MAX).min(256)) } else { deadline }
     }
     fn irq_dirty(&mut self) -> &mut bool { &mut self.irq_dirty }
+    fn take_slice_yield(&mut self) -> bool { std::mem::take(&mut self.slice_yield) }   // Jumperly patch J37
     fn refresh_irq(&mut self) -> bool { self.periph.refresh_lines(); true }
     fn take_host_event(&mut self) -> bool { self.periph.radio.take_tx_started() }
     fn misc(&mut self) -> &mut Misc { &mut self.periph.misc }
@@ -130,6 +131,8 @@ impl esp_soc::SocBus for SocBus {
         p.efuse = old.efuse;
         p.optional.i2s0.keep_rx_input(&mut old.optional.i2s0);
         p.adc.analog = old.adc.analog;
+        p.adc.adc_linear = old.adc.adc_linear;   // Jumperly patch J37: the straight-line ADC survives a reset
+        if let Some(tap) = &mut self.pwm_tap { if tap.reset(self.cycles) { self.slice_yield = true; } }   // Jumperly patch J37
         p.optional.sdio.stats = old.optional.sdio.stats;   // counts for the whole run
         p.adc.analog.set_stream_clock_offset(self.cycles); // the new peripheral clock starts at zero
         p.misc.log_unknown = old.misc.log_unknown;
@@ -155,6 +158,7 @@ impl esp_soc::SocBus for SocBus {
         self.attach_board_devices();
         for area in self.debug.iter() { esp_periph::Dispatch::debug(&mut self.periph, area, true); }
         self.periph.misc.log_all = self.debug.has("mmio");
+        self.note_pin_write();   // Jumperly patch J37: the reset released every pin; report it
         cause
     }
     fn sw_reset(&self) -> bool { self.periph.lpsys.sw_reset }

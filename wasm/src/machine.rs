@@ -199,7 +199,8 @@ impl MachineKind {
             Self::C3(m) => Some(m.as_mut()),
             Self::Esp32(m) => Some(m.as_mut()),
             Self::Esp8266(m) => Some(m.as_mut()),   // Jumperly patch J29
-            Self::C6(_) | Self::P4(_) | Self::P4Rev3(_) | Self::P4C6(_) | Self::P4Rev3C6(_) | Self::S31(_) => None,
+            Self::C6(m) => Some(m.as_mut()),        // Jumperly patch J37 (not the P4's C6 co-processor)
+            Self::P4(_) | Self::P4Rev3(_) | Self::P4C6(_) | Self::P4Rev3C6(_) | Self::S31(_) => None,
         }
     }
 }

@@ -9,9 +9,11 @@
 //! cache has its own register block.
 pub mod board;
 pub mod bus;
+pub mod jumperly;   // Jumperly patch J37
 pub mod net;
 pub mod periph;
 mod parlio;
+pub mod pwm;        // Jumperly patch J37: the host tap on the LEDC
 pub mod radio;
 pub mod sdio;
 pub mod soc;

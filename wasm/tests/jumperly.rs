@@ -213,13 +213,15 @@ fn rgb_led_write_produces_an_rmt_frame_on_gpio48() {
     assert_eq!(&b[16..19], &[20, 10, 30]);                       // GRB of rgbLedWrite(48, 10, 20, 30)
 }
 
+/// Jumperly patch J37: the C6 takes Jumperly mode now; the P4 (whose co-processor is a C6) does not.
 #[test]
-fn jumperly_mode_is_refused_on_the_c6() {
-    let board = "esp32c6";
-    let e = unsafe { esp32sim_new(board.as_ptr(), board.len(), 4, 0) };
-    assert!(!e.is_null());
-    assert_eq!(unsafe { esp32sim_jumperly_mode(e) }, 1);
-    unsafe { esp32sim_delete(e) };
+fn jumperly_mode_is_refused_on_the_p4() {
+    for (board, refused) in [("esp32p4", 1), ("esp32p4+c6", 1), ("esp32c6", 0)] {
+        let e = unsafe { esp32sim_new(board.as_ptr(), board.len(), 4, 0) };
+        assert!(!e.is_null());
+        assert_eq!(unsafe { esp32sim_jumperly_mode(e) }, refused, "{board}");
+        unsafe { esp32sim_delete(e) };
+    }
 }
 
 /// (cycle, signal, enabled, freq, duty) from esp32sim_pwm_take.
@@ -2271,4 +2273,282 @@ fn c3_temperature_read_follows_the_host_temperature() {
 fn esp32_temperature_read_follows_the_host_temperature_in_whole_fahrenheit() {
     let mut e = Emu::boot_esp32("esp32-chip-temp");
     chip_temp_steps(&mut e, run_esp32_us, &[(6000, "60.00"), (-1050, "-10.56"), (-4000, "-17.78"), (12500, "123.89"), (3660, "36.67")], "25.00");
+}
+
+// ------------------------------------------------------------------ Jumperly patch J37: ESP32-C6
+
+const C6_MHZ: u64 = 160;
+const PULL_DOWN: u32 = 8;
+const OPEN_DRAIN: u32 = 0x10;
+const INPUT_ENABLE: u32 = 0x20;
+/// A pad on its own GPIO registers in a state word (bits 16..24); the C6's own selector is 128
+/// (SIG_GPIO_OUT_IDX, ESP-IDF 5.5 soc/esp32c6/include/soc/gpio_sig_map.h:255).
+const PLAIN_GPIO: u32 = 0x100 << 16;
+
+/// What a C6 run collected: pin events and the text of console ports 3 (USB-Serial/JTAG: `Serial`
+/// on the XIAO ESP32C6, whose builds have CDC on boot), 0 (UART0) and 1 (UART1).
+struct C6Run { ev: Vec<(u64, u8, u32)>, usb: String, uart0: String, uart1: String }
+
+impl Emu {
+    fn boot_c6(app: &str) -> Emu { Emu::boot_c6_with(app, |_| {}) }
+    /// `boot_c6`, calling `setup` after the images are loaded and before boot. The fixtures carry
+    /// their own bootloader and partitions in the C3's layout (`merged_c3`).
+    fn boot_c6_with(app: &str, setup: impl FnOnce(*mut esp32sim_wasm::Emu)) -> Emu {
+        let board = "esp32c6";
+        // SAFETY: the board name is readable for the call; the pointer is checked for null.
+        let e = unsafe { esp32sim_new(board.as_ptr(), board.len(), 4, 0) };
+        assert!(!e.is_null());
+        let emu = Emu(e);
+        let (rom, flash) = (read("rom/esp32c6_rev0_rom.elf"), merged_c3(app));
+        // SAFETY: `e` is live and exclusively ours; the buffers are readable for each call.
+        unsafe {
+            assert_eq!(esp32sim_jumperly_mode(e), 0);
+            assert_eq!(esp32sim_load(e, 0, rom.as_ptr(), rom.len()), 0);
+            assert_eq!(esp32sim_load(e, 5, flash.as_ptr(), flash.len()), 0);
+        }
+        setup(e);
+        // SAFETY: as above.
+        unsafe { assert_eq!(esp32sim_boot(e, 0), 0) };
+        emu
+    }
+    /// Run `us` more microseconds at the C6 clock (possibly in several yielded slices).
+    fn run_c6(&mut self, us: u64) -> C6Run {
+        let end = self.cycles() + us * C6_MHZ;
+        let mut r = C6Run { ev: Vec::new(), usb: String::new(), uart0: String::new(), uart1: String::new() };
+        while self.cycles() < end {
+            let left = (end - self.cycles()).min(u32::MAX as u64) as u32;
+            assert_eq!(self.run(left), 0);
+            r.ev.extend(self.pin_events());
+            r.usb += &self.uart(3);
+            r.uart0 += &self.uart(0);
+            r.uart1 += &self.uart(1);
+        }
+        r
+    }
+    /// `run_c6` in 10 ms steps until USB-Serial/JTAG shows `until` or `max_us` pass.
+    fn run_c6_until(&mut self, until: &str, max_us: u64) -> C6Run {
+        let end = self.cycles() + max_us * C6_MHZ;
+        let mut r = C6Run { ev: Vec::new(), usb: String::new(), uart0: String::new(), uart1: String::new() };
+        while self.cycles() < end && !r.usb.contains(until) {
+            let step = self.run_c6(10_000);
+            r.ev.extend(step.ev);
+            r.usb += &step.usb;
+            r.uart0 += &step.uart0;
+            r.uart1 += &step.uart1;
+        }
+        r
+    }
+}
+
+/// The last line of `text` that starts with `prefix`.
+fn last_line<'a>(text: &'a str, prefix: &str) -> &'a str {
+    text.lines().rev().find(|l| l.starts_with(prefix)).unwrap_or_else(|| panic!("no {prefix} line in {text}")).trim_end()
+}
+
+/// `c6-blink` drives the user LED on GPIO15 low (lit) and high (dark) for 500 ms each. Watching
+/// GPIO15 alone, the host sees only it, driven high and low, a full period apart in cycles.
+#[test]
+fn c6_blink_pin_events() {
+    let mut e = Emu::boot_c6_with("c6-blink", |e| assert_eq!(unsafe { esp32sim_pin_watch(e, 1 << 15, 0) }, 0));
+    let r = e.run_c6(2_500_000);
+    assert!(r.usb.contains("Ready") && r.usb.contains("led=on") && r.usb.contains("led=off"), "{}", r.usb);
+    assert!(!r.ev.is_empty() && r.ev.iter().all(|x| x.1 == 15), "{:?}", r.ev);
+    let changes = level_changes(&r.ev, 15);
+    let highs: Vec<u64> = changes.iter().filter(|x| x.1).map(|x| x.0).collect();
+    assert!(highs.len() >= 2, "{changes:?}");
+    let period_us = (highs[1] - highs[0]) / C6_MHZ;
+    assert!((999_000..=1_001_000).contains(&period_us), "period {period_us} us");
+    let low = changes.iter().find(|x| !x.1 && x.0 > highs[0]).expect("no low after the first high").0;
+    let half_us = (low - highs[0]) / C6_MHZ;
+    assert!((499_000..=501_000).contains(&half_us), "high for {half_us} us");
+}
+
+/// As J2 / J9: the next pin change hands control back to the host within two blocks.
+#[test]
+fn c6_slice_yield() {
+    let mut e = Emu::boot_c6_with("c6-blink", |e| assert_eq!(unsafe { esp32sim_pin_watch(e, 1 << 15, 0) }, 0));
+    e.run_c6(1_000_000);
+    let start = e.cycles();
+    assert_eq!(e.run((1_000_000 * C6_MHZ) as u32), 0);              // asked for a full second ...
+    let ran = e.cycles() - start;
+    let ev = e.pin_events();
+    assert!(!ev.is_empty(), "no pin event");
+    assert!(ran < 600_000 * C6_MHZ, "ran {} us", ran / C6_MHZ);        // ... but the next edge (<= 500 ms) ended the slice
+    let last = ev.last().unwrap().0;
+    assert!(e.cycles() - last <= 2 * 256, "yielded {} cycles after the event", e.cycles() - last);
+}
+
+/// The C6's pin state words have the S3 / C3 layout. `c6-pins`: D0 (GPIO0) INPUT_PULLUP, D1
+/// (GPIO1) INPUT_PULLDOWN, D2 (GPIO2) OUTPUT high, D3 (GPIO21) OUTPUT_OPEN_DRAIN low, D4 (GPIO22)
+/// INPUT. Arduino's pinMode passes `mode & (INPUT | OUTPUT)` to gpio_config, so the outputs keep
+/// their input enabled (esp32-hal-gpio.c of the 3.3.12 core).
+#[test]
+fn c6_pin_state_bits() {
+    let mut e = Emu::boot_c6("c6-pins");
+    let r = e.run_c6_until("Ready", 1_500_000);
+    assert!(r.usb.contains("Ready"), "{}", r.usb);
+    let state = |pin| unsafe { esp32sim_pin_state(e.0, pin) };
+    assert_eq!(state(0), PLAIN_GPIO | PULL_UP | INPUT_ENABLE, "GPIO0 {:#x}", state(0));
+    assert_eq!(state(1), PLAIN_GPIO | PULL_DOWN | INPUT_ENABLE, "GPIO1 {:#x}", state(1));
+    assert_eq!(state(2), PLAIN_GPIO | OUT | ENABLE | INPUT_ENABLE, "GPIO2 {:#x}", state(2));
+    assert_eq!(state(21), PLAIN_GPIO | ENABLE | OPEN_DRAIN | INPUT_ENABLE, "GPIO21 {:#x}", state(21));
+    assert_eq!(state(22), PLAIN_GPIO | INPUT_ENABLE, "GPIO22 {:#x}", state(22));
+    // the every-pin watch saw D2 driven high
+    assert!(r.ev.iter().any(|x| x.1 == 2 && x.2 == state(2)), "{:?}", r.ev);
+    // GPIO0..30 (SOC_GPIO_PIN_COUNT 31, soc_caps.h:191)
+    assert_eq!(state(31), 0);
+    assert_eq!(unsafe { esp32sim_gpio_set_input(e.0, 30, 1) }, 0);
+    assert_eq!(unsafe { esp32sim_gpio_set_input(e.0, 31, 1) }, 1);
+}
+
+/// `c6-pins` counts interrupts: RISING on D4 (GPIO22), FALLING on D5 (GPIO23), CHANGE on D8
+/// (GPIO19), and prints its first reading of D4 before anything else. The circuit drives all
+/// three from power-on (an undriven pad would read high here); a chip reset keeps those levels.
+#[test]
+fn c6_gpio_input_and_interrupt() {
+    let mut e = Emu::boot_c6_with("c6-pins", |e| unsafe {
+        assert_eq!(esp32sim_gpio_set_input(e, 22, 0), 0);
+        assert_eq!(esp32sim_gpio_set_input(e, 23, 1), 0);
+        assert_eq!(esp32sim_gpio_set_input(e, 19, 1), 0);
+    });
+    let mut text = e.run_c6_until("Ready", 1_500_000).usb;
+    text += &e.run_c6(20_000).usb;
+    assert!(text.contains("boot d4=0\n"), "{text}");
+    assert_eq!(last_line(&text, "in "), "in d4=0 d5=1 d8=1 r=0 f=0 c=0", "{text}");
+    let mut drive = |pin: u32, level: u32, want: &str| {
+        assert_eq!(unsafe { esp32sim_gpio_set_input(e.0, pin, level) }, 0);
+        let text = e.run_c6(20_000).usb;
+        assert_eq!(last_line(&text, "in "), want, "GPIO{pin} <- {level}: {text}");
+    };
+    drive(22, 1, "in d4=1 d5=1 d8=1 r=1 f=0 c=0");
+    drive(22, 0, "in d4=0 d5=1 d8=1 r=1 f=0 c=0");                      // RISING only
+    drive(23, 0, "in d4=0 d5=0 d8=1 r=1 f=1 c=0");
+    drive(23, 1, "in d4=0 d5=1 d8=1 r=1 f=1 c=0");                      // FALLING only
+    drive(19, 0, "in d4=0 d5=1 d8=0 r=1 f=1 c=1");
+    drive(19, 1, "in d4=0 d5=1 d8=1 r=1 f=1 c=2");                      // CHANGE: both
+    assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);
+    let mut text = e.run_c6_until("Ready", 1_500_000).usb;
+    text += &e.run_c6(20_000).usb;
+    assert!(text.contains("boot d4=0\n"), "D4 still held low after the reset: {text}");
+    assert_eq!(last_line(&text, "in "), "in d4=0 d5=1 d8=1 r=0 f=0 c=0", "{text}");
+}
+
+/// `c6-serial1`: Serial0 is UART0 on its own pads (U0TXD GPIO16, U0RXD GPIO17: ESP-IDF 5.5
+/// soc/esp32c6/include/soc/uart_pins.h:15-16) at 115200, Serial1 UART1 at 9600 on matrix pads RX
+/// GPIO1 / TX GPIO2 (U1TXD_OUT / U1RXD_IN 9: gpio_sig_map.h:22-23), and `Serial` USB-Serial/JTAG.
+/// The C6 has SIG_IN_SEL at bit 7 and the pad in bits 0..5 (gpio_reg.h:2459-2476).
+#[test]
+fn c6_uart_pins_and_baud() {
+    let mut e = Emu::boot_c6("c6-serial1");
+    let r = e.run_c6_until("Ready", 1_500_000);
+    assert!(r.usb.contains("Ready"), "{}", r.usb);
+    let r = e.run_c6(300_000);
+    assert!(r.uart0.contains("zero 0\n") && r.uart0.contains("zero 2\n") && !r.uart0.contains("one"), "{}", r.uart0);
+    assert!(r.uart1.contains("one 0\n") && r.uart1.contains("one 2\n") && !r.uart1.contains("zero"), "{}", r.uart1);
+    assert_eq!(uart_pins(&e, 0), (16, 17));
+    assert_eq!(uart_pins(&e, 1), (2, 1));
+    assert_eq!(uart_pins(&e, 2), (255, 255));                              // two HP UARTs (soc_caps.h:511)
+    assert_eq!(signal_of(&e, 2), 9);                                       // U1TXD_OUT on the matrix
+    assert_eq!(unsafe { esp32sim_gpio_in_pin(e.0, 9) }, 1);                // U1RXD_IN reads GPIO1
+    assert_eq!(unsafe { esp32sim_gpio_in_pin(e.0, 6) }, 255);              // U0RXD on its IO_MUX pad
+    for (port, want) in [(0, 115_200), (1, 9_600)] {
+        let baud = unsafe { esp32sim_uart_baud(e.0, port) };
+        assert!(baud.abs_diff(want) * 100 <= want * 3, "port {port}: {baud}");
+    }
+    assert_eq!(unsafe { (esp32sim_uart_baud(e.0, 2), esp32sim_uart_baud(e.0, 3)) }, (0, 0));
+    unsafe {
+        assert_eq!(esp32sim_uart_in(e.0, 0, b"hi\n".as_ptr(), 3), 3);
+        assert_eq!(esp32sim_uart_in(e.0, 1, b"yo\n".as_ptr(), 3), 3);
+        assert_eq!(esp32sim_uart_in(e.0, 3, b"usb\n".as_ptr(), 4), 4);
+        assert_eq!(esp32sim_uart_in(e.0, 2, b"x".as_ptr(), 1), 0);
+    }
+    let r = e.run_c6(50_000);
+    assert!(r.usb.contains("rx0=hi\n") && r.usb.contains("rx1=yo\n") && r.usb.contains("usb=usb\n"), "{}", r.usb);
+}
+
+/// The C6's ADC1 CH0..6 are GPIO0..6 (ESP-IDF 5.5 soc/esp32c6/include/soc/adc_channel.h:10-28).
+/// As J5: on the straight line, code = mV * 4095 / 3100 at the core's 11 dB attenuation, clamped
+/// at 4095.
+#[test]
+fn c6_adc_linear() {
+    let mut e = Emu::boot_c6("c6-adc");
+    let mv = [0u32, 3300, 1550, 1000, 2000, 3100, 500];
+    for (gpio, &v) in mv.iter().enumerate() { assert_eq!(unsafe { esp32sim_adc_set(e.0, gpio as u32, v) }, 0, "GPIO{gpio}"); }
+    assert_eq!(unsafe { esp32sim_adc_set(e.0, 7, 1000) }, 1, "GPIO7 is no ADC pad");
+    let mut text = e.run_c6_until("Ready", 1_500_000).usb;
+    text += &e.run_c6(100_000).usb;
+    let want: Vec<String> = mv.iter().map(|&v| (v * 4095 / 3100).min(4095).to_string()).collect();
+    assert_eq!(want.join(","), "0,4095,2047,1320,2641,4095,660");
+    assert_eq!(last_line(&text, "a="), format!("a={}", want.join(",")), "{text}");
+}
+
+/// `c6-pwm`: analogWrite(D8 = GPIO19, 64) at the core's 1 kHz / 8 bits, ledcWrite(D9 = GPIO20, 256)
+/// at 5 kHz / 10 bits, ledcWriteTone(D10 = GPIO18, 440). The C6's LEDC outputs are matrix signals
+/// 0..5 (LEDC_LS_SIG_OUT0..5_IDX, gpio_sig_map.h:10-15).
+#[test]
+fn c6_pwm_tap() {
+    let mut e = Emu::boot_c6("c6-pwm");
+    let r = e.run_c6_until("Ready", 1_500_000);
+    assert!(r.usb.contains("Ready"), "{}", r.usb);
+    e.run_c6(20_000);
+    let ev = pwm_events(&mut e);
+    assert!(!ev.is_empty() && ev.iter().all(|x| x.1 <= 5), "{ev:?}");
+    for pin in [19, 20, 18] { assert!(signal_of(&e, pin) <= 5, "GPIO{pin} on signal {}", signal_of(&e, pin)); }
+    let (en, f, d) = pwm_on_pin(&mut e, &ev, 19);
+    assert!(en && (f - 1000.0).abs() < 1.0 && (d - 0.25).abs() < 1e-6, "GPIO19: {en} {f} {d}");
+    let (en, f, d) = pwm_on_pin(&mut e, &ev, 20);
+    assert!(en && (f - 5000.0).abs() < 1.0 && (d - 0.25).abs() < 1e-6, "GPIO20: {en} {f} {d}");
+    let (en, f, d) = pwm_on_pin(&mut e, &ev, 18);
+    assert!(en && (f - 440.0).abs() < 1.0 && (d - 511.0 / 1024.0).abs() < 1e-3, "GPIO18: {en} {f} {d}");
+    assert_eq!(signal_of(&e, 15), 0x100, "an untouched pad reports the plain GPIO");
+}
+
+/// A host reset keeps what the host set: Jumperly mode (raw console bytes), the pin watch mask,
+/// the circuit's inputs, the linear ADC and the PWM tap; the log has the reset.
+#[test]
+fn c6_reset_keeps_host_state() {
+    take_native_log();
+    let driven = |s: u32| s & (OUT | ENABLE) == OUT | ENABLE;
+    // inputs and the watch: D4 held low, only D2 (GPIO2, driven high by the sketch) watched
+    let mut e = Emu::boot_c6_with("c6-pins", |e| unsafe {
+        assert_eq!(esp32sim_gpio_set_input(e, 22, 0), 0);
+        assert_eq!(esp32sim_pin_watch(e, 1 << 2, 0), 0);
+    });
+    let r = e.run_c6_until("Ready", 1_500_000);
+    assert!(r.usb.contains("boot d4=0\n"), "{}", r.usb);
+    assert!(r.ev.iter().all(|x| x.1 == 2) && r.ev.iter().any(|x| driven(x.2)), "{:?}", r.ev);
+    assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);
+    let log = take_native_log();
+    assert!(log.iter().any(|l| l.contains("chip reset")), "{log:?}");
+    let r = e.run_c6_until("Ready", 1_500_000);
+    assert!(r.usb.contains("boot d4=0\n") && r.usb.contains("Ready"), "{}", r.usb);
+    assert!(!r.ev.is_empty() && r.ev.iter().all(|x| x.1 == 2), "the watch mask: {:?}", r.ev);
+    let released = r.ev.iter().position(|x| x.2 & ENABLE == 0).expect("GPIO2 released by the reset");
+    assert!(r.ev[released..].iter().any(|x| driven(x.2)), "GPIO2 not driven again: {:?}", r.ev);
+
+    // the linear ADC: 1550 mV reads 1550 * 4095 / 3100 before and after
+    let mut e = Emu::boot_c6("c6-adc");
+    assert_eq!(unsafe { esp32sim_adc_set(e.0, 2, 1550) }, 0);
+    let mut text = e.run_c6_until("Ready", 1_500_000).usb;
+    text += &e.run_c6(100_000).usb;
+    assert_eq!(last_line(&text, "a=").split(',').nth(2), Some("2047"), "{text}");
+    assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);
+    let mut text = e.run_c6_until("Ready", 1_500_000).usb;
+    text += &e.run_c6(100_000).usb;
+    assert_eq!(last_line(&text, "a=").split(',').nth(2), Some("2047"), "after the reset: {text}");
+
+    // the PWM tap: the reset turns the running channels off at once, the sketch turns them on again
+    let mut e = Emu::boot_c6("c6-pwm");
+    e.run_c6_until("Ready", 1_500_000);
+    e.run_c6(20_000);
+    assert_eq!(pwm_events(&mut e).iter().filter(|x| x.2).map(|x| x.1).collect::<std::collections::BTreeSet<_>>().len(), 3);
+    let at = e.cycles();
+    assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);
+    e.run_c6_until("Ready", 1_500_000);
+    e.run_c6(20_000);
+    let ev = pwm_events(&mut e);
+    let first_on = ev.iter().position(|x| x.2).unwrap_or_else(|| panic!("no PWM after the reset: {ev:?}"));
+    assert_eq!(ev[..first_on].iter().filter(|x| !x.2 && x.0 == at).count(), 3, "off at the reset (cycle {at}): {ev:?}");
+    let (en, f, d) = pwm_on_pin(&mut e, &ev, 19);
+    assert!(en && (f - 1000.0).abs() < 1.0 && (d - 0.25).abs() < 1e-6, "GPIO19: {en} {f} {d}");
 }

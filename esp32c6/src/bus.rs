@@ -91,6 +91,11 @@ pub struct SocBus {
     pub gpio_events: Option<Vec<(u64, u8, bool)>>,
     pub debug: esp_soc::DebugFlags,
     board_edges: bool,
+    /// Jumperly patch J37: pin states with cycles (`crate::jumperly`), LEDC output changes for the
+    /// host (`crate::pwm`), and the request to end the slice (`SocBus::take_slice_yield`).
+    pub pin_watch: Option<crate::jumperly::PinWatch>,
+    pub pwm_tap: Option<crate::pwm::PwmTap>,
+    pub(crate) slice_yield: bool,
 }
 
 impl SocBus {
@@ -120,6 +125,21 @@ impl SocBus {
             mmu: [0; MMU_ENTRIES], mmu_index: 0, mmu_power_ctrl: 0,
             periph: Peripherals::new(mac), code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES], board: Box::new(esp_soc::NoBoard), uart_pins: false,
             cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(), board_edges: false,
+            pin_watch: None, pwm_tap: None, slice_yield: false,   // Jumperly patch J37
+        }
+    }
+
+    /// Jumperly patch J37: hand LEDC output changes to the host.
+    pub(crate) fn note_pwm(&mut self) {
+        if let Some(tap) = &mut self.pwm_tap {
+            if tap.check(&self.periph, self.cycles) { self.slice_yield = true; }
+        }
+    }
+
+    /// Jumperly patch J37: a GPIO or IO_MUX register changed: record pin states, end the slice.
+    pub(crate) fn note_pin_write(&mut self) {
+        if let Some(w) = &mut self.pin_watch {
+            if w.check(&self.periph, self.cycles) { self.slice_yield = true; }
         }
     }
 
@@ -263,6 +283,8 @@ impl SocBus {
         if matches!(a & !0xfff, 0x6009_0000 | 0x6009_1000) && self.board.uses_gpio_waveform() {
             self.board.gpio_waveform_at(self.cycles, esp_soc::pins::ChipPins::C6.routes(&self.periph.gpio, &self.periph.io_mux));
         }
+        if matches!(a >> 12, 0x60090 | 0x60091) { self.note_pin_write(); }   // Jumperly patch J37: IO_MUX, GPIO (reg_base.h:47-48)
+        if self.pwm_tap.is_some() && pwm_commit(a, v) { self.note_pwm(); }   // Jumperly patch J37
         if self.periph.sha.dma_pending { self.sha_dma_write(a); }
         if matches!(a >> 12, 0x60015 | 0x60080) || a == PERIPH_BASE + 0x960ac { self.parlio_dma_write(a); }
         if a >> 12 == 0x60017 { self.sdio_slc_write(); }
@@ -679,10 +701,12 @@ impl SocBus {
         if self.periph.work_pending { self.pending_work(cycles); }
         // Board time advances before peripheral callbacks; inputs are delivered after them.
         if self.board_edges { self.board.advance_to(self.cycles); }
+        let fading = self.pwm_tap.is_some() && self.periph.ledc.fading();   // Jumperly patch J37
         // Dispatch already compares clocked sources before/after ticking, including
         // optional devices. Preserve write/board/DMA invalidations and refresh only
         // when a source can have moved; time still advances on every round.
         self.irq_dirty |= esp_periph::Dispatch::tick(&mut self.periph, cycles as u64);
+        if fading { self.note_pwm(); }   // Jumperly patch J37: a hardware fade's steps and its end reach the host
         if self.uart_busy { self.pace_uart_input(cycles); }
         if !self.periph.gpio.input_changes.is_empty() { self.pcnt_edges(); }
         if self.board_edges { self.irq_dirty |= esp_soc::gpio::drain_board_inputs(&mut *self.board, &mut self.periph.gpio, &mut self.gpio_events, self.cycles); }
@@ -698,6 +722,20 @@ impl SocBus {
         if !self.periph.wifi_mac.tx_pending.is_empty() { self.wifi_tx_step(); }
         if self.periph.wifi_mac.link.on_air() { self.wifi_air_step(); let now_us = self.now_us(); self.periph.wifi_mac.link.net_step(now_us); }
         self.deliver_board_events();
+    }
+}
+
+/// Jumperly patch J37: a LEDC channel or timer update with PARA_UP, or a write of the LEDC's clock
+/// and reset in PCR. LEDC at 0x6000_7000, PCR at 0x6009_6000 (register/soc/reg_base.h:20, :53);
+/// CHn_CONF0 every 0x14 bytes from 0 with PARA_UP bit 4, TIMERn_CONF every 8 bytes from 0xa0 with
+/// PARA_UP bit 26 (register/soc/ledc_reg.h:17, :48-51, :132, :707, :751-754); PCR_LEDC_CONF 0x34 and
+/// PCR_LEDC_SCLK_CONF 0x38 (register/soc/pcr_reg.h:362, :381).
+fn pwm_commit(a: u32, v: u32) -> bool {
+    let off = a & 0xfff;
+    match a >> 12 {
+        0x60007 => (off < 6 * 0x14 && off.is_multiple_of(0x14) && v & (1 << 4) != 0) || ((0xa0..0xc0).contains(&off) && off.is_multiple_of(8) && v & (1 << 26) != 0),
+        0x60096 => matches!(off, 0x34 | 0x38),
+        _ => false,
     }
 }
 

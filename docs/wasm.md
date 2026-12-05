@@ -550,13 +550,14 @@ Jumperly patch J19. The UARTs move bytes straight between the console and the FI
 carry them is the host's business (the web simulator routes the bytes along the wires of the pads).
 A UART reaches its pads either through the GPIO matrix (any pad: TXD_OUT on the pad's output, RXD_IN
 reading it) or on its own IO_MUX pads with the matrix bypassed (S3: UART0 on 43 / 44, UART1 on
-17 / 18; C3: UART0 on 21 / 20; ESP-IDF picks them when the sketch asks for exactly those pins).
+17 / 18; C3: UART0 on 21 / 20; C6, Jumperly patch J37: UART0 on 16 / 17; ESP-IDF picks them when
+the sketch asks for exactly those pins).
 
 | Export | Contract |
 | --- | --- |
-| `esp32sim_uart_pins(e, port)` | The pads of UART `port` as `tx \| rx << 8`, 255 for none: TX is the pad routed to TXD_OUT through the matrix, else the IO_MUX TX pad in its UART function; RX the pad the matrix routes to RXD_IN, else (matrix bypassed) the IO_MUX RX pad in its UART function with input enabled. S3: ports 0..2; C3: 0, 1; the classic ESP32: 0..2 (UART0 on 1 / 3). |
+| `esp32sim_uart_pins(e, port)` | The pads of UART `port` as `tx \| rx << 8`, 255 for none: TX is the pad routed to TXD_OUT through the matrix, else the IO_MUX TX pad in its UART function; RX the pad the matrix routes to RXD_IN, else (matrix bypassed) the IO_MUX RX pad in its UART function with input enabled. S3: ports 0..2; C3 and C6: 0, 1; the classic ESP32: 0..2 (UART0 on 1 / 3). |
 | `esp32sim_uart_baud(e, port)` | Jumperly patch J21: the baud UART `port` is set to (its clock source and dividers, upstream's `uart_route`), 0 when not configured or no such port. |
-| `esp32sim_gpio_in_pin(e, signal)` | The pad a matrix input signal reads, 255 if none. On the C3 it now decodes the C3 layout (SIG_IN_SEL at bit 6, pad in bits 0..4; the S3: bit 7, 0..5). On the classic ESP32 (J28) also a pad that carries the signal on its IO_MUX function with the matrix bypassed; the pad needs FUN_IE. |
+| `esp32sim_gpio_in_pin(e, signal)` | The pad a matrix input signal reads, 255 if none. On the C3 it now decodes the C3 layout (SIG_IN_SEL at bit 6, pad in bits 0..4; the S3: bit 7, 0..5). The C6 (J37) has the S3's bit 7 and pad bits 0..5; its constant inputs (past GPIO30) read 255. On the classic ESP32 (J28) also a pad that carries the signal on its IO_MUX function with the matrix bypassed; the pad needs FUN_IE. |
 
 `wasm/tests/jumperly.rs` (`serial1_and_serial2_on_matrix_pins`, `c3_serial1_on_matrix_pins`) runs
 the `serial12` fixture (Serial1 RX 16 / TX 17, Serial2 RX 4 / TX 5) and `c3-serial1` (Serial1 RX 3 /
@@ -631,8 +632,8 @@ RTC domain's DAC power (below); a guest's software reset (`esp_restart`) keeps t
 
 | Export | Contract |
 | --- | --- |
-| `esp32sim_gpio_set_input(e, pin, level)` | The level the circuit puts on `pin`: 0 low, 1 high, 2 floating (nothing drives the net). A floating pad reads low (or its own IO_MUX pull) as level 0 did before, but on the classic it is no driven pad: the strap at a reset takes its reset pull. It stays floating across a chip reset. On the S3 and the C3, 2 is level 0. 1 for another level, a pin past the chip's or a chip without the ABI. |
-| `esp32sim_dac_take(e)` | The DAC output changes since the last call: their count; per change `u32` GPIO (25 = DAC1, 26 = DAC2) and `u32` millivolts LE, `(code * 3300 + 127) / 255` (code 128 → 1656, 255 → 3300); `u32::MAX` once when an output turns off (`dacDisable`, or `esp32sim_reset`: the host's reset is a power-on reset and powers both DACs down; a guest's `esp_restart` keeps them). A change written to PAD_DAC1/2 or SAR_DAC_CTRL2 ends the slice in Jumperly mode. 0 and an empty buffer for a chip without a DAC (S3, C3). |
+| `esp32sim_gpio_set_input(e, pin, level)` | The level the circuit puts on `pin`: 0 low, 1 high, 2 floating (nothing drives the net). A floating pad reads low (or its own IO_MUX pull) as level 0 did before, but on the classic it is no driven pad: the strap at a reset takes its reset pull. It stays floating across a chip reset. On the S3, the C3 and the C6, 2 is level 0. 1 for another level, a pin past the chip's or a chip without the ABI. |
+| `esp32sim_dac_take(e)` | The DAC output changes since the last call: their count; per change `u32` GPIO (25 = DAC1, 26 = DAC2) and `u32` millivolts LE, `(code * 3300 + 127) / 255` (code 128 → 1656, 255 → 3300); `u32::MAX` once when an output turns off (`dacDisable`, or `esp32sim_reset`: the host's reset is a power-on reset and powers both DACs down; a guest's `esp_restart` keeps them). A change written to PAD_DAC1/2 or SAR_DAC_CTRL2 ends the slice in Jumperly mode. 0 and an empty buffer for a chip without a DAC (S3, C3, C6). |
 | `esp32sim_touch_set(e, gpio, touched)` | A finger on touch pad `gpio` (`touched` nonzero) or not: T0..T9 = GPIO 4, 0, 2, 15, 13, 12, 14, 27, 33, 32; `touchRead` counts drop while it is touched. 0 ok; 1 for another pin or another chip (S3, C3, C6). Survives a chip reset (RTC domain); Jumperly mode is not needed. |
 
 Limits: the ROM is the ECO3 one (banner `ets Jul 29 2019 12:21:46`); a board with an older silicon
@@ -758,3 +759,43 @@ BME280 chip id through soft I2C, `analogRead(A0)` at 500 mV, the host reset with
 the host's power-on reset clearing it (and a C3 refusing the cause), `WiFi.begin` with its note,
 deep sleep with its note and GPIO16, IO0 held low at boot, an image with a bad checksum (code 8 and
 its line, once, until a reset) and an unmodelled ROM entry's line.
+
+## ESP32-C6 in the Jumperly ABI
+
+Jumperly patch J37, part 1. `esp32sim_new("esp32c6", ...)` (the bare module, `NoBoard`) takes
+`esp32sim_jumperly_mode` now; the P4 and its C6 co-processor (`esp32p4+c6`) still refuse it. The
+ROM is `esp32c6_rev0_rom.elf` (release 20260528 of esp-rom-elfs), the image a whole flash with the
+bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
+
+- Pins GPIO0..30 (`SOC_GPIO_PIN_COUNT` 31) in the S3 state-word layout (`esp32c6/src/jumperly.rs`):
+  the pulls and FUN_IE from IO_MUX (every pad, the LP pads GPIO0..7 included:
+  `SOC_GPIO_SUPPORT_RTC_INDEPENDENT`), PAD_DRIVER for open drain, the matrix signal in bits 16..24
+  with the C6's plain selector 128 reported as 0x100. Every write to IO_MUX (0x6009_0000) or GPIO
+  (0x6009_1000) checks the watched pins and a change ends the slice. A pin past GPIO30 reads 0 and
+  `esp32sim_gpio_set_input` refuses it (1).
+- Console ports 0 and 1 (UART0, UART1) and 3 (USB-Serial/JTAG, `Serial` of a build with CDC on
+  boot, the XIAO ESP32C6's default); port 2 has nothing. `esp32sim_uart_in` takes what fits in a
+  UART's receive FIFO and everything on port 3. `esp32sim_uart_pins` / `esp32sim_uart_baud` read
+  upstream's `uart_route` (`UartPins::C6`: U0TXD / U1TXD signal 6 / 9, UART0's own pads 16 / 17).
+- `esp32sim_adc_set` on GPIO0..6 (ADC1 CH0..6) through upstream's `analog_set`; Jumperly mode
+  turns on the straight line (mV * 4095 / 3100 at 11 dB, clamped at 4095), as J5 on the C3.
+- `esp32sim_pwm_take`: the LEDC's six channels on signals 0..5 (`esp32c6/src/pwm.rs`), clocked by
+  PCR (PCR_LEDC_CONF / PCR_LEDC_SCLK_CONF). A channel or timer write with PARA_UP (CHn_CONF0 bit 4,
+  TIMERn_CONF bit 26) or a write of those two PCR registers checks the channels; a hardware fade's
+  steps reach the host after each peripheral tick. The MCPWM is not tapped.
+- `esp32sim_reset` reboots the chip as a guest software reset does (the `chip reset` log line).
+  It keeps Jumperly mode, the pin watch and its mask, the circuit's input levels (upstream's
+  `Gpio::restore_external`), the ADC voltages with the straight line, and reports the pins the
+  reset released and every running PWM channel as off at the reset's cycle.
+- Not yet (the trait's defaults): `esp32sim_rmt_take` is empty, `esp32sim_bus_host` is accepted
+  but no transaction waits for the host and `esp32sim_bus_service` runs none, no Wi-Fi link
+  (the Wi-Fi exports answer as without an access point), `esp32sim_set_mac` and
+  `esp32sim_chip_temp_set` refuse, BLE needs another chip. No host I2S, octal flash, DAC or touch.
+
+Outside Jumperly mode the C6 runs as before: the hooks test an `Option` that stays `None`.
+`wasm/tests/jumperly.rs` (`c6_*`) runs the `c6-*` fixtures (`esp32:esp32:XIAO_ESP32C6`): the
+user LED on GPIO15 a period apart with the slice ending at its edge, the state words after
+`pinMode` (INPUT_PULLUP, INPUT_PULLDOWN, OUTPUT, OUTPUT_OPEN_DRAIN), RISING / FALLING / CHANGE
+interrupts from host inputs, Serial0, Serial1 at 9600 on matrix pads and USB-Serial/JTAG in both
+directions, `analogRead` on GPIO0..6, `analogWrite`, `ledcWrite` and `ledcWriteTone` as PWM events,
+and a host reset that keeps the host's state.

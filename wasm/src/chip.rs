@@ -247,11 +247,39 @@ mod tests {
 
         let c6 = new("esp32c6");
         // SAFETY: the test owns the live emulator until it deletes it.
-        assert!(unsafe { &mut *c6 }.m.chip_mut().is_none(), "the C6 has no host ABI");
+        assert!(unsafe { &mut *c6 }.m.chip_mut().is_some(), "the C6 has a host ABI (Jumperly patch J37)");
         unsafe { esp32sim_delete(c6) };
-        let p4 = new("esp32p4");
+        for board in ["esp32p4", "esp32p4+c6"] {
+            let p4 = new(board);
+            // SAFETY: the test owns the live emulator until it deletes it.
+            assert!(unsafe { &mut *p4 }.m.chip_mut().is_none(), "the P4 has no host ABI, nor its C6 co-processor: {board}");
+            unsafe { esp32sim_delete(p4) };
+        }
+    }
+
+    /// Jumperly patch J37: the ESP32-C6 has the core of the host ABI: GPIO0..30 (SOC_GPIO_PIN_COUNT
+    /// 31, ESP-IDF 5.5 soc/esp32c6/include/soc/soc_caps.h:191), two HP UARTs (SOC_UART_HP_NUM 2,
+    /// :511) and USB-Serial/JTAG as on the C3, the 160 MHz clock. The bus bridges, RMT, the radio,
+    /// the MAC and the temperature sensor keep the defaults (part 2).
+    #[test]
+    fn c6_has_host_abi() {
+        let c6 = new("esp32c6");
         // SAFETY: the test owns the live emulator until it deletes it.
-        assert!(unsafe { &mut *p4 }.m.chip_mut().is_none(), "the P4 has no host ABI");
-        unsafe { esp32sim_delete(p4) };
+        let c = unsafe { &mut *c6 }.m.chip_mut().expect("the C6 has a host ABI");
+        assert_eq!((c.pins(), c.console_ports(), c.cpu_hz()), (31, 2, 160_000_000));
+        assert!(c.take_pin_events().is_empty() && c.take_rmt().is_empty() && c.take_pwm().is_empty());
+        assert!(!c.set_pin_watch(1), "outside Jumperly mode");
+        assert!(!c.adc_set(0, 1000), "outside Jumperly mode");
+        assert!(c.i2s(0).is_none() && !c.flash_octal(true), "no host I2S, no octal flash");
+        assert!(!c.touch_set(4, true) && c.take_dac().is_empty(), "no touch pads, no DAC");
+        assert_eq!(c.uart_in(2, b"x"), None, "the C6 has two HP UARTs");
+        assert_eq!(c.gpio_in_pin(9999), 255);
+        assert!(c.wifi_link().is_none() && c.ble().is_none(), "part 2 / T8");
+        assert!(!c.set_mac([2, 0, 0, 0, 0, 1]) && !c.chip_temp_set(2500), "part 2");
+        assert!(!c.bus_pending() && c.bus_service() == 0, "no bus bridges yet");
+        c.jumperly_mode();
+        assert!(c.set_pin_watch(u64::MAX));
+        assert!(c.adc_set(0, 1000) && c.adc_set(6, 1000) && !c.adc_set(7, 1000), "ADC1 CH0..6 = GPIO0..6");
+        unsafe { esp32sim_delete(c6) };
     }
 }
