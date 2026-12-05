@@ -14,6 +14,29 @@ const HEAP_SIZE: u32 = 512 + 16 * 288;
 const INVALID_ARG: u32 = 0x102;
 const INVALID_STATE: u32 = 0x103;
 
+/// How the image's controller library initializes its packet pools.
+#[derive(Clone, Copy, Default)]
+struct PoolAbi {
+    /// The mempool initializer the controller library links.
+    init: &'static str,
+    /// The `mp_flags` bit that `r_os_msys_get_pkthdr` requires of a registered pool.
+    packet_flag: u8,
+}
+/// ESP-IDF v5.5.4 (Arduino-ESP32 3.3.8): the controller library's own `r_os_mempool_init`;
+/// `r_ble_ll_mem_msys_init` ORs bit 1 into `mp_flags` and `r__os_msys_find_pool` selects that pool
+/// for packet headers (docs/evidence/ble-s3-c3-c6-2026-10-02/c6-followup.json, "abi").
+const LIBRARY_POOL: PoolAbi = PoolAbi { init: "r_os_mempool_init", packet_flag: 2 };
+/// ESP-IDF v5.5.5 (Arduino-ESP32 3.3.12): the controller library has no `r_os_mempool_init` and
+/// imports the host port's `os_mempool_init` instead (esp32c6-libs 3.3.12: libble_app.a
+/// ble_ll_mem.c.o, defined in libbt.a os_mempool.c.obj, declared in
+/// bt/porting/include/os/os_mempool.h:213 with `mp_flags` still at offset 10). Its
+/// `r__os_msys_find_pool` (+0x14..+0x26) takes a pool only when `(mp_flags >> 5) & 1` equals its
+/// second argument, which `r_os_msys_get_pkthdr` passes as 1 (+0x0e), and never one with bits 5 and
+/// 6 both set; `r_ble_ll_mem_msys_init` gives its own packet pools `os_mempool_flags_set(mp, 0x30)`
+/// (+0xea..+0xf0). Bit 5 is `OS_MEMPOOL_F_LOW_PRIO` (os_mempool.h:105); `os_memblock_get` and
+/// `os_memblock_put` test only bits 0 and 3.
+const PORT_POOL: PoolAbi = PoolAbi { init: "os_mempool_init", packet_flag: 0x20 };
+
 #[derive(Clone, Copy)]
 enum Hook {
     Init,
@@ -50,6 +73,7 @@ pub struct Ble {
     pub hooks: Vec<u32>,
     kinds: HashMap<u32, Hook>,
     symbols: HashMap<&'static str, u32>,
+    pool: PoolAbi,
     base: u32,
     init_step: u8,
     status: u32,
@@ -100,7 +124,6 @@ impl Ble {
             "calloc",
             "malloc",
             "free",
-            "r_os_mempool_init",
             "r_os_mbuf_pool_init",
             "r_os_msys_register",
             "r_os_msys_get_pkthdr",
@@ -109,6 +132,11 @@ impl Ble {
             "xTaskCreatePinnedToCore",
             "vTaskDelay",
         ] { next.symbols.insert(name, get(name)?); }
+        let pool = if symbols.contains_key(LIBRARY_POOL.init) { LIBRARY_POOL } else { PORT_POOL };
+        let init = symbols.get(pool.init).copied()
+            .ok_or_else(|| format!("BLE requires ELF symbol {} or {}", LIBRARY_POOL.init, PORT_POOL.init))?;
+        next.symbols.insert(pool.init, init);
+        next.pool = pool;
         next.kinds.insert(base + INIT_NEXT, Hook::InitNext);
         next.kinds.insert(base + TASK_NEXT, Hook::TaskNext);
         next.hooks = next.kinds.keys().copied().collect();
@@ -224,11 +252,13 @@ fn init_next(cpu: &mut Cpu, bus: &mut SocBus) {
         7 if ram(result, HEAP_SIZE as usize) && result & 3 == 0 => {
             bus.ble.heap = result;
             bus.load_bytes(result + 48, b"ble\0").unwrap();
-            call(cpu, bus, "r_os_mempool_init", &[result, 16, 288, result + 512, result + 48]);
+            let init = bus.ble.pool.init;
+            call(cpu, bus, init, &[result, 16, 288, result + 512, result + 48]);
         }
         8 => {
-            // ESP-IDF's r_os_msys_get_pkthdr selects pools with mp_flags bit 1 set.
-            bus.load_bytes(heap + 10, &[2]).unwrap();
+            // r_os_msys_get_pkthdr only selects pools with the library's packet flag in mp_flags.
+            let flag = bus.ble.pool.packet_flag;
+            bus.load_bytes(heap + 10, &[flag]).unwrap();
             call(cpu, bus, "r_os_mbuf_pool_init", &[heap + 32, heap, 288, 16]);
         }
         9 => call(cpu, bus, "r_os_msys_register", &[heap + 32]),
@@ -593,6 +623,57 @@ mod tests {
         assert_eq!(cpu.x[10], 0);
         assert!(bus.ble.task_created);
         assert_eq!(bus.ble.status, 1);
+    }
+
+    /// Runs controller init to its return; the mempool initializer called and the `mp_flags`
+    /// byte the packet pool had when `r_os_mbuf_pool_init` was called.
+    fn pool_init(bus: &mut SocBus, symbols: &HashMap<String, u32>) -> (String, u8) {
+        let mut cpu = caller(ENTRY, SRAM_LOW + 0x100);
+        let (mut mempool, mut flag) = (String::new(), 0);
+        for _ in 0..150 {
+            if cpu.pc == RETURN { break; }
+            if intercept(&mut cpu, bus) { continue; }
+            let Some((name, _)) = symbols.iter().find(|(_, pc)| **pc == cpu.pc) else {
+                assert!(cpu.step(bus).trap().is_none());
+                continue;
+            };
+            let result = match name.as_str() {
+                "npl_freertos_funcs_get" | "nimble_port_get_dflt_eventq" => SRAM_LOW + 0x200,
+                "calloc" => HEAP,
+                "r_os_mempool_init" | "os_mempool_init" => {
+                    assert_eq!(&cpu.x[10..15], &[HEAP, 16, 288, HEAP + 512, HEAP + 48]);
+                    mempool = name.clone();
+                    0
+                }
+                "r_os_mbuf_pool_init" => {
+                    flag = bus.read8_unpriced(HEAP + 10).unwrap();
+                    0
+                }
+                "xTaskCreatePinnedToCore" => 1,
+                _ => 0,
+            };
+            cpu.return_from_stub(bus, result);
+        }
+        assert_eq!((cpu.pc, cpu.x[10], bus.ble.status), (RETURN, 0, 1));
+        (mempool, flag)
+    }
+
+    #[test]
+    fn idf_5_5_5_pool_uses_the_port_mempool_init_and_the_low_priority_flag() {
+        let (mut bus, mut symbols) = fixture();
+        let pc = symbols.remove("r_os_mempool_init").unwrap();
+        assert_eq!(bus.ble.enable(&symbols, 0x200, "v5.5.5").unwrap_err(), "BLE requires ELF symbol r_os_mempool_init or os_mempool_init");
+        symbols.insert("os_mempool_init".into(), pc);
+        bus.ble.enable(&symbols, 0x200, "v5.5.5").unwrap();
+        assert_eq!(pool_init(&mut bus, &symbols), ("os_mempool_init".into(), 0x20));
+    }
+
+    #[test]
+    fn idf_5_5_4_pool_keeps_the_library_mempool_init_when_both_are_linked() {
+        let (mut bus, mut symbols) = fixture();
+        symbols.insert("os_mempool_init".into(), FLASH_LOW + 0x1c00);
+        bus.ble.enable(&symbols, 0x200, "v5.5.4").unwrap();
+        assert_eq!(pool_init(&mut bus, &symbols), ("r_os_mempool_init".into(), 2));
     }
 
     #[test]
