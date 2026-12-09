@@ -2284,8 +2284,9 @@ fn assert_lines_in_order(text: &str, lines: &[&str]) {
 }
 
 /// `esp8266-esp01s-info` (built for 1 MB: `eesz=1M64`, header `e9 02 03 20`) on the ESP-01S: the
-/// chip the sketch reads is 1 MB. `id`: `Flash::jedec_id()` of 1 MB, 0x40ef | 20 << 16; `real`:
-/// 1 << 0x14; `ide`, `mode`, `speed`: the image header; `ok`: real == ide; `fs` and `eeprom`:
+/// chip the sketch reads is 1 MB. `id`: `Flash::jedec_id()` of the module's EON EN25Q80B, its
+/// maker and type 1C 30 (`esp8266::board::esp01s::FLASH_VENDOR`, datasheet Rev. B table 5) and
+/// the capacity byte of 1 MB, 0x301c | 20 << 16 = 0x14301c, low byte first; `real`: 1 << 0x14; `ide`, `mode`, `speed`: the image header; `ok`: real == ide; `fs` and `eeprom`:
 /// `eagle.flash.1m64.ld`; `past=fail`: the ROM's `SPIRead` past the end of the flash fails; the
 /// counters as `esp8266-storage` keeps them (blank at the first boot, then 1 and 2).
 #[test]
@@ -2294,7 +2295,7 @@ fn esp01s_board_has_1_mb_of_flash() {
     let mut e = Emu::boot_esp8266_board("esp01s", 1, "esp01s-info");
     let text = e.run_esp8266_until("done", 8_000_000);
     assert_lines_in_order(&text, &[
-        "id=1440ef real=1048576 ide=1048576",
+        "id=14301c real=1048576 ide=1048576",
         "mode=3 speed=40000000 ok=1",
         "fs=eb000-fb000 eeprom=fb000",
         "adc=0",
@@ -2307,7 +2308,9 @@ fn esp01s_board_has_1_mb_of_flash() {
     assert!(!take_native_log().iter().any(|l| l.contains("the ESP-01S has 1 MB of flash")), "1 MB was asked");
 }
 
-/// The same image on the ESP-12F (`esp8266`): its 4 MB chip, as before J41.
+/// The same image on the ESP-12F (`esp8266`): its 4 MB chip, as before J41. `id`: the model's
+/// Winbond EF 40 and the capacity byte of 4 MB, 0x40ef | 22 << 16 = 0x1640ef; `real`: 1 << 0x16;
+/// `ok=0`: real != ide; `past=ok`: 0x100000 is inside the chip.
 #[test]
 fn esp8266_board_keeps_4_mb_for_the_same_image() {
     let mut e = Emu::boot_esp8266_board("esp8266", 4, "esp01s-info");
@@ -2315,22 +2318,30 @@ fn esp8266_board_keeps_4_mb_for_the_same_image() {
     assert_lines_in_order(&text, &["id=1640ef real=4194304 ide=1048576", "mode=3 speed=40000000 ok=0", "past=ok"]);
 }
 
-/// An image larger than the ESP-01S's 1 MB does not load; one of exactly 1 MB does.
+/// An image larger than the ESP-01S's 1 MB does not load; one of exactly 1 MB does. The board has
+/// 1 MB whatever `flash_mb` asks: the host sizes the flash from the image, ceil(((1 << 20) + 4096)
+/// / (1 << 20)) = 2 MB for the larger one, and the board still refuses it, under both names, with
+/// the size note in the log.
 #[test]
 fn esp01s_refuses_an_image_larger_than_its_flash() {
     let blink = read("fixtures/bin/esp8266-esp01s-blink.bin");
-    for (len, rc) in [((1 << 20) + 4096, 1), (1 << 20, 0)] {
-        let mut flash = blink.clone();
-        flash.resize(len, 0xff);
-        let board = "esp01s";
-        // SAFETY: the board name is readable for the call; the pointer is checked for null.
-        let e = unsafe { esp32sim_new(board.as_ptr(), board.len(), 1, 0) };
-        assert!(!e.is_null());
-        let emu = Emu(e);
-        // SAFETY: `e` is live and exclusively ours; the buffer is readable for the call.
-        unsafe {
-            assert_eq!(esp32sim_jumperly_mode(emu.0), 0);
-            assert_eq!(esp32sim_load(emu.0, 5, flash.as_ptr(), flash.len()), rc, "{len} bytes");
+    for board in ["esp01s", "esp-01s"] {
+        for (flash_mb, len, rc) in [(1, (1 << 20) + 4096, 1), (1, 1 << 20, 0), (2, (1 << 20) + 4096, 1), (2, 1 << 20, 0)] {
+            take_native_log();
+            let mut flash = blink.clone();
+            flash.resize(len, 0xff);
+            // SAFETY: the board name is readable for the call; the pointer is checked for null.
+            let e = unsafe { esp32sim_new(board.as_ptr(), board.len(), flash_mb, 0) };
+            assert!(!e.is_null());
+            let emu = Emu(e);
+            // SAFETY: `e` is live and exclusively ours; the buffer is readable for the call.
+            unsafe {
+                assert_eq!(esp32sim_jumperly_mode(emu.0), 0);
+                assert_eq!(esp32sim_load(emu.0, 5, flash.as_ptr(), flash.len()), rc, "{board}, flash_mb {flash_mb}, {len} bytes");
+            }
+            let notes: Vec<_> = take_native_log().into_iter().filter(|l| l.contains("the ESP-01S has 1 MB of flash")).collect();
+            let want: &[&str] = if flash_mb == 1 { &[] } else { &["[emu] esp8266: the ESP-01S has 1 MB of flash, not 2 MB"] };
+            assert_eq!(notes, want, "{board}, flash_mb {flash_mb}");
         }
     }
 }

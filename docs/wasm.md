@@ -714,8 +714,10 @@ CPU2X, so `esp32sim_cpu_hz` stays 80 MHz.
 Jumperly patch J41. `esp32sim_new("esp01s", ...)` (also `esp-01s`) builds the same ESP8266 on an
 Ai-Thinker ESP-01S: the board `esp01s` of crate `esp8266` (the LED on GPIO2) and always 1 MB of
 flash (`esp8266::board::esp01s::FLASH_BYTES`; another `flash_mb` is logged as `[emu] esp8266: the
-ESP-01S has 1 MB of flash, not <n> MB` and ignored). The flash model answers the JEDEC ID with
-capacity byte 0x14, so a sketch built for 1 MB (`eesz=1M64`) reads `ESP.getFlashChipRealSize()` =
+ESP-01S has 1 MB of flash, not <n> MB` and ignored, also when the host sized it from a larger
+image). The flash model answers the JEDEC ID of the module's EON EN25Q80B, 1C 30 14
+(`esp8266::board::esp01s::FLASH_VENDOR` and capacity byte 0x14; `ESP.getFlashChipId()` = 0x14301c,
+`ESP.getFlashChipVendorId()` = 0x1c), so a sketch built for 1 MB (`eesz=1M64`) reads `ESP.getFlashChipRealSize()` =
 1048576 and `ESP.checkFlashConfig()` true, and the ROM's `SPIRead` past 0x100000 fails. An image
 larger than 1 MB does not load (`esp32sim_load` kind 5 returns 1). Everything else is the
 ESP-12F's ABI below; the strings `esp8266`, `esp12f` and `esp-12f` keep their 4 MB.
@@ -780,7 +782,7 @@ the host's power-on reset clearing it (and a C3 refusing the cause), `WiFi.begin
 deep sleep with its note and GPIO16, IO0 held low at boot, an image with a bad checksum (code 8 and
 its line, once, until a reset) and an unmodelled ROM entry's line. J41's tests run the 1 MB
 `esp8266-esp01s-*` fixtures (`eesz=1M64`): the flash and storage lines on `esp01s` and on
-`esp8266`, and an image larger than 1 MB refused.
+`esp8266`, and an image larger than 1 MB refused under both names, also with `flash_mb` 2.
 
 ## ESP32-C6 in the Jumperly ABI
 
