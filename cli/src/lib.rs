@@ -579,6 +579,7 @@ fn setup_esp8266(o: &Opts) -> esp8266::Machine {
     if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
     let board = if o.board == "atech14" { "none" } else { o.board.as_str() };   // the S3 default means "bare module" here
     m.bus.board = esp8266::board::make_board(board).unwrap_or_else(|| usage_error(&format!("--board {board}: esp12f, esp01s or none on the ESP8266")));
+    m.bus.flash.vendor = esp8266::board::flash_vendor(board);   // the JEDEC id's maker and type; the capacity follows the size
     m.bus.rom.strict = o.rom_strict;
     for (flag, on) in [("--wifi", o.wifi.is_some()), ("--ble", o.ble || o.ble_full), ("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--psram-mb", o.psram_mb.is_some()), ("--flash-octal", o.flash_octal), ("--efuse-regs", o.efuse_regs.is_some()), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
         if on { eprintln!("{} is not available on the ESP8266", flag); std::process::exit(2); }

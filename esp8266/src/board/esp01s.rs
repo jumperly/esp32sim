@@ -13,6 +13,11 @@ use esp_soc::BoardModel;
 pub const PIN_LED: u8 = 2;
 /// The module's SPI flash: 8 Mbit.
 pub const FLASH_BYTES: usize = 1 << 20;
+/// The manufacturer and memory-type bytes of the module's flash (`Flash::vendor`, low byte first).
+/// The specification names only the size; the module this board follows (photographed) carries a
+/// chip marked "cFeon Q80B-104HIP", the EON EN25Q80B, which answers 9Fh with 1Ch, then 3014h
+/// (EN25Q80B datasheet Rev. B, 2013-10-16, table 5). Copies may carry another maker's chip.
+pub const FLASH_VENDOR: u16 = 0x301c;
 
 /// The Ai-Thinker ESP-01S module.
 pub struct Esp01s;

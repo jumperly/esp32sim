@@ -96,8 +96,9 @@ const FLASHCHIP_DATA: u32 = 0x3fff_c718;
 const XTOS_DEFAULTS: [(u32, &str); 3] = [(1, "_xtos_syscall_handler"), (4, "_xtos_l1int_handler"), (5, "_xtos_alloca_handler")];
 
 /// What the ROM's reset handler leaves in its DRAM before it loads an image. Model choices where
-/// the ROM's values are not published: the flash's JEDEC id is a Winbond W25Q-series one (EF 40,
-/// capacity byte log2(size)), the status mask 0xFFFF.
+/// the ROM's values are not published: the flash's JEDEC id is `Flash::jedec_id` (the board's
+/// maker and type, a Winbond W25Q-series EF 40 by default; capacity byte log2(size)), the status
+/// mask 0xFFFF.
 fn rom_data_init(bus: &mut SocBus) {
     let rom = |name| super::ENTRIES.iter().find(|e| e.name == name).map(|e| e.addr).unwrap();
     let mut words: Vec<(u32, u32)> = (0..64).map(|i| {
