@@ -574,11 +574,11 @@ fn setup_c3(o: &Opts) -> esp32c3::Machine {
 }
 
 fn setup_esp8266(o: &Opts) -> esp8266::Machine {
-    // 5C:CF:7F is an Espressif OUI; the rest is made up
-    let mut m = esp8266::machine(o.mac.unwrap_or([0x5c, 0xcf, 0x7f, 0x00, 0x11, 0x22]), o.flash_mb.unwrap_or(4) << 20);
+    // 5C:CF:7F is an Espressif OUI; the rest is made up. The ESP-01S has 1 MB of flash, the ESP-12F 4 MB
+    let mut m = esp8266::machine(o.mac.unwrap_or([0x5c, 0xcf, 0x7f, 0x00, 0x11, 0x22]), o.flash_mb.unwrap_or(if matches!(o.board.as_str(), "esp01s" | "esp-01s") { 1 } else { 4 }) << 20);
     if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
     let board = if o.board == "atech14" { "none" } else { o.board.as_str() };   // the S3 default means "bare module" here
-    m.bus.board = esp8266::board::make_board(board).unwrap_or_else(|| usage_error(&format!("--board {board}: esp12f or none on the ESP8266")));
+    m.bus.board = esp8266::board::make_board(board).unwrap_or_else(|| usage_error(&format!("--board {board}: esp12f, esp01s or none on the ESP8266")));
     m.bus.rom.strict = o.rom_strict;
     for (flag, on) in [("--wifi", o.wifi.is_some()), ("--ble", o.ble || o.ble_full), ("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--psram-mb", o.psram_mb.is_some()), ("--flash-octal", o.flash_octal), ("--efuse-regs", o.efuse_regs.is_some()), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
         if on { eprintln!("{} is not available on the ESP8266", flag); std::process::exit(2); }
