@@ -7,20 +7,30 @@ pub const SECTOR: usize = 0x1000;
 /// FLASH_BLOCK_SIZE, the erase unit of `SPIEraseBlock`.
 pub const BLOCK: usize = 0x1_0000;
 
-pub struct Flash { pub bytes: Vec<u8> }
+/// The manufacturer and memory-type bytes of a Winbond W25Q-series chip (EF 40), low byte first:
+/// the model's choice where the board does not name its flash, the parts ESP-12F modules commonly
+/// carry.
+pub const WINBOND_W25Q: u16 = 0x40ef;
+
+pub struct Flash {
+    pub bytes: Vec<u8>,
+    /// The manufacturer (low byte) and memory-type bytes of the JEDEC id: the board's chip
+    /// (`board::flash_vendor`), else `WINBOND_W25Q`.
+    pub vendor: u16,
+}
 
 impl Flash {
     /// An erased chip of `size` bytes.
-    pub fn new(size: usize) -> Self { Flash { bytes: vec![0xff; size] } }
+    pub fn new(size: usize) -> Self { Flash { bytes: vec![0xff; size], vendor: WINBOND_W25Q } }
     pub fn len(&self) -> usize { self.bytes.len() }
     pub fn is_empty(&self) -> bool { self.bytes.is_empty() }
 
     /// The JEDEC id the chip answers RDID (0x9F) with, as the SPI0 W0 register and the ROM's
     /// `flashchip->deviceId` (spi_flash.h:40-41) hold it: manufacturer, memory type, capacity
     /// (log2 of the size), low byte first; cores/esp8266/Esp.cpp:286 takes the vendor from the
-    /// low byte and :291 the size as `1 << (id >> 16 & 0xff)`. Model choice: a Winbond W25Q-series
-    /// id (EF 40 xx), the parts ESP-12F modules commonly carry.
-    pub fn jedec_id(&self) -> u32 { 0x40ef | (self.bytes.len().max(1).ilog2() << 16) }
+    /// low byte and :291 the size as `1 << (id >> 16 & 0xff)`. The first two bytes are `vendor`,
+    /// the capacity byte follows the size.
+    pub fn jedec_id(&self) -> u32 { u32::from(self.vendor) | (self.bytes.len().max(1).ilog2() << 16) }
 
     /// `out.len()` bytes from `off`; false (and `out` untouched) past the end.
     pub fn read(&self, off: u32, out: &mut [u8]) -> bool {
@@ -82,5 +92,15 @@ mod tests {
         assert!(f.load(2 * BLOCK - 1, &[1, 2]).is_err());
         f.load(0, &[1, 2]).unwrap();
         assert_eq!(&f.bytes[..2], &[1, 2]);
+    }
+
+    #[test]
+    fn the_jedec_id_is_the_vendor_bytes_and_the_capacity_of_the_size() {
+        // low byte first: manufacturer, memory type, log2(size)
+        assert_eq!(Flash::new(4 << 20).jedec_id(), 0x16_40ef, "Winbond EF 40 by default");
+        let mut f = Flash::new(1 << 20);
+        assert_eq!(f.jedec_id(), 0x14_40ef);
+        f.vendor = 0x301c;
+        assert_eq!(f.jedec_id(), 0x14_301c, "another maker and type, the same capacity byte");
     }
 }
