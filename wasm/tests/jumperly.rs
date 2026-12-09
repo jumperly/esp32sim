@@ -1876,12 +1876,16 @@ type Esp8266Run = (Vec<(u64, u8, u32)>, Vec<(u64, u32, bool, f64, f64)>, String)
 
 impl Emu {
     fn boot_esp8266(app: &str) -> Emu { Emu::boot_esp8266_with(app, |_| {}) }
-    /// `fixtures/bin/esp8266-<app>.bin` as the whole flash at 0x0, booted from the modelled ROM (no
-    /// ROM ELF), calling `setup` after the image is loaded and before boot.
-    fn boot_esp8266_with(app: &str, setup: impl FnOnce(*mut esp32sim_wasm::Emu)) -> Emu {
-        let board = "esp8266";
+    /// `boot_esp8266_on` on the ESP-12F (`esp8266`, 4 MB of flash).
+    fn boot_esp8266_with(app: &str, setup: impl FnOnce(*mut esp32sim_wasm::Emu)) -> Emu { Emu::boot_esp8266_on("esp8266", 4, app, setup) }
+    /// Jumperly patch J41: `app` on the ESP8266 board `board` (`esp8266`, `esp01s`), `flash_mb` asked of `esp32sim_new`.
+    fn boot_esp8266_board(board: &str, flash_mb: u32, app: &str) -> Emu { Emu::boot_esp8266_on(board, flash_mb, app, |_| {}) }
+    /// `fixtures/bin/esp8266-<app>.bin` as the whole flash at 0x0 of the ESP8266 board `board`,
+    /// booted from the modelled ROM (no ROM ELF), calling `setup` after the image is loaded and
+    /// before boot.
+    fn boot_esp8266_on(board: &str, flash_mb: u32, app: &str, setup: impl FnOnce(*mut esp32sim_wasm::Emu)) -> Emu {
         // SAFETY: the board name is readable for the call; the pointer is checked for null.
-        let e = unsafe { esp32sim_new(board.as_ptr(), board.len(), 4, 0) };
+        let e = unsafe { esp32sim_new(board.as_ptr(), board.len(), flash_mb, 0) };
         assert!(!e.is_null());
         let emu = Emu(e);
         let flash = read(&format!("fixtures/bin/esp8266-{app}.bin"));
@@ -2266,6 +2270,69 @@ fn esp8266_unmodelled_rom_entry_logs_a_note_naming_it() {
     let lines: Vec<_> = log.iter().filter(|l| l.contains("unimplemented")).collect();
     assert_eq!(lines.len(), 1, "{log:?}");
     assert_eq!(lines[0], "[emu] rom: unimplemented ets_timer_arm (0x40002cc4) from 0x40100007: returns 0");
+}
+
+// ------------------------------------------------------------------ Jumperly patch J41: the ESP-01S
+
+/// The lines `text` must hold, each after the one before it.
+fn assert_lines_in_order(text: &str, lines: &[&str]) {
+    let mut rest = text;
+    for line in lines {
+        let at = rest.find(line).unwrap_or_else(|| panic!("no line {line:?} (in order) in:\n{text}"));
+        rest = &rest[at + line.len()..];
+    }
+}
+
+/// `esp8266-esp01s-info` (built for 1 MB: `eesz=1M64`, header `e9 02 03 20`) on the ESP-01S: the
+/// chip the sketch reads is 1 MB. `id`: `Flash::jedec_id()` of 1 MB, 0x40ef | 20 << 16; `real`:
+/// 1 << 0x14; `ide`, `mode`, `speed`: the image header; `ok`: real == ide; `fs` and `eeprom`:
+/// `eagle.flash.1m64.ld`; `past=fail`: the ROM's `SPIRead` past the end of the flash fails; the
+/// counters as `esp8266-storage` keeps them (blank at the first boot, then 1 and 2).
+#[test]
+fn esp01s_board_has_1_mb_of_flash() {
+    take_native_log();
+    let mut e = Emu::boot_esp8266_board("esp01s", 1, "esp01s-info");
+    let text = e.run_esp8266_until("done", 8_000_000);
+    assert_lines_in_order(&text, &[
+        "id=1440ef real=1048576 ide=1048576",
+        "mode=3 speed=40000000 ok=1",
+        "fs=eb000-fb000 eeprom=fb000",
+        "adc=0",
+        "past=fail",
+        "boot=1 eeprom=4294967295 littlefs=0 flash=4294967295",
+        "boot=2 eeprom=1 littlefs=1 flash=1",
+        "boot=3 eeprom=2 littlefs=2 flash=2",
+        "done",
+    ]);
+    assert!(!take_native_log().iter().any(|l| l.contains("the ESP-01S has 1 MB of flash")), "1 MB was asked");
+}
+
+/// The same image on the ESP-12F (`esp8266`): its 4 MB chip, as before J41.
+#[test]
+fn esp8266_board_keeps_4_mb_for_the_same_image() {
+    let mut e = Emu::boot_esp8266_board("esp8266", 4, "esp01s-info");
+    let text = e.run_esp8266_until("past=", 2_000_000);
+    assert_lines_in_order(&text, &["id=1640ef real=4194304 ide=1048576", "mode=3 speed=40000000 ok=0", "past=ok"]);
+}
+
+/// An image larger than the ESP-01S's 1 MB does not load; one of exactly 1 MB does.
+#[test]
+fn esp01s_refuses_an_image_larger_than_its_flash() {
+    let blink = read("fixtures/bin/esp8266-esp01s-blink.bin");
+    for (len, rc) in [((1 << 20) + 4096, 1), (1 << 20, 0)] {
+        let mut flash = blink.clone();
+        flash.resize(len, 0xff);
+        let board = "esp01s";
+        // SAFETY: the board name is readable for the call; the pointer is checked for null.
+        let e = unsafe { esp32sim_new(board.as_ptr(), board.len(), 1, 0) };
+        assert!(!e.is_null());
+        let emu = Emu(e);
+        // SAFETY: `e` is live and exclusively ours; the buffer is readable for the call.
+        unsafe {
+            assert_eq!(esp32sim_jumperly_mode(emu.0), 0);
+            assert_eq!(esp32sim_load(emu.0, 5, flash.as_ptr(), flash.len()), rc, "{len} bytes");
+        }
+    }
 }
 
 // ------------------------------------------------------------------ Jumperly patch J30: the die temperature

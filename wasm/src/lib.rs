@@ -127,7 +127,8 @@ unsafe fn text<'a>(ptr: *const u8, len: usize) -> &'a str {
 /// (a bare module) or `mosaico` (the ESP-Mosaico: its flash, PSRAM and eFuse as the CLI's
 /// `--board mosaico` sets them, its panel, touch, keys, motor and sensors) for the ESP32-S31, or
 /// `esp8266` / `esp12f` for the ESP8266 on an ESP-12F (Jumperly patch J29: 4 MB of flash whatever
-/// `flash_mb` asks, the whole image at 0x0, a ROM boot without a ROM ELF). Null on failure.
+/// `flash_mb` asks, the whole image at 0x0, a ROM boot without a ROM ELF), or `esp01s` for the
+/// ESP8266 on an ESP-01S (Jumperly patch J41: 1 MB of flash whatever `flash_mb` asks). Null on failure.
 /// Flash and PSRAM are each limited to 32 MiB, matching the browser configuration form.
 /// Classic ESP32 enables PSRAM only at 4 MiB; other sizes within the cap start without
 /// PSRAM (0 is the default), preserving existing callers' configurations.
@@ -169,8 +170,16 @@ pub unsafe extern "C" fn esp32sim_new(board: *const u8, board_len: usize, flash_
     } else {
         esp32::board::make_board(&board)
     };
-    // Jumperly patch J29: the ESP8266 on the ESP-12F module (4 MB of flash, an Espressif-OUI MAC).
-    let m = if matches!(board.as_str(), "esp8266" | "esp12f" | "esp-12f") {
+    // Jumperly patch J41: the ESP8266 on the Ai-Thinker ESP-01S (1 MB of flash).
+    let m = if matches!(board.as_str(), "esp01s" | "esp-01s") {
+        if flash_mb != 1 { log(&format!("[emu] esp8266: the ESP-01S has 1 MB of flash, not {flash_mb} MB")); }
+        let mut m = esp8266::machine([0x5c, 0xcf, 0x7f, 0x00, 0x11, 0x22], esp8266::board::esp01s::FLASH_BYTES);
+        m.bus.board = esp8266::board::make_board("esp01s").expect("the ESP-01S board");
+        m.console.mask = 2;
+        prepare(&mut m);
+        MachineKind::Esp8266(Box::new(m))
+    } else if matches!(board.as_str(), "esp8266" | "esp12f" | "esp-12f") {
+        // Jumperly patch J29: the ESP8266 on the ESP-12F module (4 MB of flash, an Espressif-OUI MAC).
         if flash_mb > 4 { log(&format!("[emu] esp8266: the ESP-12F has 4 MB of flash, not {flash_mb} MB")); }
         let mut m = esp8266::machine([0x5c, 0xcf, 0x7f, 0x00, 0x11, 0x22], 4 << 20);
         m.bus.board = esp8266::board::make_board("esp12f").expect("the ESP-12F board");
