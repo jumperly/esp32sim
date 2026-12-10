@@ -735,6 +735,15 @@ The Jumperly ABI (`wasm/src/chips/esp8266.rs`, `esp8266/src/jumperly.rs`):
   1 U0TXD (GPIO1, GPIO2 function 4, GPIO15 after `Serial.swap()`), 2 U0RXD (GPIO3, GPIO13 after the
   swap), 3 U1TXD (GPIO2), 4..7 HSPI MISO / MOSI / CLK / CS (GPIO12..15), 8 U0RTS, 9 U0CTS, 0x80 | f
   for any other function f. `esp32sim_gpio_in_pin` is always 255 (no matrix).
+- **The cycle of a pin event.** A change of a watched pin (not of a soft I2C pair, not of a pin in
+  PWM mode) ends the slice, and inside a scheduling round it cuts the round right after the
+  instruction that made it (J35), so the host answers with the circuit before the guest reads the
+  net again. Jumperly patch J42: such an event carries the cycle right after that instruction (the
+  cut round's end), not the round's start, so two edges are apart by exactly the cycles of the
+  instructions between them. The host's WS2812 decoder stands on that: Adafruit NeoPixel bit-bangs
+  the waveform by CCOUNT (1.15.5 `esp8266.c`: 31 or 63 cycles high, a 99-cycle bit at 80 MHz).
+  A round that is not cut (only a soft I2C pair changed) keeps its start as the stamp; the PWM
+  events keep the detector's own.
 - Console ports 0 (UART0) and 1 (UART1, transmit only: `esp32sim_uart_in` on port 1 takes nothing);
   `esp32sim_uart_pins` follows the IO_MUX functions (0: 1 / 3, or 15 / 13 swapped; 1: 2 / none);
   `esp32sim_uart_baud` is 80 MHz over the divider the sketch wrote, and 74880 for UART0 before that
@@ -782,7 +791,10 @@ the host's power-on reset clearing it (and a C3 refusing the cause), `WiFi.begin
 deep sleep with its note and GPIO16, IO0 held low at boot, an image with a bad checksum (code 8 and
 its line, once, until a reset) and an unmodelled ROM entry's line. J41's tests run the 1 MB
 `esp8266-esp01s-*` fixtures (`eesz=1M64`): the flash and storage lines on `esp01s` and on
-`esp8266`, and an image larger than 1 MB refused under both names, also with `flash_mb` 2.
+`esp8266`, and an image larger than 1 MB refused under both names, also with `flash_mb` 2. J42's
+test runs `esp8266-esp01s-rgb` (Adafruit NeoPixel, 16 pixels on GPIO2) at CPI 1 and 2: every high
+part and bit period of its bursts is inside the WS2812B datasheet's windows and the bits are the
+sketch's bytes.
 
 ## ESP32-C6 in the Jumperly ABI
 

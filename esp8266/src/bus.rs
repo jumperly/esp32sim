@@ -507,6 +507,8 @@ impl Bus for SocBus {
         self.clock_half = half & 1;
         self.cycles += half >> 1;
         self.periph.now = self.cycles;
+        let cut = self.pin_cut;
+        self.stamp_round_events(cut);   // Jumperly patch J42
         self.in_round = false;
         self.pin_cut = false;
         // FRC1 re-armed by an instruction of this round counts from here: the round ended right

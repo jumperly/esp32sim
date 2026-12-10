@@ -2346,6 +2346,87 @@ fn esp01s_refuses_an_image_larger_than_its_flash() {
     }
 }
 
+// ------------------------------------------------------------------ Jumperly patch J42: WS2812 bits
+
+/// The WS2812B datasheet's windows in 80 MHz cycles (12.5 ns): T0H 0.40 us +- 150 ns = 0.25..0.55
+/// us = 20..44 cycles, T1H 0.80 us +- 150 ns = 0.65..0.95 us = 52..76, the bit period 1.25 us +-
+/// 600 ns = 0.65..1.85 us = 52..148; a low stretch of 50 us (4000 cycles) or more ends a burst
+/// (the reset).
+const WS2812B_T0H: std::ops::RangeInclusive<u64> = 20..=44;
+const WS2812B_T1H: std::ops::RangeInclusive<u64> = 52..=76;
+const WS2812B_PERIOD: std::ops::RangeInclusive<u64> = 52..=148;
+const WS2812B_RESET_CYCLES: u64 = 50 * ESP8266_MHZ;
+
+/// The bursts of high pulses on `pin`: (rise, fall) cycles, a burst ends at a low stretch of
+/// `WS2812B_RESET_CYCLES` or more.
+fn pulse_bursts(ev: &[(u64, u8, u32)], pin: u8) -> Vec<Vec<(u64, u64)>> {
+    let mut bursts: Vec<Vec<(u64, u64)>> = Vec::new();
+    let mut rise = None;
+    for (c, high) in level_changes(ev, pin) {
+        match (high, rise) {
+            (true, _) => rise = Some(c),
+            (false, Some(r)) => {
+                let gap = bursts.last().and_then(|b| b.last()).map_or(u64::MAX, |&(_, f)| r - f);
+                if gap < WS2812B_RESET_CYCLES { bursts.last_mut().unwrap().push((r, c)); } else { bursts.push(vec![(r, c)]); }
+                rise = None;
+            }
+            (false, None) => {}
+        }
+    }
+    bursts
+}
+
+/// Jumperly patch J42: `esp8266-esp01s-rgb` (Adafruit NeoPixel 1.15.5, 16 pixels on GPIO2 of the
+/// ESP-01S) bit-bangs the waveform by the cycle counter (`esp8266.c`: T0H = F_CPU / 2500001 = 31
+/// cycles, T1H = F_CPU / 1250001 = 63, the period F_CPU / 800001 = 99 at F_CPU = 80 MHz). With
+/// each edge stamped right after the store that made it, every high part is in the T0H or T1H
+/// window and every period in the period window, at CPI 1 and 2 (`cpiFor` of the adapter: 80 and
+/// 40 MHz, quantum 256 / CPI), and the bits are the sketch's bytes: the first burst is `show()` of
+/// `setup()` (48 zero bytes), the second frame 0 (red, `00 ff 00` per pixel in GRB order). Before
+/// J42 an edge carried the start of its round, which is the end of the previous edge's: each high
+/// part measured the low part of the bit before.
+#[test]
+fn esp01s_neopixel_bits_meet_the_ws2812b_windows() {
+    let want: [Vec<u8>; 2] = [vec![0; 48], [0x00, 0xff, 0x00].repeat(16)];
+    for cpi in [1u32, 2] {
+        let mut e = Emu::boot_esp8266_on("esp01s", 1, "esp01s-rgb", |e| unsafe {
+            assert_eq!(esp32sim_set_approximate_jit_timing(e, cpi, 256 / cpi), 0);
+            assert_eq!(esp32sim_pin_watch(e, 0x1ffff, 0), 0);
+        });
+        let end = e.cycles() + 3_000_000 * ESP8266_MHZ;
+        let (mut ev, mut text) = (Vec::new(), String::new());
+        while e.cycles() < end && !text.contains("frame=1") {
+            assert_eq!(e.run((1_000 * ESP8266_MHZ) as u32), 0);
+            ev.extend(e.pin_events());
+            text += &e.uart(0);
+        }
+        assert!(text.contains("Ready") && text.contains("frame=0 c0=ff0000 c15=ff0000") && text.contains("frame=1"), "CPI {cpi}: {text}");
+        let bursts = pulse_bursts(&ev, 2);
+        let sizes: Vec<usize> = bursts.iter().map(Vec::len).collect();
+        let frames: Vec<&Vec<(u64, u64)>> = bursts.iter().filter(|b| b.len() == 16 * 24).collect();
+        assert!(frames.len() >= 2, "CPI {cpi}: bursts of {sizes:?} pulses");
+        // (min, max) of the high part of the 0 bits and of the 1 bits the sketch sent, and of the period
+        let mut stats = [(u64::MAX, 0u64); 3];
+        let mut note = |i: usize, v: u64| stats[i] = (stats[i].0.min(v), stats[i].1.max(v));
+        for (burst, bytes) in frames.iter().zip(&want) {
+            let sent = bytes.iter().flat_map(|b| (0..8).rev().map(move |i| b >> i & 1 != 0));
+            for (&(r, f), bit) in burst.iter().zip(sent) { note(usize::from(bit), f - r); }
+            for w in burst.windows(2) { note(2, w[1].0 - w[0].0); }
+        }
+        eprintln!("CPI {cpi}: high of 0 bits {:?}, high of 1 bits {:?}, period {:?} cycles; bursts {sizes:?}", stats[0], stats[1], stats[2]);
+        for (n, (burst, bytes)) in frames.iter().zip(&want).enumerate() {
+            for &(r, f) in burst.iter() {
+                assert!(WS2812B_T0H.contains(&(f - r)) || WS2812B_T1H.contains(&(f - r)), "CPI {cpi}, burst {n}: high part {} cycles at {r}", f - r);
+            }
+            for w in burst.windows(2) {
+                assert!(WS2812B_PERIOD.contains(&(w[1].0 - w[0].0)), "CPI {cpi}, burst {n}: period {} cycles at {}", w[1].0 - w[0].0, w[0].0);
+            }
+            let decoded: Vec<u8> = burst.chunks(8).map(|byte| byte.iter().fold(0u8, |acc, &(r, f)| acc << 1 | u8::from(WS2812B_T1H.contains(&(f - r))))).collect();
+            assert_eq!(&decoded, bytes, "CPI {cpi}, burst {n}");
+        }
+    }
+}
+
 // ------------------------------------------------------------------ Jumperly patch J30: the die temperature
 
 /// The `temp=` values a chip-temp fixture printed, in order; the driver logged no error on the way

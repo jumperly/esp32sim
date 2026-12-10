@@ -193,6 +193,9 @@ pub struct HostState {
     pub wifi_noted: bool,
     pub sleep_noted: bool,
     pub notes: Vec<&'static str>,
+    /// Jumperly patch J42: the index in `PinWatch::events` of the first event the running
+    /// scheduling round recorded (`SocBus::in_round`), until the round's tick.
+    pub round_events: Option<usize>,
 }
 
 /// The guest's open-drain drive: GPIO0..15 with ENABLE set and OUT clear are driven low.
@@ -277,7 +280,24 @@ impl SocBus {
         let skip = self.pwm_tap.as_ref().map_or(0, |d| d.pwm_pins());
         let quiet = self.soft_i2c.as_ref().filter(|i| i.active()).map_or(0, |i| i.pins());
         if let Some(w) = &mut self.pin_watch {
+            let before = w.events.len();
             if w.check(&self.periph, cycle, skip) & !quiet != 0 { self.slice_yield = true; self.pin_cut |= self.in_round; }
+            // Jumperly patch J42: remember where this round's events start (`stamp_round_events`)
+            if self.in_round && w.events.len() > before { self.jumperly.round_events.get_or_insert(before); }
+        }
+    }
+
+    /// Jumperly patch J42: a round that a watched pin change cut (`pin_cut`, J35) ended right after
+    /// the instruction that made it, which is `self.cycles` once the round's tick has counted it:
+    /// the events the round recorded at its start move there, so each edge carries its own cycle
+    /// (software WS2812 bits, Adafruit NeoPixel esp8266.c). A round that was not cut (only the
+    /// quiet soft I2C pins changed) keeps its stamps; the PWM detector keeps its own.
+    pub(crate) fn stamp_round_events(&mut self, cut: bool) {
+        let Some(from) = self.jumperly.round_events.take() else { return };
+        if !cut { return; }
+        let end = self.cycles;
+        if let Some(w) = &mut self.pin_watch {
+            for e in w.events.iter_mut().skip(from) { e.0 = end; }
         }
     }
 
@@ -395,6 +415,7 @@ impl SocBus {
         if let Some(d) = &mut self.pwm_tap { if d.reset(self.cycles) { self.slice_yield = true; } }
         self.jumperly.last_out = self.periph.gpio.output();
         self.jumperly.uart_div = [None; 2];
+        self.jumperly.round_events = None;   // Jumperly patch J42
         let low = driven_low(&self.periph);
         let pins = self.soft_i2c.as_mut().map_or(0, |i2c| { i2c.reset(low); i2c.pins() });
         self.jumperly.last_low = low & pins;
@@ -564,6 +585,47 @@ mod tests {
         assert!(b.pin_cut && esp_soc::SocBus::round_cut(&b) && b.block_break());
         b.tick(1);
         assert!(!b.pin_cut && !esp_soc::SocBus::round_cut(&b) && !b.block_break());
+    }
+
+    /// Jumperly patch J42: a round that a watched pin change cut ends right after that
+    /// instruction, so its events move from the round's start to the cycle its tick reaches.
+    /// `tick(n)` moves device time by n cycles here: `cpu_scale_half` is 2 without CPU2X (80 MHz),
+    /// n * 2 / 2. Before J42 the stamps were the rounds' starts, [0, 100, 131].
+    #[test]
+    fn a_change_that_cuts_its_round_is_stamped_at_the_round_end() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        b.pin_watch = Some(PinWatch::new(&b.periph, (1 << PINS) - 1));
+        b.write32(GPIO + 0x10, 1 << 4).unwrap();                         // ENABLE_W1TS, no round: low output
+        b.tick(100);
+        b.in_round = true;
+        b.write32(GPIO + 0x04, 1 << 4).unwrap();                         // OUT_W1TS: high, the round is cut
+        assert!(b.pin_cut);
+        b.tick(31);
+        b.in_round = true;
+        b.write32(GPIO + 0x08, 1 << 4).unwrap();                         // OUT_W1TC: low, the round is cut
+        assert!(b.pin_cut);
+        b.tick(68);
+        let w = b.pin_watch.as_ref().unwrap();
+        assert_eq!(w.events.iter().map(|e| e.0).collect::<Vec<_>>(), vec![0, 131, 199], "{:?}", w.events);
+        assert_eq!(w.events.iter().map(|e| e.2 & (state::OUT | state::ENABLE)).collect::<Vec<_>>(),
+                   vec![state::ENABLE, state::OUT | state::ENABLE, state::ENABLE]);
+    }
+
+    /// Jumperly patch J42: a round with a change of the quiet soft I2C pins only is not cut
+    /// (`pin_cut` stays clear, J29 / J35), and its events keep the round's start.
+    #[test]
+    fn a_round_not_cut_keeps_its_start_stamp() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        b.pin_watch = Some(PinWatch::new(&b.periph, (1 << PINS) - 1));
+        assert!(b.set_soft_i2c(4, 5, true));
+        b.set_soft_i2c_host(Some(Box::new(|_, op, _| u32::from(op < 2))));
+        b.tick(100);
+        b.in_round = true;
+        b.write32(GPIO + 0x10, 1 << 4).unwrap();                         // ENABLE_W1TS: SDA driven low
+        assert!(!b.pin_cut, "a quiet pin does not cut the round");
+        b.tick(40);
+        let w = b.pin_watch.as_ref().unwrap();
+        assert_eq!(w.events.iter().filter(|e| e.1 == 4).map(|e| e.0).collect::<Vec<_>>(), vec![100], "{:?}", w.events);
     }
 
     /// Jumperly patch J35: FRC1 times the PWM detector's edges only while DPORT 0x00 bit 0 routes
