@@ -744,6 +744,12 @@ The Jumperly ABI (`wasm/src/chips/esp8266.rs`, `esp8266/src/jumperly.rs`):
   the waveform by CCOUNT (1.15.5 `esp8266.c`: 31 or 63 cycles high, a 99-cycle bit at 80 MHz).
   A round that is not cut (only a soft I2C pair changed) keeps its start as the stamp; the PWM
   events keep the detector's own.
+- **The microsecond counter.** Jumperly patch J43: WDEV 0x3FF20C00 (`system_get_time`, so
+  `micros()` and `millis()`) and the 64-bit TSF count from the last reboot of any kind (a jump to
+  the reset vector, a watchdog, the RST pad, power-on), and the MAC's timer 1 (the SDK's soft
+  watchdog) takes its target on that counter: the NONOS SDK API guide has the system time return to
+  zero at `system_restart` and start from zero after the RST pad and power-on. The machine's cycle
+  count (`esp32sim_cycles`) and the RTC counter (0x6000071C) keep going.
 - Console ports 0 (UART0) and 1 (UART1, transmit only: `esp32sim_uart_in` on port 1 takes nothing);
   `esp32sim_uart_pins` follows the IO_MUX functions (0: 1 / 3, or 15 / 13 swapped; 1: 2 / none);
   `esp32sim_uart_baud` is 80 MHz over the divider the sketch wrote, and 74880 for UART0 before that
@@ -794,7 +800,8 @@ its line, once, until a reset) and an unmodelled ROM entry's line. J41's tests r
 `esp8266`, and an image larger than 1 MB refused under both names, also with `flash_mb` 2. J42's
 test runs `esp8266-esp01s-rgb` (Adafruit NeoPixel, 16 pixels on GPIO2) at CPI 1 and 2: every high
 part and bit period of its bursts is inside the WS2812B datasheet's windows and the bits are the
-sketch's bytes.
+sketch's bytes. J43's test resets `esp8266-esp01s-blink` with `esp32sim_reset_cause` 2 and 1: the
+first `millis()` it prints after each is the one of its first boot.
 
 ## ESP32-C6 in the Jumperly ABI
 

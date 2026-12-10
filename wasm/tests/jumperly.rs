@@ -2147,6 +2147,29 @@ fn esp8266_host_power_on_clears_rtc_memory_and_rst_keeps_it() {
     assert!(take_native_log().iter().any(|l| l.contains("chip reset") && l.contains("EXT_RESET")));
 }
 
+/// Jumperly patch J43: the SDK's microsecond counter (WDEV) starts over at a reset, and `millis()`
+/// with it: after the RST pad (cause 2) and after the host's power-on (cause 1) the first `t=` of
+/// `esp8266-esp01s-blink` is the one of its first boot, not the time since that boot.
+#[test]
+fn esp8266_millis_starts_over_after_a_reset() {
+    let first_t = |text: &str| -> u32 {
+        let line = text.lines().find(|l| l.starts_with("t=")).unwrap_or_else(|| panic!("no t= in {text}"));
+        line[2..].split_whitespace().next().unwrap().parse().unwrap_or_else(|_| panic!("{line}"))
+    };
+    let mut e = Emu::boot_esp8266_board("esp01s", 1, "esp01s-blink");
+    let text = e.run_esp8266(2_000_000).2;
+    let boot = first_t(&text);
+    assert!(boot < 500 && last_value(&text, "t") >= 1500, "{text}");
+    for cause in [2, 1] {
+        // SAFETY: `e.0` is live and exclusively ours.
+        assert_eq!(unsafe { esp32sim_reset_cause(e.0, cause) }, 0);
+        let text = e.run_esp8266(1_000_000).2;
+        assert!(text.contains(&format!("rst cause:{cause}")), "{text}");
+        let t = first_t(&text);
+        assert!(t.abs_diff(boot) <= 5, "cause {cause}: the first t={t} after the reset, t={boot} after the first boot: {text}");
+    }
+}
+
 /// A chip with one host reset refuses `esp32sim_reset_cause` (and says so); `esp32sim_reset` stays.
 #[test]
 fn c3_refuses_a_host_reset_cause() {

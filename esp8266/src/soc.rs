@@ -120,6 +120,7 @@ impl esp_soc::SocBus for SocBus {
         let mut old = std::mem::replace(&mut self.periph, Peripherals::new(mac));
         self.periph.misc.log_unknown = old.misc.log_unknown;
         self.periph.now = self.cycles;
+        self.periph.wdev.origin = self.cycles;   // Jumperly patch J43: the microsecond counter starts over
         let g = &mut self.periph.gpio;
         (g.host_driven, g.host_level, g.observe, g.events) = (old.gpio.host_driven, old.gpio.host_level, old.gpio.observe, std::mem::take(&mut old.gpio.events));
         match self.reset_kind {

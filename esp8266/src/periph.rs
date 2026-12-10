@@ -70,6 +70,7 @@ const TEIE_WDT: u32 = 1;
 const UIS: u32 = DPORT_BASE + 0x20020;
 /// WDEV 0x3FF20C00: the free-running microsecond counter `system_get_time` reads (digitake
 /// esp8266-emulator src/soc.c:500); 0x3FF21048/4C: the 64-bit TSF in microseconds (soc.c:503-504).
+/// Both count from the last reboot (Jumperly patch J43, `Wdev::origin`).
 pub const WDEV_US: u32 = WDEV_BASE + 0xC00;
 const WDEV_TSF_LO: u32 = WDEV_BASE + 0x1048;
 const WDEV_TSF_HI: u32 = WDEV_BASE + 0x104C;
@@ -640,7 +641,16 @@ impl Hspi {
 pub struct Dport { pub regs: RegMem, pub otp: [u32; 4] }
 /// WDEV (0x3FF20000..0x3FF40000): register memory with the counters, the random number register
 /// and the MAC's timer 1; the MAC's queues are plain memory, so no frame completes.
-pub struct Wdev { pub regs: RegMem, rng: u64, timer1: Option<u64> }
+pub struct Wdev {
+    pub regs: RegMem,
+    rng: u64,
+    timer1: Option<u64>,
+    /// Jumperly patch J43: the device cycle of the last reboot, where the microsecond counter and
+    /// the TSF start from zero (`SocBus::reboot` sets it). The NONOS SDK API guide: "System time
+    /// will return to zero because of system_restart, but RTC still goes on", and its reset table
+    /// has the system time start from zero after the RST pad and power-on too.
+    pub origin: u64,
+}
 
 /// The MAC interrupt (digitake esp8266-emulator src/soc.c:462-464, 487-493): status 0xC20, enable
 /// 0xC18, a write of ones to 0xC24 clears status bits; status & enable is interrupt 0, where the SDK
@@ -664,11 +674,15 @@ const WDEV_T1_ARMED: u32 = 1 << 31;
 const WDEV_INT_TIMER1: u32 = 1 << 26;
 
 impl Wdev {
-    /// The cycle timer 1 runs out at, from its registers (`now` the device time).
+    /// The microsecond counter at device time `now`: microseconds since the last reboot (J43).
+    fn us(&self, now: u64) -> u64 { now_us(now.saturating_sub(self.origin)) }   // Jumperly patch J43
+    /// The cycle timer 1 runs out at, from its registers (`now` the device time); the target is a
+    /// microsecond of the counter, which starts at the last reboot (J43).
     fn schedule_timer1(&mut self, now: u64) {
+        let origin = self.origin;
         self.timer1 = (self.regs.read(WDEV_T1_CTRL) & WDEV_T1_ARMED != 0).then(|| {
             let target = u64::from(self.regs.read(WDEV_T1_HI)) << 32 | u64::from(self.regs.read(WDEV_T1_LO));
-            target.saturating_mul(CPU_HZ / 1_000_000).max(now)
+            target.saturating_mul(CPU_HZ / 1_000_000).saturating_add(origin).max(now)   // Jumperly patch J43
         });
     }
     /// Timer 1 up to `now`: whether it ran out.
@@ -734,7 +748,7 @@ impl Peripherals {
             uart: [Uart::new(UART_LAYOUT), Uart::new(UART_LAYOUT)], frc1: Frc1::new(), frc2: Frc2::new(), wdt: Wdt::default(),
             rtc: Rtc::default(), gpio, io_mux, spi0: RegMem::default(), spi1: Hspi::default(),
             dport: Dport { regs: RegMem::default(), otp: otp_words(mac) },
-            wdev: Wdev { regs: RegMem::default(), rng: seed, timer1: None }, rf: RegMem::default(), other: RegMem::default(), misc: Misc::new(),
+            wdev: Wdev { regs: RegMem::default(), rng: seed, timer1: None, origin: 0 }, rf: RegMem::default(), other: RegMem::default(), misc: Misc::new(),
             now: 0, reset: None, cpu_scale_half: 2, pulses: 0, presented: 0, seen: HashSet::new(),
         }
     }
@@ -792,8 +806,9 @@ impl Peripherals {
             0x6000_0900..0x6000_0A00 => self.wdt.read(off - 0x900, now),
             DPORT_OTP..=DPORT_OTP_LAST => self.dport.otp[((addr - DPORT_OTP) / 4) as usize],
             UIS => u32::from(self.uart_irq(0)) | u32::from(self.uart_irq(1)) << 2,
-            WDEV_US | WDEV_TSF_LO => now_us(now) as u32,
-            WDEV_TSF_HI => (now_us(now) >> 32) as u32,
+            // Jumperly patch J43: counted from the last reboot
+            WDEV_US | WDEV_TSF_LO => self.wdev.us(now) as u32,
+            WDEV_TSF_HI => (self.wdev.us(now) >> 32) as u32,
             WDEV_RNG if !peek => self.wdev.random(),
             RF_NOISEFLOOR => self.rf.read(addr) & !NOISEFLOOR_BUSY,
             _ => {
@@ -1229,6 +1244,39 @@ mod tests {
         b.request_reset(RST_POWERON);
         assert_eq!(b.reboot([0; 6]), RST_POWERON);
         assert_eq!(get(&mut b), (0, 0, 0, 0));
+    }
+
+    /// Jumperly patch J43: the microsecond counter and the TSF start from zero at every reboot
+    /// (a jump to the reset vector, a watchdog, the RST pad, power-on), and timer 1's target is a
+    /// microsecond of that counter.
+    #[test]
+    fn wdev_counter_starts_from_zero_at_every_reboot_and_timer1_follows_it() {
+        use crate::rom::boot::{RST_EXT, RST_POWERON, RST_WDT};
+        use emu_core::Bus;
+        use esp_soc::SocBus as _;
+        let mut b = crate::bus::SocBus::new(1 << 20, [0; 6]);
+        let counters = |b: &mut crate::bus::SocBus| {
+            (b.read32(WDEV_US).unwrap(), b.read32(WDEV_TSF_LO).unwrap(), b.read32(WDEV_TSF_HI).unwrap())
+        };
+        b.tick(80 * 5000);
+        assert_eq!(counters(&mut b), (5000, 5000, 0));
+        for cause in [None, Some(RST_WDT), Some(RST_EXT), Some(RST_POWERON)] {
+            b.tick(80 * 3000);
+            match cause {
+                None => b.restart_from_reset_vector(),
+                Some(c) => b.request_reset(c),
+            }
+            b.reboot([0; 6]);
+            let start = b.cycles;
+            assert_eq!(counters(&mut b), (0, 0, 0), "{cause:?}");
+            b.tick(80 * 7);
+            assert_eq!(counters(&mut b), (7, 7, 0), "{cause:?}");
+            b.write32(WDEV_T1_LO, 100).unwrap();
+            b.write32(WDEV_T1_HI, 0).unwrap();
+            b.write32(WDEV_T1_CTRL, WDEV_T1_ARMED).unwrap();
+            assert_eq!(b.periph.next_event(), start + 80 * 100, "timer 1 at microsecond 100, {cause:?}");
+            b.write32(WDEV_T1_CTRL, 0).unwrap();
+        }
     }
 
     #[test]
