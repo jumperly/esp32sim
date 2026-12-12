@@ -1,3 +1,16 @@
+> **Jumperly fork.** This repository is the fork of
+> [mikroverk/esp32sim](https://github.com/mikroverk/esp32sim) that runs the ESP32 and ESP8266
+> boards of [Jumperly](https://jumperly.dev).
+>
+> Jumperly is an online circuit simulator for ESP32, Arduino and Raspberry Pi Pico: you wire a
+> board to parts on a canvas, write an Arduino sketch, a build server compiles it and the firmware
+> runs in the browser tab. This emulator, built to WebAssembly, is one of the cores that run the
+> firmware; the circuit editor, the parts and the build server are not in this repository.
+>
+> The branches and patches of the fork are listed in [UPSTREAM.md](UPSTREAM.md); changes of general
+> use go to the upstream project as pull requests.
+> The rest of this file is the upstream README.
+
 <p align="center">
   <img src="docs/assets/esp32sim-logo-icon.png" alt="esp32sim logo: a smiling chip in an emulator window" width="240">
 </p>
