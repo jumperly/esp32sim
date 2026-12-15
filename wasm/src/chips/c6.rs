@@ -203,8 +203,8 @@ impl JumperlyChip for esp32c6::Machine {
 
     fn take_notes(&mut self) -> Vec<String> { self.bus.notes.as_mut().map(esp32c6::jumperly::Notes::take).unwrap_or_default() }
 
-    /// Jumperly patch J44: the flash array and SPI1's changed sectors (taken from SPI1 before
-    /// `run_spi` clears its dirty ranges); the NimBLE init hook's bytes read as the original.
+    /// Jumperly patch J44: the flash array and SPI1's changed sectors (marked in SPI1 apart from
+    /// the dirty ranges `run_spi` clears); the NimBLE init hook's bytes read as the original.
     fn flash_len(&self) -> usize { self.bus.flash.len() }
     fn flash_read(&self, off: usize, out: &mut [u8]) -> bool { read_flash(&self.bus.flash, self.bus.ble.original_flash(), off, out) }
     fn take_flash_sectors(&mut self) -> Vec<u32> { self.bus.periph.spi1.0.flash_sectors.take() }

@@ -275,7 +275,8 @@ pub unsafe extern "C" fn esp32sim_flash_size(e: *mut Emu) -> u32 {
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access. For nonzero `len`,
-/// `ptr` must be writable for `len` bytes throughout this call when the range is inside the flash.
+/// `ptr` must be writable for `len` bytes throughout this call when the range is inside the flash,
+/// and must not overlap the emulator's own memory (take it from `esp32sim_alloc`).
 #[no_mangle]
 pub unsafe extern "C" fn esp32sim_flash_read(e: *mut Emu, offset: u32, ptr: *mut u8, len: usize) -> u32 {
     // SAFETY: the caller provides exclusive access to a live emulator.

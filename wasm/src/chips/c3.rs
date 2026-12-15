@@ -127,8 +127,8 @@ impl JumperlyChip for esp32c3::Machine {
     /// Jumperly patch J30: APB_SARADC_APB_TSENS_CTRL's TSENS_OUT.
     fn chip_temp_set(&mut self, centi: i32) -> bool { self.bus.periph.adc.chip_temp.set(centi) }
 
-    /// Jumperly patch J44: the flash array and SPI1's changed sectors (taken from SPI1 before
-    /// `run_spi` clears its dirty ranges); the VHCI hook's bytes read as the original.
+    /// Jumperly patch J44: the flash array and SPI1's changed sectors (marked in SPI1 apart from
+    /// the dirty ranges `run_spi` clears); the VHCI hook's bytes read as the original.
     fn flash_len(&self) -> usize { self.bus.flash.len() }
     fn flash_read(&self, off: usize, out: &mut [u8]) -> bool { read_flash(&self.bus.flash, self.bus.ble.original_flash.as_ref(), off, out) }
     fn take_flash_sectors(&mut self) -> Vec<u32> { self.bus.periph.spi1.flash_sectors.take() }
