@@ -1,7 +1,7 @@
 //! Jumperly patch J28: the ESP32-S3 behind the Jumperly ABI (the bodies of the S3 branches of the
 //! J3..J26 exports): three UARTs and USB-Serial/JTAG, PWM from LEDC and MCPWM, two I2C controllers,
 //! SPI2 and SPI3 bridges, the host I2S receive side, octal flash.
-use crate::chip::{host_transfer, write_efuse_mac, HostI2c, JumperlyChip, PwmEvent};
+use crate::chip::{host_transfer, read_flash, write_efuse_mac, HostI2c, JumperlyChip, PwmEvent};
 use esp_soc::SocBus;
 use esp32s3::jumperly::{pin_state, PinWatch, PINS};
 
@@ -143,4 +143,10 @@ impl JumperlyChip for esp32s3::Machine {
 
     /// Jumperly patch J30: SENS_SAR_TSENS_CTRL's TSENS_OUT.
     fn chip_temp_set(&mut self, centi: i32) -> bool { self.bus.periph.rtc.chip_temp.set(centi) }
+
+    /// Jumperly patch J44: the flash array (quad or octal, J16) and SPI1's changed sectors; the VHCI
+    /// hook's bytes read as the original.
+    fn flash_len(&self) -> usize { self.bus.flash.len() }
+    fn flash_read(&self, off: usize, out: &mut [u8]) -> bool { read_flash(&self.bus.flash, self.bus.ble.original_flash.as_ref(), off, out) }
+    fn take_flash_sectors(&mut self) -> Vec<u32> { self.bus.periph.spi1.flash_sectors.take() }
 }

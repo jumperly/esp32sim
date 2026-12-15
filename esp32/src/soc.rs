@@ -162,6 +162,7 @@ impl esp_soc::SocBus for SocBus {
         for c in &mut self.periph.i2c { c.defer = self.i2c_host; }   // Jumperly patch J28: the bridge survives a chip reset
         self.periph.spi0.0.jedec = old.spi0.0.jedec;
         self.periph.spi1.0.jedec = old.spi1.0.jedec;
+        self.periph.spi1.0.flash_sectors = std::mem::take(&mut old.spi1.0.flash_sectors);   // Jumperly patch J44: the host has not taken them yet
         self.periph.efuse = old.efuse;
         self.periph.wifi.link = old.wifi.link.surviving_reboot();
         self.periph.wifi.log = old.wifi.log;

@@ -190,6 +190,7 @@ impl esp_soc::SocBus for SocBus {
         if self.pin_watch.is_some() { p.gpio.input = old.gpio.input; }   // Jumperly patch J2: the outside circuit is not reset with the chip
         p.misc.log_unknown = old.misc.log_unknown; p.spi1.log = old.spi1.log;
         p.spi0.jedec = old.spi0.jedec; p.spi1.jedec = old.spi1.jedec;   // the flash chip is not reset: its ID keeps the --flash-mb capacity
+        p.spi1.flash_sectors = std::mem::take(&mut old.spi1.flash_sectors);   // Jumperly patch J44: the host has not taken them yet
         // Nor is the octal flash (it stays in its OPI mode until the ROM
         // resets it) or the PSRAM (MR2 is read-only and keeps its density).
         p.spi0.octal_flash = old.spi0.octal_flash; p.spi1.octal_flash = old.spi1.octal_flash; p.spi1.flash_cr2 = old.spi1.flash_cr2;

@@ -55,6 +55,8 @@ pub use rtc_cntl::{reset_cause_name, RtcCntl, RST_POWERON, RST_RTCWDT_CPU, RST_R
 pub use efuse::Efuse;
 pub use system::SystemRegs;
 pub use spi_mem::{flash_jedec, opi_psram_density, DirtyMem, SpiMem};
+/// Jumperly patch J44: the flash sectors a program or erase touched, for the host ABI.
+pub use spi_mem::{SectorSet, FLASH_SECTOR};
 pub use sha::Sha;
 pub use aes::Aes;
 pub use rsa::Rsa;

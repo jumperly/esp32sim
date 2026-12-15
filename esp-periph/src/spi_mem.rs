@@ -5,6 +5,40 @@ use crate::regram::RegRam;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DirtyMem { Flash, Psram }
 
+/// Jumperly patch J44: the flash sector, the unit of a sector erase (SPI_MEM's FLASH_SE, command 0x20).
+pub const FLASH_SECTOR: usize = 0x1000;
+
+/// Jumperly patch J44: the 4 KiB flash sectors the guest programmed or erased since the host last
+/// took them, one bit per sector in `u64` words that grow as needed. Kept apart from `SpiMem::dirty`,
+/// which each chip's bus drains (or clears) for its own cache after every command, so the host's
+/// set does not depend on when that happens.
+#[derive(Clone, Debug, Default)]
+pub struct SectorSet { words: Vec<u64> }
+
+impl SectorSet {
+    /// Mark the sectors of `off..off + len`, clamped to a flash of `flash_len` bytes (the array
+    /// ends there: a command past it changes nothing).
+    pub fn mark(&mut self, off: usize, len: usize, flash_len: usize) {
+        let end = off.saturating_add(len).min(flash_len);
+        if off >= end { return; }
+        let (first, last) = (off / FLASH_SECTOR, (end - 1) / FLASH_SECTOR);
+        if self.words.len() <= last / 64 { self.words.resize(last / 64 + 1, 0); }
+        for s in first..=last { self.words[s / 64] |= 1 << (s % 64); }
+    }
+    /// The marked sector numbers (offset / 4096), ascending; the set is empty afterwards.
+    pub fn take(&mut self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (i, mut w) in std::mem::take(&mut self.words).into_iter().enumerate() {
+            while w != 0 {
+                out.push((i * 64) as u32 + w.trailing_zeros());
+                w &= w - 1;
+            }
+        }
+        out
+    }
+    pub fn is_empty(&self) -> bool { self.words.iter().all(|&w| w == 0) }
+}
+
 // ------------------------------------------------------------------ SPI flash controller (SPI_MEM: SPI1 = command engine, SPI0 = cache path)
 pub struct SpiMem {
     /// Whether a PSRAM device sits on CS1. True for the S3; the C3 has no PSRAM, and without
@@ -47,6 +81,9 @@ pub struct SpiMem {
     // Only the classic adapter opts into phase-aware quad control. Other chips retain
     // their existing quad/octal behavior. Appended: no new state ahead of hot fields.
     classic_quad: Option<ClassicQuad>,
+    /// Jumperly patch J44: the flash sectors programs and erases touched, until the host takes
+    /// them (`note_flash_write`). The chips carry it over a chip reset, which re-creates SPI1.
+    pub flash_sectors: SectorSet,
 }
 
 #[derive(Default)]
@@ -80,7 +117,7 @@ pub fn flash_jedec(octal: bool, bytes: usize) -> [u8; 3] {
 
 impl SpiMem {
     pub fn new(is_spi1: bool) -> Self {
-        let mut s = SpiMem { has_psram: true, addr_msb_aligned: false, regs: RegRam::new(), dirty: Vec::new(), w: [0; 16], pending_cmd: 0, status: 0x200, jedec: [0x20, 0x40, 0x17], is_spi1, log: false , psram_mr: [0x09, 0x0d, 0x8b, 0x00, 0x20, 0, 0, 0, 0x03], octal_flash: false, flash_cr2: 0, classic_quad: None };
+        let mut s = SpiMem { has_psram: true, addr_msb_aligned: false, regs: RegRam::new(), dirty: Vec::new(), w: [0; 16], pending_cmd: 0, status: 0x200, jedec: [0x20, 0x40, 0x17], is_spi1, log: false , psram_mr: [0x09, 0x0d, 0x8b, 0x00, 0x20, 0, 0, 0, 0x03], octal_flash: false, flash_cr2: 0, classic_quad: None, flash_sectors: SectorSet::default() };
         // SPI1 comes out of reset with a command phase: USER.USR_COMMAND = 1 and USER2.USR_COMMAND_BITLEN = 7
         // (IDF v5.5.4 components/soc/esp32c3/register/soc/spi_mem_reg.h:328,438; the S3 and C6 headers agree).
         // The C3 ROM's `esp_rom_spiflash_read` only read-modify-writes the other USER bits and the low half of
@@ -175,6 +212,12 @@ impl SpiMem {
             _ => self.regs.write(off, v),
         }
         false
+    }
+    /// A program or erase of flash `off..off + len` in a flash of `flash_len` bytes: the range for
+    /// the bus's cache (`dirty`) and, Jumperly patch J44, its sectors for the host (`flash_sectors`).
+    pub fn note_flash_write(&mut self, off: usize, len: usize, flash_len: usize) {
+        self.dirty.push((DirtyMem::Flash, off, len));
+        self.flash_sectors.mark(off, len, flash_len);
     }
     fn w_bytes(&self, n: usize) -> Vec<u8> { let mut o = Vec::with_capacity(n); for i in 0..n { o.push((self.w[(i / 4) & 15] >> ((i % 4) * 8)) as u8); } o }
     fn set_w_bytes(&mut self, data: &[u8]) { for w in self.w.iter_mut() { *w = 0; } for (i, b) in data.iter().enumerate().take(64) { self.w[i / 4] |= (*b as u32) << ((i % 4) * 8); } }
@@ -282,11 +325,11 @@ impl SpiMem {
                 0x04 => self.status &= !0x02,                      // WRDI
                 0x01 | 0x31 | 0x11 => self.status &= !0x02,        // WRSR*: latch consumed (keep QE set)
                 0x15 => self.set_w_bytes(&[0x00]),
-                0x02 | 0x32 | 0x38 => { let d = self.w_bytes(mosi_bytes); for (i, b) in d.iter().enumerate() { let x = addr as usize + i; if x < fsize { flash[x] &= *b; } } self.dirty.push((DirtyMem::Flash, addr as usize, d.len())); self.status &= !0x02; }
-                0x20 => { let a = (erase_addr as usize) & !0xfff; for b in flash.iter_mut().take((a + 0x1000).min(fsize)).skip(a) { *b = 0xff; } self.dirty.push((DirtyMem::Flash, a, 0x1000)); self.status &= !0x02; }
-                0x52 => { let a = (erase_addr as usize) & !0x7fff; for b in flash.iter_mut().take((a + 0x8000).min(fsize)).skip(a) { *b = 0xff; } self.dirty.push((DirtyMem::Flash, a, 0x8000)); self.status &= !0x02; }
-                0xd8 => { let a = (erase_addr as usize) & !0xffff; for b in flash.iter_mut().take((a + 0x10000).min(fsize)).skip(a) { *b = 0xff; } self.dirty.push((DirtyMem::Flash, a, 0x10000)); self.status &= !0x02; }
-                0xc7 | 0x60 => { for b in flash.iter_mut() { *b = 0xff; } self.dirty.push((DirtyMem::Flash, 0, fsize)); self.status &= !0x02; }
+                0x02 | 0x32 | 0x38 => { let d = self.w_bytes(mosi_bytes); for (i, b) in d.iter().enumerate() { let x = addr as usize + i; if x < fsize { flash[x] &= *b; } } self.note_flash_write(addr as usize, d.len(), fsize); self.status &= !0x02; }
+                0x20 => { let a = (erase_addr as usize) & !0xfff; for b in flash.iter_mut().take((a + 0x1000).min(fsize)).skip(a) { *b = 0xff; } self.note_flash_write(a, 0x1000, fsize); self.status &= !0x02; }
+                0x52 => { let a = (erase_addr as usize) & !0x7fff; for b in flash.iter_mut().take((a + 0x8000).min(fsize)).skip(a) { *b = 0xff; } self.note_flash_write(a, 0x8000, fsize); self.status &= !0x02; }
+                0xd8 => { let a = (erase_addr as usize) & !0xffff; for b in flash.iter_mut().take((a + 0x10000).min(fsize)).skip(a) { *b = 0xff; } self.note_flash_write(a, 0x10000, fsize); self.status &= !0x02; }
+                0xc7 | 0x60 => { for b in flash.iter_mut() { *b = 0xff; } self.note_flash_write(0, fsize, fsize); self.status &= !0x02; }
                 _ => { if has_miso { self.set_w_bytes(&vec![0u8; miso_bytes]); } }
             }
             return;
@@ -302,12 +345,12 @@ impl SpiMem {
             let n = if addr_reg >> 24 != 0 { (addr_reg >> 24) as usize } else { mosi_bytes };
             let d = self.w_bytes(n);
             for (i, b) in d.iter().enumerate() { let x = (fixed & 0xff_ffff) as usize + i; if x < fsize { flash[x] &= *b; } }
-            self.dirty.push((DirtyMem::Flash, (fixed & 0xff_ffff) as usize, d.len()));
+            self.note_flash_write((fixed & 0xff_ffff) as usize, d.len(), fsize);
             self.status &= !0x02;
         }
-        if cmd & (1 << 24) != 0 { let a = (fixed as usize) & !0xfff; for b in flash.iter_mut().take((a + 0x1000).min(fsize)).skip(a) { *b = 0xff; } self.dirty.push((DirtyMem::Flash, a, 0x1000)); self.status &= !0x02; }      // SE
-        if cmd & (1 << 23) != 0 { let a = (fixed as usize) & !0xffff; for b in flash.iter_mut().take((a + 0x10000).min(fsize)).skip(a) { *b = 0xff; } self.dirty.push((DirtyMem::Flash, a, 0x10000)); }    // BE
-        if cmd & (1 << 22) != 0 { for b in flash.iter_mut() { *b = 0xff; } self.dirty.push((DirtyMem::Flash, 0, fsize)); }                          // CE
+        if cmd & (1 << 24) != 0 { let a = (fixed as usize) & !0xfff; for b in flash.iter_mut().take((a + 0x1000).min(fsize)).skip(a) { *b = 0xff; } self.note_flash_write(a, 0x1000, fsize); self.status &= !0x02; }      // SE
+        if cmd & (1 << 23) != 0 { let a = (fixed as usize) & !0xffff; for b in flash.iter_mut().take((a + 0x10000).min(fsize)).skip(a) { *b = 0xff; } self.note_flash_write(a, 0x10000, fsize); }    // BE
+        if cmd & (1 << 22) != 0 { for b in flash.iter_mut() { *b = 0xff; } self.note_flash_write(0, fsize, fsize); }                          // CE
     }
 
     /// A user command to the octal flash on CS0 (Macronix MX25UM25645G datasheet, command set;
@@ -342,7 +385,7 @@ impl SpiMem {
         let erase = |s: &mut Self, flash: &mut [u8], size: usize| {
             let a = (erase_addr as usize) & !(size - 1);
             for b in flash.iter_mut().take((a + size).min(fsize)).skip(a) { *b = 0xff; }
-            s.dirty.push((DirtyMem::Flash, a, size));
+            s.note_flash_write(a, size, fsize);
             s.status &= !0x02;
         };
         match c {
@@ -367,13 +410,13 @@ impl SpiMem {
                 let d = self.w_bytes(mosi);
                 if self.log { eprintln!("[spi1] octal flash: program {:#x} {:02x?}", addr, &d[..d.len().min(16)]); }
                 for (i, b) in d.iter().enumerate() { let x = addr as usize + i; if x < fsize { flash[x] &= *b; } }
-                self.dirty.push((DirtyMem::Flash, addr as usize, d.len()));
+                self.note_flash_write(addr as usize, d.len(), fsize);
                 self.status &= !0x02;
             }
             0x20 | 0x21 => erase(self, flash, 0x1000),                                        // SE, SE4B
             0x52 | 0x5c => erase(self, flash, 0x8000),                                        // BE32K, BE32K4B
             0xd8 | 0xdc => erase(self, flash, 0x10000),                                       // BE, BE4B
-            0x60 | 0xc7 => { for b in flash.iter_mut() { *b = 0xff; } self.dirty.push((DirtyMem::Flash, 0, fsize)); self.status &= !0x02; }   // CE
+            0x60 | 0xc7 => { for b in flash.iter_mut() { *b = 0xff; } self.note_flash_write(0, fsize, fsize); self.status &= !0x02; }   // CE
             _ => { if miso > 0 { self.set_w_bytes(&vec![0u8; miso]); } }
         }
     }
@@ -388,7 +431,7 @@ impl Device for SpiMem {
 
 #[cfg(test)]
 mod tests {
-    use super::{DirtyMem, SpiMem};
+    use super::{DirtyMem, SectorSet, SpiMem};
 
     /// IDF v5.5.4 hal/esp32/include/hal/spi_flash_ll.h:365-378: the classic ESP32 shifts SPI_ADDR_REG out MSB first,
     /// so a 24-bit user address is written as `(addr << 8) | 0xff`, and the DIO read 0xBB uses a 28-bit address
@@ -654,5 +697,153 @@ mod tests {
                 assert_eq!(s.dirty.last(), Some(&(DirtyMem::Flash, a, size)));
             }
         }
+    }
+
+    // Jumperly patch J44: the 4 KiB sectors a program or erase touched, for the host to save.
+
+    /// The three ways a command reaches the flash array: a quad user command (SPI_MEM_CMD USR),
+    /// the dedicated command bits of SPI_MEM_CMD (31..22: FLASH_READ ... FLASH_CE), and a user
+    /// command to the octal flash (`octal_flash_command`, here in its power-on SPI protocol).
+    #[derive(Clone, Copy, Debug)]
+    enum Path { Quad, Dedicated, Octal }
+    const PATHS: [Path; 3] = [Path::Quad, Path::Dedicated, Path::Octal];
+
+    fn chip_on(path: Path) -> SpiMem {
+        let mut s = SpiMem::new(true);
+        s.octal_flash = matches!(path, Path::Octal);
+        s
+    }
+
+    /// A dedicated command: SPI_MEM_ADDR (the address in bits 23:0, a program's length in 31:24),
+    /// then the command bit of SPI_MEM_CMD.
+    fn dedicated(s: &mut SpiMem, flash: &mut [u8], bit: u32, addr_reg: u32, data: &[u8]) {
+        s.w = [0; 16];
+        for (i, b) in data.iter().enumerate() { s.w[i / 4] |= u32::from(*b) << ((i % 4) * 8); }
+        s.write(0x4, addr_reg);
+        assert!(s.write(0x0, 1 << bit));
+        s.execute(flash, &mut []);
+    }
+
+    fn program(path: Path, s: &mut SpiMem, flash: &mut [u8], addr: u32, data: &[u8]) {
+        match path {
+            Path::Quad | Path::Octal => { flash_cmd(s, flash, 0x02, false, Some((addr, 24)), data, 0); }
+            Path::Dedicated => dedicated(s, flash, 25, ((data.len() as u32) << 24) | addr, data),
+        }
+    }
+
+    fn sector_erase(path: Path, s: &mut SpiMem, flash: &mut [u8], addr: u32) {
+        match path {
+            Path::Quad | Path::Octal => { flash_cmd(s, flash, 0x20, false, Some((addr, 24)), &[], 0); }
+            Path::Dedicated => dedicated(s, flash, 24, addr, &[]),
+        }
+    }
+
+    fn chip_erase(path: Path, s: &mut SpiMem, flash: &mut [u8]) {
+        match path {
+            Path::Quad | Path::Octal => { flash_cmd(s, flash, 0xc7, false, None, &[], 0); }
+            Path::Dedicated => dedicated(s, flash, 22, 0, &[]),
+        }
+    }
+
+    #[test]
+    fn program_across_a_sector_boundary_marks_both() {
+        for path in PATHS {
+            let (mut s, mut flash) = (chip_on(path), vec![0xffu8; 64 << 10]);
+            program(path, &mut s, &mut flash, 0x0ff0, &[0x5a; 0x20]);
+            assert_eq!(&flash[0x0ff0..0x1010], &[0x5a; 0x20], "{path:?}: programmed");
+            assert_eq!(s.dirty.last(), Some(&(DirtyMem::Flash, 0x0ff0, 0x20)), "{path:?}: the bus's range as before");
+            assert_eq!(s.flash_sectors.take(), [0, 1], "{path:?}");
+        }
+    }
+
+    #[test]
+    fn sector_erase_marks_one_sector() {
+        for path in PATHS {
+            let (mut s, mut flash) = (chip_on(path), vec![0u8; 64 << 10]);
+            sector_erase(path, &mut s, &mut flash, 0x3456);
+            assert!(flash[0x3000..0x4000].iter().all(|&b| b == 0xff), "{path:?}: back to 0xFF");
+            assert_eq!((flash[0x2fff], flash[0x4000]), (0, 0), "{path:?}: nothing around it");
+            assert_eq!(s.flash_sectors.take(), [3], "{path:?}");
+        }
+    }
+
+    /// BE32K (0x52) and BE (0xd8) as user commands, FLASH_BE (bit 23) as a dedicated one: the 8 or
+    /// 16 sectors of the aligned block.
+    #[test]
+    fn block_erases_mark_every_sector_of_the_block() {
+        for (cmd, size) in [(0x52u8, 0x8000u32), (0xd8, 0x10000)] {
+            for octal in [false, true] {
+                let mut s = SpiMem::new(true);
+                s.octal_flash = octal;
+                let mut flash = vec![0u8; 4 << 20];
+                flash_cmd(&mut s, &mut flash, cmd, false, Some((0x23_4567, 24)), &[], 0);
+                let first = (0x23_4567 & !(size - 1)) >> 12;
+                assert_eq!(s.flash_sectors.take(), (first..first + (size >> 12)).collect::<Vec<u32>>(), "{cmd:#04x} octal={octal}");
+            }
+        }
+        let mut s = SpiMem::new(true);
+        let mut flash = vec![0u8; 4 << 20];
+        dedicated(&mut s, &mut flash, 23, 0x23_4567, &[]);
+        assert_eq!(s.flash_sectors.take(), (0x230..0x240).collect::<Vec<u32>>(), "FLASH_BE");
+    }
+
+    /// A 64 KiB flash has 16 sectors.
+    #[test]
+    fn chip_erase_marks_every_sector() {
+        for path in PATHS {
+            let (mut s, mut flash) = (chip_on(path), vec![0u8; 64 << 10]);
+            chip_erase(path, &mut s, &mut flash);
+            assert!(flash.iter().all(|&b| b == 0xff), "{path:?}: all back to 0xFF");
+            assert_eq!(s.flash_sectors.take(), (0..16).collect::<Vec<u32>>(), "{path:?}");
+        }
+    }
+
+    /// The array ends at the flash's size: a program across the end marks only the last sector, an
+    /// erase past it nothing; a range whose end overflows marks nothing and does not panic.
+    #[test]
+    fn writes_past_the_flash_end_are_clamped() {
+        for path in PATHS {
+            let (mut s, mut flash) = (chip_on(path), vec![0xffu8; 64 << 10]);
+            program(path, &mut s, &mut flash, 0xfff0, &[0; 0x20]);
+            assert_eq!(s.flash_sectors.take(), [15], "{path:?}: across the end");
+            sector_erase(path, &mut s, &mut flash, 0x1_0000);
+            assert!(s.flash_sectors.take().is_empty(), "{path:?}: past the end");
+        }
+        let mut set = SectorSet::default();
+        set.mark(usize::MAX - 1, 4, 64 << 10);
+        set.mark(0x1000, 0, 64 << 10);
+        assert!(set.is_empty() && set.take().is_empty());
+    }
+
+    /// A write to the PSRAM on CS1 goes to the bus's dirty ranges as PSRAM and marks no flash sector.
+    #[test]
+    fn psram_writes_mark_nothing() {
+        let mut s = SpiMem::new(true);
+        let (mut flash, mut psram) = (vec![0xffu8; 64 << 10], vec![0u8; 2 << 20]);
+        s.write(0x34, 1);                                     // CS0 disabled, CS1 enabled: the PSRAM
+        s.write(0x18, (1 << 31) | (1 << 30) | (1 << 27));     // command, address, MOSI
+        s.write(0x1c, 23 << 26);                              // 24-bit address
+        s.write(0x20, 0x02);                                  // sync write
+        s.write(0x24, 31);                                    // 32 MOSI bits
+        s.write(0x4, 0x1000);
+        s.write(0x58, 0x1234_5678);
+        assert!(s.write(0x0, 1 << 18));
+        s.execute(&mut flash, &mut psram);
+        assert_eq!(&psram[0x1000..0x1004], &0x1234_5678u32.to_le_bytes());
+        assert_eq!(s.dirty.last(), Some(&(DirtyMem::Psram, 0x1000, 4)));
+        assert!(s.flash_sectors.is_empty());
+    }
+
+    #[test]
+    fn take_empties_the_set() {
+        let (mut s, mut flash) = (SpiMem::new(true), vec![0xffu8; 64 << 10]);
+        program(Path::Quad, &mut s, &mut flash, 0x2000, &[0; 4]);
+        sector_erase(Path::Quad, &mut s, &mut flash, 0x2000);
+        assert!(!s.flash_sectors.is_empty());
+        assert_eq!(s.flash_sectors.take(), [2], "one sector, reported once");
+        assert!(s.flash_sectors.is_empty());
+        assert!(s.flash_sectors.take().is_empty());
+        program(Path::Quad, &mut s, &mut flash, 0x9000, &[0; 4]);
+        assert_eq!(s.flash_sectors.take(), [9], "marks again after a take");
     }
 }

@@ -3895,3 +3895,222 @@ fn a_c6_ble_sketch_without_the_elf_runs_on_without_a_radio() {
         assert_eq!(resets(&take_native_log()), 0, "{chip}: no restart either");
     }
 }
+
+/// Jumperly patch J44: the flash read and the sectors the guest changed (`esp32sim_flash_size`,
+/// `esp32sim_flash_read`, `esp32sim_flash_sectors_take`), on the classic ESP32, the S3, the C3 and
+/// the C6. A module of its own, so that the filter `flash` runs every test of the patch.
+mod flash {
+    use super::*;
+    use std::ops::Range;
+
+    /// The partitions of Arduino-ESP32 3.3.12's default table (`tools/partitions/default.csv`),
+    /// which the storage fixtures use: nvs, otadata, app0 and app1, spiffs.
+    const NVS: Range<u32> = 0x9000..0xe000;
+    const APPS: Range<u32> = 0x10000..0x290000;
+    const SPIFFS: Range<u32> = 0x290000..0x3f0000;
+    const SECTOR: u32 = 0x1000;
+    /// otadata[0], the first sector of otadata (0xe000). ESP-IDF's 2nd-stage bootloader writes it
+    /// when it boots ota_0 from a blank otadata, before the app runs (`set_actual_ota_seq` in
+    /// components/bootloader_support/src/bootloader_utility.c, a symbol of Arduino-ESP32 3.3.12's
+    /// `tools/esp32c3-libs/3.3.12/bin/bootloader_*.elf`): sequence 1, ESP_OTA_IMG_VALID (2) at
+    /// offset 24, as the C3 run shows at 16.6 ms, right after the bootloader's `entry`.
+    const OTADATA_0: u32 = 0xe;
+    /// The boards of the four chips, as `esp32sim_new` names them (`none`: the bare ESP32-S3).
+    const BOARDS: [&str; 4] = ["esp32", "none", "esp32c3", "esp32c6"];
+
+    fn new(board: &str) -> Emu {
+        // SAFETY: the board name is readable for the call; the pointer is checked for null.
+        let e = unsafe { esp32sim_new(board.as_ptr(), board.len(), 4, 0) };
+        assert!(!e.is_null(), "{board}");
+        Emu(e)
+    }
+
+    /// The sector numbers `esp32sim_flash_sectors_take` hands over.
+    fn sectors_take(e: *mut esp32sim_wasm::Emu) -> Vec<u32> {
+        // SAFETY: `e` is live and exclusively ours; the buffer holds `n` u32 until the next take.
+        unsafe {
+            let n = esp32sim_flash_sectors_take(e) as usize;
+            std::slice::from_raw_parts(esp32sim_buf_ptr(e), n * 4).chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        }
+    }
+
+    /// `len` bytes of the flash at `offset` through `esp32sim_flash_read`, None when it refuses.
+    fn read_flash(e: *mut esp32sim_wasm::Emu, offset: u32, len: usize) -> Option<Vec<u8>> {
+        let mut out = vec![0u8; len];
+        // SAFETY: `e` is live and exclusively ours; `out` is writable for `len` bytes.
+        (unsafe { esp32sim_flash_read(e, offset, out.as_mut_ptr(), len) } == 0).then_some(out)
+    }
+
+    /// The storage fixture of `board`, `setup` called after the image is loaded and before boot.
+    fn boot(board: &str, setup: impl FnOnce(*mut esp32sim_wasm::Emu)) -> Emu {
+        match board {
+            "esp32" => Emu::boot_esp32_with("esp32-storage", setup),
+            "none" => Emu::boot_with("s3-storage", setup),
+            "esp32c3" => Emu::boot_c3_with("c3-storage", setup),
+            "esp32c6" => Emu::boot_c6_with("c6-storage", setup),
+            _ => unreachable!("{board}"),
+        }
+    }
+
+    /// `board`'s cycles per microsecond and the console port the sketch prints on: UART0, on the
+    /// C6 USB-Serial/JTAG (console port 3).
+    fn clock_and_port(board: &str) -> (u64, u32) {
+        match board { "esp32" => (ESP32_MHZ, 0), "none" => (MHZ, 0), "esp32c3" => (C3_MHZ, 0), _ => (C6_MHZ, 3) }
+    }
+
+    /// Run `us` microseconds, draining the pin events and the console: the console text.
+    fn step(e: &mut Emu, board: &str, us: u64) -> String {
+        let (mhz, port) = clock_and_port(board);
+        assert_eq!(e.run((us * mhz) as u32), 0, "{board}");
+        e.pin_events();
+        e.uart(port)
+    }
+
+    /// Run in 10 ms steps until the sketch's console shows `until`, at most 8 s of device time: the
+    /// console text with `\n` line ends.
+    fn run_until(e: &mut Emu, board: &str, until: &str) -> String {
+        let end = e.cycles() + 8_000_000 * clock_and_port(board).0;
+        let mut text = String::new();
+        while e.cycles() < end && !text.contains(until) { text += &step(e, board, 10_000); }
+        text.replace("\r\n", "\n")
+    }
+
+    fn count_in(sectors: &[u32], range: &Range<u32>) -> usize {
+        sectors.iter().filter(|&&s| range.contains(&(s * SECTOR))).count()
+    }
+
+    /// The storage fixture's four boots (three `ESP.restart()`, each a chip reset) write NVS
+    /// (Preferences, the EEPROM blob) and the spiffs partition (LittleFS, then SPIFFS formatting
+    /// it) through ESP-IDF's flash driver, and the bootloader writes otadata[0] (`OTADATA_0`). The
+    /// host takes those sectors once, none in the apps. Their bytes, read back and loaded with
+    /// `esp32sim_load_at` into a new emulator with the same image before its boot, carry the data:
+    /// its first boot is the fifth.
+    fn sectors_carry_the_data_to_a_new_emulator(board: &str) {
+        let mut e = boot(board, |_| {});
+        assert!(sectors_take(e.0).is_empty(), "{board}: loading the image and booting write nothing");
+        let text = run_until(&mut e, board, "done");
+        assert!(text.contains("boot=4 prefs=3 eeprom=3 spiffs=3\ndone\n"), "{board}: {text}");
+        let sectors = sectors_take(e.0);
+        assert!(count_in(&sectors, &NVS) > 0 && count_in(&sectors, &SPIFFS) > 0, "{board}: {sectors:x?}");
+        assert_eq!(count_in(&sectors, &APPS), 0, "{board}: {sectors:x?}");
+        let others: Vec<u32> = sectors.iter().copied().filter(|&s| !NVS.contains(&(s * SECTOR)) && !SPIFFS.contains(&(s * SECTOR))).collect();
+        assert_eq!(others, [OTADATA_0], "{board}: besides NVS and spiffs only the bootloader's otadata[0]");
+        assert!(sectors.windows(2).all(|w| w[0] < w[1]), "{board}: ascending, each once");
+        assert!(sectors_take(e.0).is_empty(), "{board}: a sector is reported once");
+        // SAFETY: `e` is live and exclusively ours.
+        assert_eq!(unsafe { esp32sim_flash_size(e.0) }, 4 << 20, "{board}");
+        let saved: Vec<(u32, Vec<u8>)> = sectors.iter()
+            .map(|&s| (s * SECTOR, read_flash(e.0, s * SECTOR, SECTOR as usize).expect("a sector inside the flash")))
+            .collect();
+        drop(e);
+
+        let mut again = boot(board, |e| {
+            for (offset, bytes) in &saved {
+                // SAFETY: `e` is live and exclusively ours; the bytes are readable for the call.
+                assert_eq!(unsafe { esp32sim_load_at(e, *offset, bytes.as_ptr(), bytes.len()) }, 0);
+            }
+            assert!(sectors_take(e).is_empty(), "{board}: the host's restore is no write of the guest");
+        });
+        let text = run_until(&mut again, board, "done");
+        let first = text.lines().find(|l| l.starts_with("boot=")).unwrap_or_else(|| panic!("{board}: no boot line in {text}"));
+        assert_eq!(first, "boot=5 prefs=4 eeprom=4 spiffs=4", "{board}: {text}");
+    }
+
+    #[test]
+    fn esp32_storage_sectors_carry_the_data_to_a_new_emulator() { sectors_carry_the_data_to_a_new_emulator("esp32"); }
+    #[test]
+    fn s3_storage_sectors_carry_the_data_to_a_new_emulator() { sectors_carry_the_data_to_a_new_emulator("none"); }
+    #[test]
+    fn c3_storage_sectors_carry_the_data_to_a_new_emulator() { sectors_carry_the_data_to_a_new_emulator("esp32c3"); }
+    #[test]
+    fn c6_storage_sectors_carry_the_data_to_a_new_emulator() { sectors_carry_the_data_to_a_new_emulator("esp32c6"); }
+
+    /// The image (`esp32sim_load` kind 5) and a partition's bytes (`esp32sim_load_at`, here across
+    /// a sector boundary) are the host's writes: no sector, before or after boot. The read sees them.
+    #[test]
+    fn load_at_marks_no_sector() {
+        let part: Vec<u8> = (0..2 * SECTOR as usize).map(|i| (i % 251) as u8).collect();
+        for board in BOARDS {
+            let e = boot(board, |e| {
+                assert!(sectors_take(e).is_empty(), "{board}: the image");
+                // SAFETY: `e` is live and exclusively ours; the bytes are readable for the call.
+                assert_eq!(unsafe { esp32sim_load_at(e, 0x29_0800, part.as_ptr(), part.len()) }, 0);
+                assert!(sectors_take(e).is_empty(), "{board}: a partition's bytes");
+            });
+            assert!(sectors_take(e.0).is_empty(), "{board}: after boot");
+            assert_eq!(read_flash(e.0, 0x29_0800, part.len()).as_deref(), Some(&part[..]), "{board}");
+        }
+    }
+
+    /// A chip reset re-creates SPI1 with the other digital peripherals; the sectors the host has
+    /// not taken yet survive it. The run stops (200 us steps) as soon as the flash read shows the
+    /// first boot's first NVS write, long before the sketch's own `ESP.restart()`, so the host's
+    /// reset is the only one; its NVS sectors are still reported after it, with nothing run
+    /// between the reset and the take.
+    #[test]
+    fn a_host_reset_keeps_untaken_sectors() {
+        let resets = |log: Vec<String>| log.iter().filter(|l| l.starts_with("[emu] chip reset at t=")).count();
+        let nvs = |e: &Emu| read_flash(e.0, NVS.start, NVS.len()).expect("NVS is inside the flash");
+        for board in BOARDS {
+            take_native_log();
+            let mut e = boot(board, |_| {});
+            let (blank, end) = (nvs(&e), e.cycles() + 2_000_000 * clock_and_port(board).0);
+            let mut text = String::new();
+            while nvs(&e) == blank {
+                assert!(e.cycles() < end, "{board}: no NVS write in 2 s: {text}");
+                text += &step(&mut e, board, 200);
+            }
+            assert!(!text.contains("boot="), "{board}: before the sketch's line: {text}");
+            // SAFETY: `e` is live and exclusively ours.
+            assert_eq!(unsafe { esp32sim_reset(e.0) }, 0, "{board}");
+            assert_eq!(resets(take_native_log()), 1, "{board}: the host's reset alone");
+            let sectors = sectors_take(e.0);
+            assert!(count_in(&sectors, &NVS) > 0, "{board}: {sectors:x?}");
+        }
+    }
+
+    /// The read refuses (1, nothing written) an `offset + len` that overflows or passes the end of
+    /// the flash and a null buffer with a length; the last bytes and an empty read at the end are
+    /// inside.
+    #[test]
+    fn flash_read_refuses_overflow() {
+        let e = new("none");
+        // SAFETY: `e` is live and exclusively ours.
+        let size = unsafe { esp32sim_flash_size(e.0) };
+        assert_eq!(size, 4 << 20);
+        // SAFETY: as above; the bytes are readable for the call.
+        assert_eq!(unsafe { esp32sim_load_at(e.0, size - 2, [0x12, 0x34].as_ptr(), 2) }, 0);
+        let read = |out: &mut [u8; 2], offset: u32, len: usize| {
+            // SAFETY: `e` is live and exclusively ours; `out` is writable for the lengths that pass the checks.
+            unsafe { esp32sim_flash_read(e.0, offset, out.as_mut_ptr(), len) }
+        };
+        let mut out = [0x5au8; 2];
+        assert_eq!(read(&mut out, u32::MAX, 2), 1, "offset + len past u32::MAX");
+        assert_eq!(read(&mut out, 1, usize::MAX), 1, "offset + len past usize::MAX");
+        assert_eq!(read(&mut out, size - 1, 2), 1, "across the end");
+        assert_eq!(read(&mut out, size, 1), 1, "past the end");
+        assert_eq!(out, [0x5a; 2], "nothing written");
+        assert_eq!(read(&mut out, size - 2, 2), 0, "the last two bytes");
+        assert_eq!(read(&mut out, size, 0), 0, "an empty read at the end");
+        assert_eq!(out, [0x12, 0x34]);
+        // SAFETY: as above; a null buffer is what the export checks.
+        unsafe {
+            assert_eq!(esp32sim_flash_read(e.0, 0, std::ptr::null_mut(), 1), 1, "a null buffer with a length");
+            assert_eq!(esp32sim_flash_read(e.0, 0, std::ptr::null_mut(), 0), 0, "a null buffer, nothing to write");
+        }
+    }
+
+    /// The ESP8266 keeps its flash to itself in this version: size 0, every read refused, no sectors.
+    #[test]
+    fn esp8266_has_no_flash_abi() {
+        let e = new("esp8266");
+        let mut out = [0u8; 4];
+        // SAFETY: `e` is live and exclusively ours; `out` is writable for its length.
+        unsafe {
+            assert_eq!(esp32sim_flash_size(e.0), 0);
+            assert_eq!(esp32sim_flash_read(e.0, 0, out.as_mut_ptr(), out.len()), 1);
+            assert_eq!(esp32sim_flash_read(e.0, 0, out.as_mut_ptr(), 0), 1, "not even an empty read");
+        }
+        assert!(sectors_take(e.0).is_empty());
+    }
+}
