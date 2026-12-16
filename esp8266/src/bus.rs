@@ -139,6 +139,11 @@ pub struct SocBus {
     /// answer (another pin of this chip on the same net) before the guest reads it.
     pub(crate) pin_cut: bool,
     pub jumperly: crate::jumperly::HostState,
+    /// Jumperly patch J45: the 4 KiB flash sectors the guest programmed or erased since the host
+    /// last took them (`flash_write`, `flash_erase_sector`, `flash_erase_block`, SPI0's CE), for
+    /// the host to save. The host's load (`write_flash`) marks none; a reset keeps them, as it
+    /// keeps the flash; a new flash array (`set_flash_size`) starts the set afresh.
+    pub flash_sectors: esp_periph::SectorSet,
     /// A core runs in the current scheduling round (`Soc::select_core` sets it, `tick` clears
     /// it): device time is the round's start until the round's `tick`, not the instruction's.
     pub in_round: bool,
@@ -162,6 +167,7 @@ impl SocBus {
             sw_reset: false, reset_kind: ResetKind::Jump, strap: None, strap_kept: false, spi_host: false, host_event: false, clock_half: 0, lines: 0,
             debug: Default::default(), in_round: false, frc1_rearmed: false, code_ver: vec![0; CODE_PAGES],
             pin_watch: None, pwm_tap: None, soft_i2c: None, slice_yield: false, pin_cut: false, jumperly: Default::default(),   // Jumperly patch J29, J35
+            flash_sectors: Default::default(),   // Jumperly patch J45
         }
     }
 
@@ -216,21 +222,30 @@ impl SocBus {
     /// Program flash (`Flash::write`), keeping the code pages current.
     pub fn flash_write(&mut self, off: u32, data: &[u8]) -> bool {
         let ok = self.flash.write(off, data);
-        if ok { self.flash_changed(off as usize, data.len()); }
+        if ok {
+            self.flash_changed(off as usize, data.len());
+            self.flash_sectors.mark(off as usize, data.len(), self.flash.len());   // Jumperly patch J45
+        }
         ok
     }
 
     /// Erase a 4 KB sector (`Flash::erase_sector`), keeping the code pages current.
     pub fn flash_erase_sector(&mut self, n: u32) -> bool {
         let ok = self.flash.erase_sector(n);
-        if ok { self.flash_changed(n as usize * crate::flash::SECTOR, crate::flash::SECTOR); }
+        if ok {
+            self.flash_changed(n as usize * crate::flash::SECTOR, crate::flash::SECTOR);
+            self.flash_sectors.mark(n as usize * crate::flash::SECTOR, crate::flash::SECTOR, self.flash.len());   // Jumperly patch J45
+        }
         ok
     }
 
     /// Erase a 64 KB block (`Flash::erase_block`), keeping the code pages current.
     pub fn flash_erase_block(&mut self, n: u32) -> bool {
         let ok = self.flash.erase_block(n);
-        if ok { self.flash_changed(n as usize * crate::flash::BLOCK, crate::flash::BLOCK); }
+        if ok {
+            self.flash_changed(n as usize * crate::flash::BLOCK, crate::flash::BLOCK);
+            self.flash_sectors.mark(n as usize * crate::flash::BLOCK, crate::flash::BLOCK, self.flash.len());   // Jumperly patch J45
+        }
         ok
     }
 
@@ -414,6 +429,7 @@ impl SocBus {
         } else if cmd & SPI_CE != 0 {
             self.flash.bytes.fill(0xff);
             self.flash_changed(0, self.flash.len());
+            self.flash_sectors.mark(0, self.flash.len(), self.flash.len());   // Jumperly patch J45: every sector
         }
         // WREN, WRDI, WRSR, DP, RES, HPM and user commands change nothing a model reads
         self.periph.spi0.write(SPI0_CMD, 0);
@@ -682,5 +698,85 @@ mod tests {
         assert_eq!(cause_of(&mut b, L32I, 0x2000_0000), Some(exc::LOAD_PROHIBITED));
         assert_eq!(cause_of(&mut b, S32I, 0x2000_0000), Some(exc::STORE_PROHIBITED));
         assert_eq!(cause_of(&mut b, L8UI, 0x2000_0001), Some(exc::LOAD_PROHIBITED));
+    }
+
+    // Jumperly patch J45: the 4 KiB sectors the guest programmed or erased, for the host to save.
+
+    /// The ROM's `SPIWrite`, `SPIEraseSector` and `SPIEraseBlock` paths mark the sectors they
+    /// changed; a program across a sector boundary marks both, a refused one (past the end) none.
+    #[test]
+    fn programs_and_erases_mark_their_sectors() {
+        let mut b = bus();
+        assert!(b.flash_write(0x3f_b010, &[0x12, 0x34]));
+        assert_eq!(b.flash_sectors.take(), [0x3fb]);
+        assert!(b.flash_write(0x30_0ffe, &[0; 4]));
+        assert_eq!(b.flash_sectors.take(), [0x300, 0x301], "across a sector boundary");
+        assert!(b.flash_erase_sector(0x200));
+        assert_eq!(b.flash_sectors.take(), [0x200]);
+        assert!(b.flash_erase_block(0x31));
+        assert_eq!(b.flash_sectors.take(), (16 * 0x31..16 * 0x31 + 16).collect::<Vec<u32>>());
+        assert!(!b.flash_write((4 << 20) - 1, &[0, 0]));
+        assert!(!b.flash_erase_sector(1024));
+        assert!(!b.flash_erase_block(64));
+        assert!(b.flash_sectors.is_empty(), "refused past the end: nothing changed, nothing marked");
+    }
+
+    /// SPI0's PP, SE and BE go through the same calls; a chip erase (CE) marks every sector.
+    /// READ, RDID and RDSR change nothing.
+    #[test]
+    fn spi0_programs_and_erases_mark_their_sectors_and_a_chip_erase_marks_all() {
+        let (mut b, a) = (bus(), SPI0_CMD + 0x04);
+        b.write32(a, 4 << 24 | 0x1_2ffe).unwrap();
+        b.write32(SPI0_CMD, SPI_PP).unwrap();
+        assert_eq!(b.flash_sectors.take(), [0x12, 0x13]);
+        b.write32(a, 0x5_1000).unwrap();
+        b.write32(SPI0_CMD, SPI_SE).unwrap();
+        assert_eq!(b.flash_sectors.take(), [0x51]);
+        b.write32(SPI0_CMD, SPI_BE).unwrap();
+        assert_eq!(b.flash_sectors.take(), (0x50..0x60).collect::<Vec<u32>>());
+        for cmd in [SPI_READ, SPI_RDID, SPI_RDSR] { b.write32(SPI0_CMD, cmd).unwrap(); }
+        assert!(b.flash_sectors.is_empty());
+        b.write32(SPI0_CMD, SPI_CE).unwrap();
+        assert_eq!(b.flash_sectors.take(), (0..1024).collect::<Vec<u32>>(), "4 MB: sectors 0..1024");
+    }
+
+    /// The host's load (`write_flash`: an image, a partition's saved bytes) is no write of the guest.
+    #[test]
+    fn the_hosts_load_marks_no_sector() {
+        let mut b = bus();
+        b.write_flash(0x1000, &[0xe9; 0x2000]).unwrap();
+        b.write_flash(0x3f_b000, &[1, 2, 3, 4]).unwrap();
+        assert!(b.flash_sectors.is_empty());
+        assert_eq!(b.flash.bytes[0x3f_b000..0x3f_b004], [1, 2, 3, 4]);
+    }
+
+    /// Every reset keeps the flash and the sectors the host has not taken yet: a jump to the
+    /// reset vector (`ESP.restart()`), a watchdog, the RST pad and power-on.
+    #[test]
+    fn a_chip_reset_keeps_the_sectors_not_taken_yet() {
+        use crate::rom::boot::{RST_EXT, RST_POWERON, RST_WDT};
+        use esp_soc::SocBus as _;
+        let mut b = bus();
+        assert!(b.flash_erase_sector(7));
+        b.restart_from_reset_vector();
+        b.reboot([0; 6]);
+        assert_eq!(b.flash_sectors.take(), [7], "a jump to the reset vector");
+        for cause in [RST_WDT, RST_EXT, RST_POWERON] {
+            assert!(b.flash_write(0x3f_b000, &[0]));
+            b.chip_reset(cause);
+            b.reboot([0; 6]);
+            assert_eq!(b.flash_sectors.take(), [0x3fb], "cause {cause}");
+        }
+    }
+
+    /// A new flash array (`set_flash_size`) starts the set afresh: the old sectors are gone with it.
+    #[test]
+    fn a_new_flash_size_starts_the_set_afresh() {
+        let mut b = bus();
+        assert!(b.flash_erase_sector(0x3fb));
+        esp_soc::SocBus::set_flash_size(&mut b, 1 << 20);
+        assert!(b.flash_sectors.is_empty());
+        assert!(b.flash_erase_sector(0xfb));
+        assert_eq!(b.flash_sectors.take(), [0xfb]);
     }
 }

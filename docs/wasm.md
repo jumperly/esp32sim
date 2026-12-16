@@ -518,11 +518,11 @@ runs the `octal16` / `octal32` fixtures on 16 MB flash + 8 MB PSRAM and 32 MB + 
 Jumperly patch J44. The host keeps what a sketch wrote to the flash (NVS, EEPROM, LittleFS,
 SPIFFS) across "Stop", a new emulator and a page reload: it takes the sectors the guest changed,
 reads their bytes, and before the next boot puts them back with `esp32sim_load_at`. The classic
-ESP32, the S3, the C3 and the C6; the ESP8266 has none of it yet.
+ESP32, the S3, the C3 and the C6; Jumperly patch J45 adds the ESP8266 (ESP-12F and ESP-01S).
 
 | Export | Contract |
 | --- | --- |
-| `esp32sim_flash_size(e)` | The flash chip's size in bytes (`esp32sim_new`'s `flash_mb`); 0 for a chip without the flash ABI. |
+| `esp32sim_flash_size(e)` | The flash chip's size in bytes (`esp32sim_new`'s `flash_mb`; on the ESP8266 the module's, whatever `flash_mb` asks: 4 MB on the ESP-12F, 1 MB on the ESP-01S); 0 for a chip without the flash ABI. |
 | `esp32sim_flash_read(e, offset, ptr, len)` | Copies `len` bytes of the physical flash at `offset` to `ptr`: 0, or 1 with nothing written for a chip without the flash ABI, an `offset + len` that overflows or passes the flash size, or a null `ptr` with nonzero `len`. Where a BLE controller hook is installed the bytes read as the original ones (the flash after a reset). The call allocates nothing, so a view of the WASM memory taken after it stays valid until the next call; take `ptr` from `esp32sim_alloc` and free it after copying. |
 | `esp32sim_flash_sectors_take(e)` | The 4 KiB sectors the guest programmed or erased since the last call: their count; the buffer (`esp32sim_buf_ptr` / `esp32sim_buf_len`) holds the sector numbers (offset / 4096), u32 LE each, ascending, each once. A sector taken is gone from the set; one not taken yet survives a chip reset (the guest's or `esp32sim_reset`). |
 
@@ -533,6 +533,17 @@ block, a chip erase every sector; an erase marks its sectors even where the byte
 already. The image loads (`esp32sim_load`, `esp32sim_load_at`), the BLE controller hooks and PSRAM
 writes mark nothing. On a blank otadata the 2nd-stage bootloader writes otadata[0] at the first
 boot (ESP-IDF's `set_actual_ota_seq`), so its sector is among the first taken.
+
+On the ESP8266 (J45) a change is every program and erase of the guest: the ROM's `SPIWrite`,
+`SPIEraseSector` and `SPIEraseBlock` (the SDK's flash calls, so `EEPROM.commit()`, LittleFS,
+`ESP.flashWrite()` and `ESP.flashEraseSector()`, end there) and SPI0's PP, SE and BE, clamped to the
+flash, and SPI0's chip erase (CE), which marks every sector; a call refused past the end of the
+flash marks nothing. The sectors not taken yet survive every reset: `ESP.restart()` (a jump to the
+reset vector), a watchdog, the RST pad (`esp32sim_reset`) and power-on (`esp32sim_reset_cause` 1).
+The image (`esp32sim_load` kind 5) and `esp32sim_load_at` mark nothing. The read has no BLE hook to
+undo. On a blank SDK area the SDK's start-up writes it at the first boot (with `esp8266-storage`
+on the ESP-12F: 0x3FC000..0x400000, the RF calibration sector 1020 and the three after it; the boot
+prints `w_flash` then), so those sectors are among the first taken.
 
 `wasm/tests/jumperly.rs` (module `flash`) runs the `esp32-storage`, `s3-storage`, `c3-storage` and
 `c6-storage` fixtures to `done` (four boots with `ESP.restart()` between them), takes the sectors
@@ -814,6 +825,10 @@ The Jumperly ABI (`wasm/src/chips/esp8266.rs`, `esp8266/src/jumperly.rs`):
   `[emu] wifi: ESP8266 Wi-Fi is not modelled: ...` once; the sketch keeps running and `WiFi.status()`
   never connects. Entering deep sleep logs `[emu] deep sleep: ...` (wake it by wiring GPIO16 to RST).
 - `esp32sim_set_mac` writes the OTP words with their CRC.
+- **Flash.** Jumperly patch J45: `esp32sim_flash_size` (4 MB, or 1 MB on the ESP-01S),
+  `esp32sim_flash_read` and `esp32sim_flash_sectors_take` as for the ESP32 chips, with the sectors
+  the guest programmed or erased through the ROM's SPI flash calls and SPI0 ("Flash read and changed
+  sectors" above).
 
 `wasm/tests/jumperly.rs` (`esp8266_*`) runs the `esp8266-*` fixtures (`esp8266:esp8266:generic`, core
 3.1.2): blink on GPIO2, the console ports and pin ranges, the ROM's 74880 baud, `analogWrite` at 25 %
@@ -827,7 +842,10 @@ its line, once, until a reset) and an unmodelled ROM entry's line. J41's tests r
 test runs `esp8266-esp01s-rgb` (Adafruit NeoPixel, 16 pixels on GPIO2) at CPI 1 and 2: every high
 part and bit period of its bursts is inside the WS2812B datasheet's windows and the bits are the
 sketch's bytes. J43's test resets `esp8266-esp01s-blink` with `esp32sim_reset_cause` 2 and 1: the
-first `millis()` it prints after each is the one of its first boot.
+first `millis()` it prints after each is the one of its first boot. J45's tests read the flash size
+of both boards and run `esp8266-storage` to its second boot: the EEPROM, LittleFS, free-sector and
+SDK sectors of both boots survive `ESP.restart()` and the RST pad, none is in the sketch, and their
+bytes loaded into a new emulator before boot make its first boot the third.
 
 ## ESP32-C6 in the Jumperly ABI
 

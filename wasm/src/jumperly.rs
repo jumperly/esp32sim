@@ -255,8 +255,9 @@ pub unsafe extern "C" fn esp32sim_flash_octal(e: *mut Emu, on: u32) -> u32 {
     0
 }
 
-/// Jumperly patch J44: the size of the flash chip in bytes (`esp32sim_new`'s `flash_mb`); 0 for a
-/// chip without the flash ABI (the ESP8266; the P4 has no Jumperly ABI at all).
+/// Jumperly patch J44: the size of the flash chip in bytes (`esp32sim_new`'s `flash_mb`; J45, the
+/// ESP8266: the module's, 4 MB on the ESP-12F, 1 MB on the ESP-01S); 0 for a chip without the flash
+/// ABI (the P4 has no Jumperly ABI at all).
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access.
@@ -292,10 +293,11 @@ pub unsafe extern "C" fn esp32sim_flash_read(e: *mut Emu, offset: u32, ptr: *mut
 }
 
 /// Jumperly patch J44: take the 4 KiB flash sectors the guest programmed or erased (ESP-IDF's
-/// flash driver, through SPI1) since the last call: count; the buffer holds the sector numbers
-/// (offset / 4096), u32 LE each, ascending, each once. A chip reset keeps the sectors not taken
-/// yet; `esp32sim_load`, `esp32sim_load_at` and the BLE controller hooks mark none, nor do PSRAM
-/// writes. 0 for a chip without the flash ABI.
+/// flash driver, through SPI1; J45, the ESP8266: the ROM's `SPIWrite`, `SPIEraseSector`,
+/// `SPIEraseBlock` and SPI0's PP, SE, BE, CE) since the last call: count; the buffer holds the
+/// sector numbers (offset / 4096), u32 LE each, ascending, each once. A chip reset keeps the
+/// sectors not taken yet; `esp32sim_load`, `esp32sim_load_at` and the BLE controller hooks mark
+/// none, nor do PSRAM writes. 0 for a chip without the flash ABI.
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access.

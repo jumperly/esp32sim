@@ -3,7 +3,7 @@
 //! (`esp8266::pwm`), I2C decoded from the software master on the circuit's pin pairs
 //! (`esp8266::soft_i2c`, `esp32sim_soft_i2c`), the HSPI bridge as host 1. No radio is modelled:
 //! no Wi-Fi link, no BLE (the trait's `None`), the host log says so when the sketch starts Wi-Fi.
-use crate::chip::{host_transfer, HostI2c, JumperlyChip, PwmEvent};
+use crate::chip::{host_transfer, read_flash, HostI2c, JumperlyChip, PwmEvent};
 use ::esp8266::jumperly::{pin_state, PinWatch, ADC_PIN, PINS};
 use esp_periph::i2c::I2cHost;
 
@@ -164,4 +164,11 @@ impl JumperlyChip for ::esp8266::Machine {
     fn halted(&self) -> bool { self.bus.rom_halted() }
 
     fn soft_i2c(&mut self, sda: u8, scl: u8, on: bool) -> bool { self.bus.set_soft_i2c(sda, scl, on) }
+
+    /// Jumperly patch J45: the flash array as it is (no BLE controller hook replaces bytes on the
+    /// ESP8266) and the sectors the guest changed (`SocBus::flash_sectors`: the ROM's `SPIWrite`,
+    /// `SPIEraseSector`, `SPIEraseBlock` and SPI0's PP, SE, BE, CE).
+    fn flash_len(&self) -> usize { self.bus.flash.len() }
+    fn flash_read(&self, off: usize, out: &mut [u8]) -> bool { read_flash(&self.bus.flash.bytes, None, off, out) }
+    fn take_flash_sectors(&mut self) -> Vec<u32> { self.bus.flash_sectors.take() }
 }

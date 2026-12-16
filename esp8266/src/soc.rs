@@ -192,7 +192,11 @@ impl esp_soc::SocBus for SocBus {
     fn audio(&self) -> (&[i16], u32) { (&[], 44100) }
     fn irq_sources_of(&self, _core: usize, _line: u32) -> Vec<usize> { Vec::new() }
     fn set_debug(&mut self, f: &esp_soc::DebugFlags) { self.debug = f.clone(); self.periph.misc.log_all = f.has("mmio"); }
-    fn set_flash_size(&mut self, bytes: usize) { self.flash = crate::flash::Flash::new(bytes); self.code_changed(); }
+    fn set_flash_size(&mut self, bytes: usize) {
+        self.flash = crate::flash::Flash::new(bytes);
+        self.flash_sectors = Default::default();   // Jumperly patch J45: a new array, none of its sectors changed
+        self.code_changed();
+    }
     /// The host's strapping instead of the pins' levels (`--strap`).
     fn set_strap(&mut self, v: u32) { self.strap = Some(v & 7); self.periph.gpio.strap = v & 7; }
     fn set_reset_cause(&mut self, cause: u32) { self.reset_cause = cause; }
