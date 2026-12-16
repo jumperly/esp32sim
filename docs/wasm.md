@@ -536,8 +536,8 @@ boot (ESP-IDF's `set_actual_ota_seq`), so its sector is among the first taken.
 
 On the ESP8266 (J45) a change is every program and erase of the guest: the ROM's `SPIWrite`,
 `SPIEraseSector` and `SPIEraseBlock` (the SDK's flash calls, so `EEPROM.commit()`, LittleFS,
-`ESP.flashWrite()` and `ESP.flashEraseSector()`, end there) and SPI0's PP, SE and BE, clamped to the
-flash, and SPI0's chip erase (CE), which marks every sector; a call refused past the end of the
+`ESP.flashWrite()` and `ESP.flashEraseSector()`, end there) and SPI0's PP, SE and BE, and SPI0's
+chip erase (CE), which marks every sector; a call refused past the end of the
 flash marks nothing. The sectors not taken yet survive every reset: `ESP.restart()` (a jump to the
 reset vector), a watchdog, the RST pad (`esp32sim_reset`) and power-on (`esp32sim_reset_cause` 1).
 The image (`esp32sim_load` kind 5) and `esp32sim_load_at` mark nothing. The read has no BLE hook to

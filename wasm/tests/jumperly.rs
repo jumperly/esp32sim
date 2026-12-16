@@ -4136,9 +4136,9 @@ mod flash {
     /// waits for the RST pad. The SDK's start-up writes its area once, at the first boot on a blank
     /// one (the `w_flash` line after `rf cal sector: 1020`). The sectors of both boots survive that
     /// restart and the host's reset (`esp32sim_reset`, the RST pad) before the take, none is in the
-    /// sketch, and the read shows the second boot's counters. Their bytes, read back and loaded with `esp32sim_load_at` into a
-    /// new emulator with the same image before its boot (no sector reported for that), carry the
-    /// data: its first boot is the third.
+    /// sketch, and the read shows the second boot's counters. Their bytes, read back and loaded
+    /// with `esp32sim_load_at` into a new emulator with the same image before its boot (no sector
+    /// reported for that), carry the data: its first boot is the third.
     #[test]
     fn esp8266_storage_sectors_carry_the_data_to_a_new_emulator() {
         let word = |e: &Emu, offset: u32| u32::from_le_bytes(read_flash(e.0, offset, 4).expect("inside the flash").try_into().unwrap());
