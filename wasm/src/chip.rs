@@ -94,8 +94,8 @@ pub(crate) trait JumperlyChip {
     /// mode does; false, and nothing changed, outside -40.00..=125.00 or for a chip without the
     /// sensor (the ESP8266).
     fn chip_temp_set(&mut self, centi: i32) -> bool { let _ = centi; false }
-    /// Jumperly patch J44: the flash chip's size in bytes; 0 for a chip without the flash ABI
-    /// (the ESP8266), whose `flash_read` refuses everything.
+    /// Jumperly patch J44: the flash chip's size in bytes; 0 for a chip without the flash ABI,
+    /// whose `flash_read` refuses everything (every chip here has it since J45 gave the ESP8266 its own).
     fn flash_len(&self) -> usize { 0 }
     /// Jumperly patch J44: the physical flash bytes at `off` into `out` (`read_flash`); false, and
     /// `out` untouched, past the end or for a chip without the flash ABI.

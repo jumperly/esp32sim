@@ -4100,17 +4100,80 @@ mod flash {
         }
     }
 
-    /// The ESP8266 keeps its flash to itself in this version: size 0, every read refused, no sectors.
+    /// Jumperly patch J45: the ESP8266's flash through the same three exports. The size is the
+    /// module's whatever `flash_mb` asks: 4 MB on the ESP-12F (`esp8266`), 1 MB on the ESP-01S
+    /// (`esp01s`); the last bytes and an empty read at the end are inside, a read past it refused.
     #[test]
-    fn esp8266_has_no_flash_abi() {
-        let e = new("esp8266");
-        let mut out = [0u8; 4];
-        // SAFETY: `e` is live and exclusively ours; `out` is writable for its length.
-        unsafe {
-            assert_eq!(esp32sim_flash_size(e.0), 0);
-            assert_eq!(esp32sim_flash_read(e.0, 0, out.as_mut_ptr(), out.len()), 1);
-            assert_eq!(esp32sim_flash_read(e.0, 0, out.as_mut_ptr(), 0), 1, "not even an empty read");
+    fn esp8266_flash_size_and_read() {
+        for (board, size) in [("esp8266", 4u32 << 20), ("esp01s", 1 << 20)] {
+            let e = new(board);
+            // SAFETY: `e` is live and exclusively ours; the bytes are readable for the call.
+            unsafe {
+                assert_eq!(esp32sim_flash_size(e.0), size, "{board}");
+                assert_eq!(esp32sim_load_at(e.0, size - 2, [0x12, 0x34].as_ptr(), 2), 0, "{board}");
+            }
+            assert_eq!(read_flash(e.0, size - 4, 4), Some(vec![0xff, 0xff, 0x12, 0x34]), "{board}");
+            assert_eq!(read_flash(e.0, size, 0), Some(vec![]), "{board}: an empty read at the end");
+            assert_eq!(read_flash(e.0, size - 1, 2), None, "{board}: across the end");
+            assert!(sectors_take(e.0).is_empty(), "{board}: the host's load is no write of the guest");
         }
-        assert!(sectors_take(e.0).is_empty());
+    }
+
+    /// The ESP-12F layout of `esp8266-storage` (`eesz=4M1M`): the sketch below 0x100000, LittleFS
+    /// 0x300000..0x3FA000, EEPROM 0x3FB000, the SDK's area 0x3FC000..0x400000 (eagle.flash.4m1m.ld).
+    const ESP8266_SKETCH: Range<u32> = 0..0x100000;
+    const ESP8266_LITTLEFS: Range<u32> = 0x300000..0x3fa000;
+    const ESP8266_EEPROM: u32 = 0x3fb;
+    /// The SDK's area: the RF calibration sector (`rf cal sector: 1020` in the SDK's start-up lines)
+    /// and the three sectors after it.
+    const ESP8266_SDK: [u32; 4] = [0x3fc, 0x3fd, 0x3fe, 0x3ff];
+    /// The free sector the sketch erases and programs with `ESP.flashEraseSector` / `ESP.flashWrite`.
+    const ESP8266_FLASH_WORD: u32 = 0x200;
+
+    /// `esp8266-storage` writes the EEPROM sector (`EEPROM.commit()`), LittleFS (formatted at the
+    /// first boot, then the file /n) and the free sector 0x200000 through the SDK's flash calls, the
+    /// ROM's `SPIEraseSector` and `SPIWrite`; its first boot ends in `ESP.restart()`, its second
+    /// waits for the RST pad. The SDK's start-up writes its area once, at the first boot on a blank
+    /// one (the `w_flash` line after `rf cal sector: 1020`). The sectors of both boots survive that
+    /// restart and the host's reset (`esp32sim_reset`, the RST pad) before the take, none is in the
+    /// sketch, and the read shows the second boot's counters. Their bytes, read back and loaded
+    /// with `esp32sim_load_at` into a new emulator with the same image before its boot (no sector
+    /// reported for that), carry the data: its first boot is the third.
+    #[test]
+    fn esp8266_storage_sectors_carry_the_data_to_a_new_emulator() {
+        let word = |e: &Emu, offset: u32| u32::from_le_bytes(read_flash(e.0, offset, 4).expect("inside the flash").try_into().unwrap());
+        let mut e = Emu::boot_esp8266_with("storage", |e| assert!(sectors_take(e).is_empty(), "the image"));
+        assert!(sectors_take(e.0).is_empty(), "booting writes nothing");
+        let text = e.run_esp8266_until("press reset", 8_000_000).replace("\r\n", "\n");
+        assert_lines_in_order(&text, &["boot=1 eeprom=4294967295 littlefs=0 flash=4294967295\n", "boot=2 eeprom=1 littlefs=1 flash=1\n", "press reset"]);
+        // SAFETY: `e` is live and exclusively ours.
+        assert_eq!(unsafe { esp32sim_reset(e.0) }, 0, "the RST pad between the writes and the take");
+        let sectors = sectors_take(e.0);
+        assert!(sectors.contains(&ESP8266_EEPROM) && sectors.contains(&ESP8266_FLASH_WORD), "{sectors:x?}");
+        assert!(count_in(&sectors, &ESP8266_LITTLEFS) > 0, "{sectors:x?}");
+        assert_eq!(count_in(&sectors, &ESP8266_SKETCH), 0, "{sectors:x?}");
+        let others: Vec<u32> = sectors.iter().copied()
+            .filter(|&s| !ESP8266_LITTLEFS.contains(&(s * SECTOR)) && s != ESP8266_EEPROM && s != ESP8266_FLASH_WORD)
+            .collect();
+        assert_eq!(others, ESP8266_SDK, "besides the sketch's own only the SDK's area: {sectors:x?}");
+        assert!(sectors.windows(2).all(|w| w[0] < w[1]), "ascending, each once: {sectors:x?}");
+        assert!(sectors_take(e.0).is_empty(), "a sector is reported once");
+        assert_eq!((word(&e, ESP8266_EEPROM * SECTOR), word(&e, ESP8266_FLASH_WORD * SECTOR)), (2, 2), "the second boot's counters");
+        let saved: Vec<(u32, Vec<u8>)> = sectors.iter()
+            .map(|&s| (s * SECTOR, read_flash(e.0, s * SECTOR, SECTOR as usize).expect("a sector inside the flash")))
+            .collect();
+        drop(e);
+
+        let mut again = Emu::boot_esp8266_with("storage", |e| {
+            for (offset, bytes) in &saved {
+                // SAFETY: `e` is live and exclusively ours; the bytes are readable for the call.
+                assert_eq!(unsafe { esp32sim_load_at(e, *offset, bytes.as_ptr(), bytes.len()) }, 0);
+            }
+            assert!(sectors_take(e).is_empty(), "the host's restore is no write of the guest");
+        });
+        let text = again.run_esp8266_until("done", 8_000_000).replace("\r\n", "\n");
+        let first = text.lines().find(|l| l.starts_with("boot=")).unwrap_or_else(|| panic!("no boot line in {text}"));
+        assert_eq!(first, "boot=3 eeprom=2 littlefs=2 flash=2", "{text}");
+        assert_lines_in_order(&text, &["boot=4 eeprom=3 littlefs=3 flash=3\n", "done"]);
     }
 }
