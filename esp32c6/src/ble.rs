@@ -155,6 +155,9 @@ impl Ble {
         self.receive = Receive::Poll;
         self.init_step = 0;
     }
+    /// Jumperly patch J44: the flash bytes the init trampoline replaced (offset, original bytes)
+    /// while it is installed, for the host's flash read.
+    pub fn original_flash(&self) -> Option<&(usize, Vec<u8>)> { self.original_flash.as_ref() }
     pub fn command(&mut self, command: &str, cycles: u64) -> Result<(), String> {
         if self.hooks.is_empty() { return Err("BLE requires --ble and the application ELF".into()); }
         self.session.advance_to(cycles);

@@ -2,7 +2,7 @@
 //! and no USB-Serial/JTAG, PWM from LEDC, two I2C controllers, the HSPI (host 2) and VSPI (host 3)
 //! bridges, the host I2S receive side, the linear ADC on ADC1 and ADC2, the two DAC outputs and
 //! the ten touch pads; no octal flash (the trait's default).
-use crate::chip::{host_transfer, HostI2c, JumperlyChip, PwmEvent};
+use crate::chip::{host_transfer, read_flash, HostI2c, JumperlyChip, PwmEvent};
 use ::esp32::jumperly::{pin_state, PinWatch, PINS};
 use esp_soc::SocBus;
 
@@ -177,6 +177,12 @@ impl JumperlyChip for ::esp32::Machine {
 
     /// Jumperly patch J30: SENS_SAR_SLAVE_ADDR3's TSENS_OUT (the core reads it as degrees F).
     fn chip_temp_set(&mut self, centi: i32) -> bool { self.bus.periph.adc.chip_temp.set(centi) }
+
+    /// Jumperly patch J44: the flash array and the changed sectors of SPI1 (`ClassicSpi`); the VHCI
+    /// hook's bytes read as the original.
+    fn flash_len(&self) -> usize { self.bus.flash.len() }
+    fn flash_read(&self, off: usize, out: &mut [u8]) -> bool { read_flash(&self.bus.flash, self.bus.ble.original_flash.as_ref(), off, out) }
+    fn take_flash_sectors(&mut self) -> Vec<u32> { self.bus.periph.spi1.0.flash_sectors.take() }
 }
 
 #[cfg(test)]

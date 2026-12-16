@@ -255,6 +255,61 @@ pub unsafe extern "C" fn esp32sim_flash_octal(e: *mut Emu, on: u32) -> u32 {
     0
 }
 
+/// Jumperly patch J44: the size of the flash chip in bytes (`esp32sim_new`'s `flash_mb`); 0 for a
+/// chip without the flash ABI (the ESP8266; the P4 has no Jumperly ABI at all).
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_flash_size(e: *mut Emu) -> u32 {
+    // SAFETY: the caller provides exclusive access to a live emulator.
+    let e = unsafe { &mut *e };
+    e.m.chip_mut().map_or(0, |c| u32::try_from(c.flash_len()).unwrap_or(0))
+}
+
+/// Jumperly patch J44: copy `len` bytes of the physical flash at `offset` to `ptr`: 0, or 1 with
+/// nothing written for a chip without the flash ABI, an `offset + len` that overflows or passes the
+/// flash size, or a null `ptr` with nonzero `len`. Bytes a BLE controller hook replaced read as the
+/// original ones (what the chip's flash holds after a reset). The call allocates nothing, so a view
+/// of the WASM memory the host takes after it stays valid until its next call.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access. For nonzero `len`,
+/// `ptr` must be writable for `len` bytes throughout this call when the range is inside the flash,
+/// and must not overlap the emulator's own memory (take it from `esp32sim_alloc`).
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_flash_read(e: *mut Emu, offset: u32, ptr: *mut u8, len: usize) -> u32 {
+    // SAFETY: the caller provides exclusive access to a live emulator.
+    let e = unsafe { &mut *e };
+    let Some(c) = e.m.chip_mut() else { return 1 };
+    let inside = (offset as usize).checked_add(len).is_some_and(|end| end <= c.flash_len());
+    if !inside || c.flash_len() == 0 || (len > 0 && ptr.is_null()) { return 1; }
+    let out: &mut [u8] = if len == 0 { &mut [] } else {
+        // SAFETY: checked non-null above; the caller provides `len` writable bytes for this call.
+        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+    };
+    u32::from(!c.flash_read(offset as usize, out))
+}
+
+/// Jumperly patch J44: take the 4 KiB flash sectors the guest programmed or erased (ESP-IDF's
+/// flash driver, through SPI1) since the last call: count; the buffer holds the sector numbers
+/// (offset / 4096), u32 LE each, ascending, each once. A chip reset keeps the sectors not taken
+/// yet; `esp32sim_load`, `esp32sim_load_at` and the BLE controller hooks mark none, nor do PSRAM
+/// writes. 0 for a chip without the flash ABI.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_flash_sectors_take(e: *mut Emu) -> u32 {
+    // SAFETY: the caller provides exclusive access to a live emulator.
+    let e = unsafe { &mut *e };
+    e.buf.clear();
+    let Some(c) = e.m.chip_mut() else { return 0 };
+    let sectors = c.take_flash_sectors();
+    for s in &sectors { e.buf.extend_from_slice(&s.to_le_bytes()); }
+    sectors.len() as u32
+}
+
 /// Jumperly patch J28: take the DAC output changes since the last call (the classic ESP32's
 /// GPIO25 = DAC1, GPIO26 = DAC2): count; the buffer holds 8 bytes per change, u32 GPIO and u32
 /// millivolts LE, `u32::MAX` millivolts when the output turned off (reported once). In Jumperly

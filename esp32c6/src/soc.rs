@@ -151,6 +151,7 @@ impl esp_soc::SocBus for SocBus {
         // The flash chip is on the board, not in the chip: its JEDEC capacity survives a reset.
         p.spi0.0.jedec = old.spi0.0.jedec;
         p.spi1.0.jedec = old.spi1.0.jedec;
+        p.spi1.0.flash_sectors = std::mem::take(&mut old.spi1.0.flash_sectors);   // Jumperly patch J44: the host has not taken them yet
         p.gpio.restore_external(&old.gpio);
         p.gpio.strap = old.gpio.strap;      // strapping pins are board wiring, not chip state
         // Jumperly patch J37: the C3 copies the whole input word here in Jumperly mode (J9); the C6

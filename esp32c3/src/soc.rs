@@ -170,6 +170,7 @@ impl esp_soc::SocBus for SocBus {
         // default 8 MB from the second boot onward.)
         p.spi0.jedec = old.spi0.jedec;
         p.spi1.jedec = old.spi1.jedec;
+        p.spi1.flash_sectors = std::mem::take(&mut old.spi1.flash_sectors);   // Jumperly patch J44: the host has not taken them yet
         p.gpio.restore_external(&old.gpio);
         p.gpio.strap = old.gpio.strap;      // strapping pins are board wiring, not chip state
         if self.pin_watch.is_some() { p.gpio.input = old.gpio.input; }   // Jumperly patch J9: the outside circuit is not reset with the chip

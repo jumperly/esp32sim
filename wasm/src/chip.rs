@@ -94,6 +94,31 @@ pub(crate) trait JumperlyChip {
     /// mode does; false, and nothing changed, outside -40.00..=125.00 or for a chip without the
     /// sensor (the ESP8266).
     fn chip_temp_set(&mut self, centi: i32) -> bool { let _ = centi; false }
+    /// Jumperly patch J44: the flash chip's size in bytes; 0 for a chip without the flash ABI
+    /// (the ESP8266), whose `flash_read` refuses everything.
+    fn flash_len(&self) -> usize { 0 }
+    /// Jumperly patch J44: the physical flash bytes at `off` into `out` (`read_flash`); false, and
+    /// `out` untouched, past the end or for a chip without the flash ABI.
+    fn flash_read(&self, off: usize, out: &mut [u8]) -> bool { let _ = (off, out); false }
+    /// Jumperly patch J44: the 4 KiB sectors the guest programmed or erased since the last call,
+    /// ascending (`esp_periph::SectorSet`); a chip reset keeps those not taken yet. Empty for a chip
+    /// without the flash ABI.
+    fn take_flash_sectors(&mut self) -> Vec<u32> { Vec::new() }
+}
+
+/// Jumperly patch J44: `flash[off..off + out.len()]` into `out`, the bytes a BLE controller hook
+/// replaced (`patched`: offset and original bytes, `esp_soc::ble::restore_patched_flash` puts them
+/// back at a chip reset) as the original ones: the chip's own flash holds those, the hook lives in
+/// the emulator only. False, and `out` untouched, when the range passes the end of `flash`.
+pub(crate) fn read_flash(flash: &[u8], patched: Option<&(usize, Vec<u8>)>, off: usize, out: &mut [u8]) -> bool {
+    let Some(end) = off.checked_add(out.len()) else { return false };
+    let Some(bytes) = flash.get(off..end) else { return false };
+    out.copy_from_slice(bytes);
+    if let Some((at, original)) = patched {
+        let (lo, hi) = (off.max(*at), end.min(at + original.len()));
+        if lo < hi { out[lo - off..hi - off].copy_from_slice(&original[lo - at..hi - at]); }
+    }
+    true
 }
 
 /// The station's MAC in efuse BLK1 words 0 and 1, as `Efuse::new` lays them out; the rest of
@@ -288,5 +313,30 @@ mod tests {
         assert!(c.set_pin_watch(u64::MAX));
         assert!(c.adc_set(0, 1000) && c.adc_set(6, 1000) && !c.adc_set(7, 1000), "ADC1 CH0..6 = GPIO0..6");
         unsafe { esp32sim_delete(c6) };
+    }
+
+    /// Jumperly patch J44: the flash read gives the original bytes where a BLE controller hook
+    /// replaced some (a read across either end of the patch, inside it, beside it), the bytes as
+    /// they are elsewhere, and refuses a range past the end without touching the output.
+    #[test]
+    fn flash_read_shows_the_original_bytes_under_a_ble_hook() {
+        use super::read_flash;
+        let mut flash: Vec<u8> = (0..64u8).collect();
+        flash[16..20].copy_from_slice(&[0xee; 4]);                 // the hook
+        let patched = (16usize, vec![0xa0, 0xa1, 0xa2, 0xa3]);   // what was there before it
+        let read = |off: usize, len: usize| {
+            let mut out = vec![0x5a; len];
+            read_flash(&flash, Some(&patched), off, &mut out).then_some(out)
+        };
+        assert_eq!(read(14, 4), Some(vec![14, 15, 0xa0, 0xa1]), "across the start");
+        assert_eq!(read(18, 4), Some(vec![0xa2, 0xa3, 20, 21]), "across the end");
+        assert_eq!(read(17, 2), Some(vec![0xa1, 0xa2]), "inside");
+        assert_eq!(read(12, 12), Some(vec![12, 13, 14, 15, 0xa0, 0xa1, 0xa2, 0xa3, 20, 21, 22, 23]), "over it");
+        assert_eq!(read(20, 4), Some(vec![20, 21, 22, 23]), "beside it");
+        assert_eq!(read(64, 0), Some(vec![]), "an empty read at the end");
+        assert_eq!(read(62, 4), None, "past the end");
+        assert_eq!(read(usize::MAX, 2), None, "an overflowing end");
+        let mut out = [0u8; 4];
+        assert!(read_flash(&flash, None, 16, &mut out) && out == [0xee; 4], "no hook: the bytes as they are");
     }
 }

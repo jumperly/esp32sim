@@ -513,6 +513,32 @@ The same firmware on the quad model still runs: ESP-IDF's flash mode auto-detect
 DIO when efuse FLASH_TYPE is quad. `wasm/tests/jumperly.rs` (`octal_flash_modules_run_opi_firmware`)
 runs the `octal16` / `octal32` fixtures on 16 MB flash + 8 MB PSRAM and 32 MB + 16 MB.
 
+## Flash read and changed sectors
+
+Jumperly patch J44. The host keeps what a sketch wrote to the flash (NVS, EEPROM, LittleFS,
+SPIFFS) across "Stop", a new emulator and a page reload: it takes the sectors the guest changed,
+reads their bytes, and before the next boot puts them back with `esp32sim_load_at`. The classic
+ESP32, the S3, the C3 and the C6; the ESP8266 has none of it yet.
+
+| Export | Contract |
+| --- | --- |
+| `esp32sim_flash_size(e)` | The flash chip's size in bytes (`esp32sim_new`'s `flash_mb`); 0 for a chip without the flash ABI. |
+| `esp32sim_flash_read(e, offset, ptr, len)` | Copies `len` bytes of the physical flash at `offset` to `ptr`: 0, or 1 with nothing written for a chip without the flash ABI, an `offset + len` that overflows or passes the flash size, or a null `ptr` with nonzero `len`. Where a BLE controller hook is installed the bytes read as the original ones (the flash after a reset). The call allocates nothing, so a view of the WASM memory taken after it stays valid until the next call; take `ptr` from `esp32sim_alloc` and free it after copying. |
+| `esp32sim_flash_sectors_take(e)` | The 4 KiB sectors the guest programmed or erased since the last call: their count; the buffer (`esp32sim_buf_ptr` / `esp32sim_buf_len`) holds the sector numbers (offset / 4096), u32 LE each, ascending, each once. A sector taken is gone from the set; one not taken yet survives a chip reset (the guest's or `esp32sim_reset`). |
+
+What counts as a change: every program and erase SPI1 runs, as ESP-IDF's flash driver sends them
+(quad user commands, the dedicated SPI_MEM_CMD bits, the octal flash's commands of J16), clamped to
+the flash: a program across a sector boundary marks both sectors, an erase its whole sector or
+block, a chip erase every sector; an erase marks its sectors even where the bytes were 0xFF
+already. The image loads (`esp32sim_load`, `esp32sim_load_at`), the BLE controller hooks and PSRAM
+writes mark nothing. On a blank otadata the 2nd-stage bootloader writes otadata[0] at the first
+boot (ESP-IDF's `set_actual_ota_seq`), so its sector is among the first taken.
+
+`wasm/tests/jumperly.rs` (module `flash`) runs the `esp32-storage`, `s3-storage`, `c3-storage` and
+`c6-storage` fixtures to `done` (four boots with `ESP.restart()` between them), takes the sectors
+(NVS, spiffs and otadata[0], none in the apps), reads them, loads them into a new emulator with the
+same image before its boot, and the sketch's first line there is `boot=5 prefs=4 eeprom=4 spiffs=4`.
+
 ## I2S receive (microphones)
 
 Jumperly patch J17, on upstream's receiver (`esp-periph/src/i2s/rx.rs`: PCM at the DMA boundary,

@@ -10,7 +10,7 @@
 //!
 //! Register facts: ESP-IDF 5.5.5 as the Arduino-ESP32 3.3.12 core ships it
 //! (`tools/esp32c6-libs/3.3.12/include/soc/esp32c6/`).
-use crate::chip::{host_transfer, write_efuse_mac, HostI2c, JumperlyChip, PwmEvent};
+use crate::chip::{host_transfer, read_flash, write_efuse_mac, HostI2c, JumperlyChip, PwmEvent};
 use esp_periph::Dispatch;
 use esp_soc::SocBus;
 use esp32c6::jumperly::{pin_state, PinWatch, PINS};
@@ -202,6 +202,12 @@ impl JumperlyChip for esp32c6::Machine {
     fn chip_temp_set(&mut self, centi: i32) -> bool { self.bus.periph.adc.chip_temp.set(centi) }
 
     fn take_notes(&mut self) -> Vec<String> { self.bus.notes.as_mut().map(esp32c6::jumperly::Notes::take).unwrap_or_default() }
+
+    /// Jumperly patch J44: the flash array and SPI1's changed sectors (marked in SPI1 apart from
+    /// the dirty ranges `run_spi` clears); the NimBLE init hook's bytes read as the original.
+    fn flash_len(&self) -> usize { self.bus.flash.len() }
+    fn flash_read(&self, off: usize, out: &mut [u8]) -> bool { read_flash(&self.bus.flash, self.bus.ble.original_flash(), off, out) }
+    fn take_flash_sectors(&mut self) -> Vec<u32> { self.bus.periph.spi1.0.flash_sectors.take() }
 }
 
 #[cfg(test)]
