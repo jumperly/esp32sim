@@ -8,8 +8,6 @@ load:0x3fff0030,len:6248
 load:0x40078000,len:15864
 load:0x40080400,len:3896
 entry 0x40080640
-W (11) rtc_clk_init: Bogus XTAL freq: 8MHz
-W (12) rtc_clk_init: Possibly invalid CONFIG_XTAL_FREQ setting (40MHz). Detected 0MHz.
 I (4) boot: ESP-IDF v5.5.4 2nd stage bootloader
 I (4) boot: Multicore bootloader
 I (4) boot: chip revision: v3.0
@@ -20,22 +18,22 @@ I (4) boot: Enabling RNG early entropy source...
 I (4) boot: Partition Table:
 I (4) boot: ## Label            Usage          Type ST Offset   Length
 I (4) boot:  0 nvs              WiFi data        01 02 00009000 00006000
-I (5) boot:  1 phy_init         RF data          01 01 0000f000 00001000
-I (5) boot:  2 factory          factory app      00 00 00010000 00100000
-I (5) boot: End of partition table
+I (4) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+I (4) boot:  2 factory          factory app      00 00 00010000 00100000
+I (4) boot: End of partition table
 I (5) esp_image: segment 0: paddr=00010020 vaddr=3f400020 size=18fb4h (102324) map
 I (18) esp_image: segment 1: paddr=00028fdc vaddr=3ffb0000 size=04338h ( 17208) load
 I (20) esp_image: segment 2: paddr=0002d31c vaddr=40080000 size=02cfch ( 11516) load
 I (22) esp_image: segment 3: paddr=00030020 vaddr=400d0020 size=82734h (534324) map
 I (89) esp_image: segment 4: paddr=000b275c vaddr=40082cfc size=153e4h ( 87012) load
-I (102) esp_image: segment 5: paddr=000c7b48 vaddr=50000000 size=00020h (    32) load
-I (106) boot: Loaded app from partition at offset 0x10000
-I (106) boot: Disabling RNG early entropy source...
+I (101) esp_image: segment 5: paddr=000c7b48 vaddr=50000000 size=00020h (    32) load
+I (105) boot: Loaded app from partition at offset 0x10000
+I (105) boot: Disabling RNG early entropy source...
 I (106) cpu_start: Multicore app
-I (108) cpu_start: GPIO 3 and 1 are used as console UART I/O pins
-I (108) cpu_start: Pro cpu start user code
-I (108) cpu_start: cpu freq: 160000000 Hz
-I (108) app_init: Application information:
+I (107) cpu_start: GPIO 3 and 1 are used as console UART I/O pins
+I (107) cpu_start: Pro cpu start user code
+I (107) cpu_start: cpu freq: 160000000 Hz
+I (107) app_init: Application information:
 I (108) app_init: Project name:     wifi_apsta
 I (108) app_init: App version:      1
 I (108) app_init: ELF file SHA256:  b0d41d2dd...

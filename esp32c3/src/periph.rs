@@ -120,8 +120,8 @@ impl Extmem {
 }
 
 
-/// Seed the efuse block the way real C3 silicon reads back. The S3's `Efuse::new` lays the
-/// wafer-version fields out for its own chip; on the C3 they live in BLK1 bits 114 (minor low),
+/// Seed the efuse block the way real C3 silicon reads back. The S3's `Efuse::new` leaves the
+/// wafer version at v0.0 (J46); on the C3 its fields live in BLK1 bits 114 (minor low),
 /// 183 (minor high) and 184 (major), and the bootloader refuses to start an app whose
 /// `min_chip_rev` is above what it finds — so getting these wrong stops the boot with
 /// "chip revision check failed".
