@@ -6,6 +6,24 @@ use emu_core::ClockDomain;
 use esp_periph::{Device, TimerGroup, WriteEffect};
 use esp_periph::timg::Timer;
 
+/// TIMG_RTC_CALI_CLK_SEL (RTCCALICFG 0x68 [14:13]) of the 8 MHz RC oscillator divided by 256:
+/// soc/rtc.h `RTC_CAL_8MD256` (esp_hw_support/port/esp32/include/soc/rtc.h:96-98).
+const RTC_CAL_8MD256: u32 = 1;
+/// SOC_CLK_RC_FAST_D256_FREQ_APPROX: 8.5 MHz / 256 (soc/esp32/include/soc/clk_tree_defs.h:40-43).
+const RC_FAST_D256_HZ: u64 = 8_500_000 / 256;
+
+/// Jumperly patch J46: RTCCALICFG1 (0x6c, TIMG_RTC_CALI_VALUE [31:7]) for a calibration of the
+/// 8MD256 clock: the XTAL cycles of RTC_CALI_MAX (0x68 [30:16]) periods of 8.5 MHz / 256. The
+/// shared `TimerGroup` counts every selector as the 150 kHz slow clock, so the 2nd stage bootloader's
+/// `rtc_clk_xtal_freq_estimate` read 8 MHz and logged `Bogus XTAL freq: 8MHz` and `Possibly invalid
+/// CONFIG_XTAL_FREQ setting (40MHz). Detected 0MHz.`; now it finds the 40 MHz crystal, as a board does
+/// (test `rtc_calibration_counts_the_selected_clock`). The 32 kHz crystal (selector 2) is unchanged.
+/// ESP-IDF v5.5.5 components/soc/esp32/register/soc/timer_group_reg.h:356-394.
+fn rc_fast_d256_cali(cfg: u32) -> u32 {
+    let n = u64::from((cfg >> 16) & 0x7fff);
+    ((n * esp_periph::XTAL_HZ / RC_FAST_D256_HZ) as u32) << 7
+}
+
 pub struct ClassicTimer {
     pub timer: TimerGroup,
     lact: Timer,
@@ -57,6 +75,7 @@ impl Device for ClassicTimer {
             0x98 => self.timer.int_ena,
             0x9c => self.timer.int_raw,
             0xa0 => self.timer.int_raw & self.timer.int_ena,
+            0x6c if (self.timer.read(0x68) >> 13) & 3 == RTC_CAL_8MD256 => rc_fast_d256_cali(self.timer.read(0x68)),
             _ => self.timer.read(off),
         }
     }
@@ -183,6 +202,26 @@ mod tests {
         assert_eq!((t.read(0x9c), t.read(0xa0)), (0b1010, 0b1010), "INT_CLR T0");
         t.write(0xa4, 0b1010);
         assert_eq!((t.read(0x98), t.read(0x9c), t.read(0xa0), t.irq_sources()), (0xf, 0, 0, 0), "INT_ENA set, raw clear");
+    }
+
+    /// Jumperly patch J46: the 2nd stage bootloader's `rtc_clk_xtal_freq_estimate` counts
+    /// XTAL_FREQ_EST_CYCLES = 10 periods of 8MD256 (`rtc_clk_cal_ratio`: the value << 19 / 10) and
+    /// takes `ratio * 8.5 MHz / 1 MHz / 256 >> 19` as the crystal in MHz; 36..=45 is a 40 MHz one
+    /// (ESP-IDF v5.4.1 components/esp_hw_support/port/esp32/rtc_clk_init.c:24, 145-182; the v5.5.5
+    /// bootloader logs the same lines). The 150 kHz slow clock (selector 0) keeps its value.
+    #[test]
+    fn rtc_calibration_counts_the_selected_clock() {
+        let mut t = ClassicTimer::new(0);
+        let cali = |t: &mut ClassicTimer, sel: u32, n: u32| {
+            t.write(0x68, 1 << 31 | n << 16 | sel << 13);
+            assert_ne!(t.read(0x68) & 1 << 15, 0, "RTC_CALI_RDY");
+            u64::from(t.read(0x6c) >> 7)
+        };
+        let value = cali(&mut t, RTC_CAL_8MD256, 10);
+        assert_eq!(value, 10 * 40_000_000 / 33_203);
+        let mhz = ((value << 19) / 10 * 8_500_000 / 1_000_000 / 256) >> 19;
+        assert!((36..=45).contains(&mhz), "crystal estimate {mhz} MHz is not a 40 MHz crystal's");
+        assert_eq!(cali(&mut t, 0, 1024), 1024 * 40_000_000 / 150_000, "RTC_CAL_RTC_MUX: the 150 kHz slow clock");
     }
 
     #[test]

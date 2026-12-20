@@ -8,8 +8,6 @@ load:0x3fff0030,len:6248
 load:0x40078000,len:15864
 load:0x40080400,len:3896
 entry 0x40080640
-W (11) rtc_clk_init: Bogus XTAL freq: 8MHz
-W (12) rtc_clk_init: Possibly invalid CONFIG_XTAL_FREQ setting (40MHz). Detected 0MHz.
 I (4) boot: ESP-IDF v5.5.4 2nd stage bootloader
 I (4) boot: Multicore bootloader
 I (4) boot: chip revision: v3.0
@@ -20,18 +18,18 @@ I (4) boot: Enabling RNG early entropy source...
 I (4) boot: Partition Table:
 I (4) boot: ## Label            Usage          Type ST Offset   Length
 I (4) boot:  0 nvs              WiFi data        01 02 00009000 00006000
-I (5) boot:  1 phy_init         RF data          01 01 0000f000 00001000
-I (5) boot:  2 factory          factory app      00 00 00010000 00100000
-I (5) boot: End of partition table
+I (4) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+I (4) boot:  2 factory          factory app      00 00 00010000 00100000
+I (4) boot: End of partition table
 I (5) esp_image: segment 0: paddr=00010020 vaddr=3f400020 size=187b4h (100276) map
 I (17) esp_image: segment 1: paddr=000287dc vaddr=3ffb0000 size=04338h ( 17208) load
 I (20) esp_image: segment 2: paddr=0002cb1c vaddr=40080000 size=034fch ( 13564) load
 I (22) esp_image: segment 3: paddr=00030020 vaddr=400d0020 size=8007ch (524412) map
-I (88) esp_image: segment 4: paddr=000b00a4 vaddr=400834fc size=14b38h ( 84792) load
+I (87) esp_image: segment 4: paddr=000b00a4 vaddr=400834fc size=14b38h ( 84792) load
 I (100) esp_image: segment 5: paddr=000c4be4 vaddr=50000000 size=00020h (    32) load
 I (104) boot: Loaded app from partition at offset 0x10000
 I (104) boot: Disabling RNG early entropy source...
-I (105) cpu_start: Multicore app
+I (104) cpu_start: Multicore app
 I (106) cpu_start: GPIO 3 and 1 are used as console UART I/O pins
 I (106) cpu_start: Pro cpu start user code
 I (106) cpu_start: cpu freq: 160000000 Hz
@@ -47,8 +45,8 @@ I (106) heap_init: Initializing. RAM available for dynamic allocation:
 I (106) heap_init: At 3FFAE6E0 len 00001920 (6 KiB): DRAM
 I (106) heap_init: At 3FFB8648 len 000279B8 (158 KiB): DRAM
 I (106) heap_init: At 3FFE0440 len 00003AE0 (14 KiB): D/IRAM
-I (107) heap_init: At 3FFE4350 len 0001BCB0 (111 KiB): D/IRAM
-I (107) heap_init: At 40098034 len 00007FCC (31 KiB): IRAM
+I (106) heap_init: At 3FFE4350 len 0001BCB0 (111 KiB): D/IRAM
+I (106) heap_init: At 40098034 len 00007FCC (31 KiB): IRAM
 I (107) spi_flash: detected chip: generic
 I (107) spi_flash: flash io: dio
 I (107) main_task: Started on CPU0
