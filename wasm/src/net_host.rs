@@ -163,3 +163,105 @@ pub unsafe extern "C" fn esp32sim_lan_receive(e: *mut Emu, ptr: *const u8, len: 
     let Some(link) = link(e) else { return 1 };
     u32::from(link.receive_lan_packet(packet).is_err())
 }
+
+// Jumperly patch J47: a guest SoftAP is separate from the gateway on 10.0.2.0/24.
+// No host socket is opened. Only requests to the guest on its own DHCP network are carried.
+const SOFTAP_IP: [u8; 4] = [192, 168, 4, 1];
+
+/// Join an open network of the S3 with the built-in virtual station. Reusing the same
+/// name keeps the association. The caller must finish its flows before changing networks.
+/// # Safety
+/// `e` is live and exclusive, and `ssid` readable for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_softap_join(e: *mut Emu, ssid: *const u8, len: usize) -> u32 {
+    use esp_soc::{SocBus, nat::{Nat, QueueTransport}, wifi::sta::StaConfig};
+    if !(1..=32).contains(&len) { return 1; }
+    // SAFETY: the caller supplies the input and exclusive emulator access.
+    let (e, raw) = unsafe { (&mut *e, bytes(ssid, len)) };
+    let Ok(name) = std::str::from_utf8(raw) else { return 1 };
+    if name.contains('\0') { return 1; }
+    let Some(m) = e.m.s3_mut() else { return 1 };
+    let link = &m.bus.periph.wifi.link;
+    if link.net().is_none() { return 1; }
+    if e.softap.is_some() && link.station().is_some_and(|s| s.cfg.ssid == name) { return 0; }
+    let cfg = StaConfig { ssid: name.to_string(), psk: None, mac: [0x02, 0x53, 0x54, 0x41, 0, 1] };
+    if m.bus.attach_wifi_station(cfg).is_err() { return 1; }
+    let (transport, handle) = QueueTransport::new();
+    let mut nat = Nat::with_transport(false, Box::new(transport));
+    nat.set_station_ip(SOFTAP_IP);
+    if m.bus.attach_nat(Some(nat), false).is_err() { return 1; }
+    e.softap = Some(handle);
+    0
+}
+
+/// Has the simulated guest assigned this station a lease on the supported network?
+/// # Safety
+/// `e` is a live emulator with exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_softap_ready(e: *mut Emu) -> u32 {
+    // SAFETY: the caller provides exclusive access.
+    let e = unsafe { &mut *e };
+    u32::from(e.softap.is_some() && link(e).and_then(|l| l.station()).and_then(|s| s.peer()).is_some_and(|p| p.server == SOFTAP_IP))
+}
+
+/// Read the station's queue into the shared esp32sim_nat_ptr buffer. Copy before either next take.
+/// # Safety
+/// `e` is a live emulator with exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_softap_take(e: *mut Emu) -> usize {
+    // SAFETY: the caller provides exclusive access.
+    let e = unsafe { &mut *e };
+    let Some(handle) = &e.softap else { return 0 };
+    handle.take_ops(&mut e.nat_out);
+    e.nat_out.len()
+}
+
+/// Only incoming TCP flows, their data and their lifetime events. Never dispatch to the gateway.
+/// # Safety
+/// `e` is live and exclusive, and `ptr` readable for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_softap_event(e: *mut Emu, kind: u32, id: u32, arg: u32, ptr: *const u8, len: usize) -> u32 {
+    if !matches!(kind, 3..=6 | 10) || id < 0xc000_0000 { return 0; }
+    // SAFETY: the caller provides exclusive access and a readable input.
+    let (e, data) = unsafe { (&mut *e, bytes(ptr, len)) };
+    if kind == 10 && !link(e).and_then(|l| l.station()).and_then(|s| s.peer()).is_some_and(|p| p.server == SOFTAP_IP) { return 0; }
+    let (Some(h), Some(ev)) = (&e.softap, esp_soc::nat::HostEvent::from_abi(kind, id, arg, data)) else { return 0 };
+    h.event(ev)
+}
+
+#[cfg(test)]
+mod softap_tests {
+    use crate::*;
+
+    #[test]
+    fn separate_station_needs_a_simulated_ap_and_a_dhcp_lease() {
+        let board = b"none";
+        let home = b"Jumperly";
+        let name = b"Cocktail";
+        // SAFETY: all inputs outlive their calls, and this test owns the emulator until deletion.
+        unsafe {
+            let e = esp32sim_new(board.as_ptr(), board.len(), 4, 0);
+            assert!(!e.is_null());
+            let join = |ssid: &[u8]| esp32sim_softap_join(e, ssid.as_ptr(), ssid.len());
+            assert_eq!(join(name), 1);
+            assert_eq!(esp32sim_wifi_ap(e, home.as_ptr(), home.len(), home.as_ptr(), 0, 1), 0);
+            assert_eq!(esp32sim_nat_relay(e, 7), 0);
+            for bad in [b"".as_slice(), b"a\0b", &[b'a'; 33], &[0xff]] {
+                assert_eq!(join(bad), 1);
+            }
+            assert_eq!(join(name), 0);
+            assert_eq!(join(name), 0);
+            assert!((*e).nat.is_some() && (*e).softap.is_some());
+            assert_eq!(esp32sim_softap_ready(e), 0);
+            // No beacon and no lease. Neither a station flow nor a new connection can enter.
+            let from = [127u8, 0, 0, 1];
+            for id in [0x8000_0000, 0xc000_0000] {
+                assert_eq!(esp32sim_softap_event(e, 10, id, 80, from.as_ptr(), 4), 0);
+            }
+            assert_eq!(esp32sim_softap_take(e), 0);
+            assert_eq!(esp32sim_nat_take(e), 0);
+            assert_eq!(join(b"Other"), 0);
+            esp32sim_delete(e);
+        }
+    }
+}

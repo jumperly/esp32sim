@@ -67,6 +67,8 @@ pub struct Emu {
     ble_out: String,
     /// the host side of the station's NAT queue (`esp32sim_nat_relay`), and the records last taken
     nat: Option<esp_soc::nat::QueueHandle>,
+    // Jumperly patch J47: a separate, inbound-only queue behind the virtual station.
+    softap: Option<esp_soc::nat::QueueHandle>,
     nat_out: Vec<u8>,
     /// records of a relay `esp32sim_nat_relay` replaced, not taken yet: the next take hands them over first
     nat_left: Vec<u8>,
@@ -279,7 +281,7 @@ pub unsafe extern "C" fn esp32sim_new(board: *const u8, board_len: usize, flash_
     }
     Box::into_raw(Box::new(Emu {
         m,
-        out: Vec::new(), ethernet_out: Vec::new(), ble_out: String::new(), nat: None, nat_out: Vec::new(), nat_left: Vec::new(), netmon: false,
+        out: Vec::new(), ethernet_out: Vec::new(), ble_out: String::new(), nat: None, softap: None, nat_out: Vec::new(), nat_left: Vec::new(), netmon: false,
         booted: false, rom_loaded: false,
         buf: Vec::new(),
         #[cfg(target_arch = "wasm32")]
