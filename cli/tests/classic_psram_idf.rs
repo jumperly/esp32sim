@@ -27,8 +27,12 @@ fn boot(present: bool) -> String {
     assert!(m.stubs.is_empty());
     assert_eq!(m.stub_hits, 0);
     assert_eq!(m.reboots, 0, "harness must not hide failed startup behind a reboot");
+    // Jumperly J46: RTC_CAL_8MD256 identifies the 40 MHz crystal. IDF v4.4.7
+    // skips both clock warnings and their 8,946 instructions before probing PSRAM.
+    assert!(!serial.contains("Bogus XTAL") && !serial.contains("Possibly invalid CONFIG_ESP32_XTAL_FREQ"),
+        "unexpected XTAL calibration warning: {serial}");
     if present && serial.contains("P4 result=pass") {
-        assert_eq!((m.insns(), m.exceptions, m.interrupts), (26_944_072, 399, 15));
+        assert_eq!((m.insns(), m.exceptions, m.interrupts), (26_935_126, 399, 15));
         let mut irq = [[0; 32]; 2];
         irq[0][6] = 13;
         irq[0][9] = 2;
@@ -41,7 +45,7 @@ fn boot(present: bool) -> String {
         }
     }
     if !present && serial.contains("Failed to init external RAM!") {
-        assert_eq!((m.insns(), m.exceptions, m.interrupts), (2_431_535, 22, 0));
+        assert_eq!((m.insns(), m.exceptions, m.interrupts), (2_422_589, 22, 0));
         assert_eq!(m.irq_hist.as_slice(), [[0; 32]; 2]);
     }
     serial

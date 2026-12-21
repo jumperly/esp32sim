@@ -85,6 +85,28 @@ phase and were widened there: a `udelay` pulse cut by a run boundary is a whole 
 rather than of half rounds, a `sevseg` level holds to within the display's view step, and an
 `lcd1602p` view may show row 1 halfway through its rewrite.
 
+## Проверка загрузчика ESP-IDF 4.4.7 с PSRAM на классическом ESP32
+
+В `cli/tests/classic_psram_idf.rs` оставались числа инструкций до J46.
+ROM ECO3 и три образа из `web/wasm/fw/public/classic-psram-idf-*.bin`
+одинаковы во всех четырёх прогонах. Для переключения калибровки в копии
+Jumperly убрана только ветка чтения `0x6c` для `RTC_CAL_8MD256`, а в
+копию исходного эмулятора добавлена только эта ветка с расчётом J46.
+
+| Код | Без PSRAM | С PSRAM 4 МиБ | Предупреждения XTAL |
+| --- | --- | --- | --- |
+| Исходный эмулятор `bffd7848` | 2 431 535 | 26 944 072 | 2 |
+| Исходный эмулятор с калибровкой J46 | 2 422 589 | 26 935 126 | 0 |
+| Jumperly `46049de3` | 2 422 589 | 26 935 126 | 0 |
+| Jumperly без калибровки J46 | 2 431 535 | 26 944 072 | 2 |
+
+После определения кварца 40 МГц исчезают два сообщения `rtc_clk_init`.
+В обоих сценариях загрузка стала короче на 8 946 инструкций. Тест
+проверяет точные значения и отсутствие ложных предупреждений. Требования
+к исключениям, прерываниям, таблицам страниц, выделению и чтению памяти
+сохранены. При заданном `ESP32SIM_ROM_DIR` запустить
+`cargo test --release -p esp32sim --test classic_psram_idf -- --include-ignored --nocapture --test-threads=1`.
+
 ## Not upstream yet
 
 Both changes are in upstream's code (`esp-periph`, `esp32`), so each is a candidate for an
