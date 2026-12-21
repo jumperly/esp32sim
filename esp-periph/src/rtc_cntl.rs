@@ -86,7 +86,7 @@ impl RtcCntl {
 
 impl RtcCntl {
     /// The 12-bit ADC1 code a typical S3 gives for `volts` at `atten`: the inverse of the ESP-IDF
-    /// v5.5.5 calibration in `sar_adc` (Jumperly patch J48; the code whose calibrated reading is
+    /// v5.5.5 calibration in `sar_adc` (Jumperly patch J49; the code whose calibrated reading is
     /// nearest), saturating at 4095, so analogReadMilliVolts() on the firmware reports the injected
     /// voltage. Noise, INL beyond Espressif's fitted curve and chip-to-chip spread are not modelled.
     pub fn s3_adc_code(volts: f32, atten: u32) -> u32 {
@@ -142,7 +142,7 @@ mod sens_adc_tests {
         v & 0xffff
     }
 
-    /// Jumperly patch J48: the S3's ADC1 and ADC2 read the code of a typical chip (the table in
+    /// Jumperly patch J49: the S3's ADC1 and ADC2 read the code of a typical chip (the table in
     /// `sar_adc::calibration_tests`) at the attenuation SENS_SAR_ATTEN1 / ATTEN2 select. ADC2 at
     /// 3.13 V and ADC1 at 3.24 V read past the codes (3803, 3992) where ESP-IDF 5.5.5's own
     /// calibration wraps, without an overflow here; above its curve each reads 4095.

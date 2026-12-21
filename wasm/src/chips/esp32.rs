@@ -19,7 +19,7 @@ impl JumperlyChip for ::esp32::Machine {
     fn cpu_hz(&self) -> u64 { ::esp32::periph::CPU_HZ }
     fn booted_console(&mut self) -> &mut esp_soc::Console { &mut self.console }
 
-    /// The S3's Jumperly mode. Jumperly patch J48: the ADC reads like a typical chip, as without it.
+    /// The S3's Jumperly mode. Jumperly patch J49: the ADC reads like a typical chip, as without it.
     fn jumperly_mode(&mut self) {
         self.web = None;
         self.console.raw = Some(Default::default());
@@ -290,7 +290,7 @@ mod tests {
         }
     }
 
-    /// Jumperly patch J28: Jumperly mode watches all 40 pins and turns the taps on (J48: the ADC
+    /// Jumperly patch J28: Jumperly mode watches all 40 pins and turns the taps on (J49: the ADC
     /// keeps the chip's own transfer).
     #[test]
     fn jumperly_mode_sets_the_taps() {

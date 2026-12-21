@@ -70,7 +70,7 @@ impl JumperlyChip for esp32s3::Machine {
     fn adc_set(&mut self, gpio: u32, mv: u32) -> bool {
         if !(1..=20).contains(&gpio) { return false; }
         if self.bus.pin_watch.is_none() { return false; }
-        // Upstream's SENS one-shot ADC reads the pad through `AnalogInputs` (Jumperly patch J48: the
+        // Upstream's SENS one-shot ADC reads the pad through `AnalogInputs` (Jumperly patch J49: the
         // code of a typical chip, `esp_periph::sar_adc`).
         self.bus.periph.rtc.analog.set(gpio as u8, esp_periph::AnalogSource::Const(mv as f32 / 1000.0));
         true

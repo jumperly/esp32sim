@@ -649,7 +649,7 @@ reset keeps; on the classic 25.00, 60.00, -10.56, -17.78, 123.89 and 36.67.
 
 ## ADC pads
 
-Jumperly patch J48. `esp32sim_adc_set` sets a pad's voltage (S3 GPIO1..20, C3 GPIO0..5, C6
+Jumperly patch J49. `esp32sim_adc_set` sets a pad's voltage (S3 GPIO1..20, C3 GPIO0..5, C6
 GPIO0..6, classic ADC1 GPIO32..39 and ADC2 GPIO0, 2, 4, 12..15, 25..27), and a conversion gives
 the code a typical production chip gives for it, with or without Jumperly mode: the code that
 ESP-IDF v5.5.5's own calibration (what Arduino-ESP32 3.3.x uses for `analogReadMilliVolts()`)
@@ -675,7 +675,7 @@ the codes of the curve without the overflow, so the sketch's `analogReadMilliVol
 5 V from about 3.23 / 3.12 V up, as ESP-IDF v5.5.5 computes it on a board. Chip-to-chip spread,
 noise and nonlinearity beyond Espressif's fitted curves are not modelled.
 
-Until J48 Jumperly mode turned a straight line on (J5 on the S3 and C3, J28 on the classic, J37 on
+Until J49 Jumperly mode turned a straight line on (J5 on the S3 and C3, J28 on the classic, J37 on
 the C6: 0..3.1 V read 0..4095 at 11 dB); it is gone. Sources, method and a table of codes:
 `docs/jumperly/adc-real-2026-12-21/README.md`. Tests: `esp-periph` `sar_adc::calibration_tests`
 (every code of every calibration against ESP-IDF v5.5.5's own source, built), `sar_adc::one_shot_tests`,
@@ -901,7 +901,7 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   UART's receive FIFO and everything on port 3. `esp32sim_uart_pins` / `esp32sim_uart_baud` read
   upstream's `uart_route` (`UartPins::C6`: U0TXD / U1TXD signal 6 / 9, UART0's own pads 16 / 17).
 - `esp32sim_adc_set` on GPIO0..6 (ADC1 CH0..6) through upstream's `analog_set`; the codes are a
-  typical C6's (J48, [ADC pads](#adc-pads)): at 12 dB 3.3 V reads 3362 and 4095 comes at 4016 mV.
+  typical C6's (J49, [ADC pads](#adc-pads)): at 12 dB 3.3 V reads 3362 and 4095 comes at 4016 mV.
 - `esp32sim_pwm_take`: the LEDC's six channels on signals 0..5 (`esp32c6/src/pwm.rs`), clocked by
   PCR (PCR_LEDC_CONF / PCR_LEDC_SCLK_CONF). A channel or timer write with PARA_UP (CHn_CONF0 bit 4,
   TIMERn_CONF bit 26) or a write of those two PCR registers checks the channels; a hardware fade's

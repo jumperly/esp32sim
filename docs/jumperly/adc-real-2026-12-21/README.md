@@ -1,6 +1,6 @@
-# The ADC of a typical chip (J48)
+# The ADC of a typical chip (J49)
 
-Jumperly patch J48 (`esp-periph/src/sar_adc.rs`, `esp-periph/src/rtc_cntl.rs`, `esp32/src/adc.rs`,
+Jumperly patch J49 (`esp-periph/src/sar_adc.rs`, `esp-periph/src/rtc_cntl.rs`, `esp32/src/adc.rs`,
 the reset carries in `esp32s3/src/soc.rs`, `esp32c3/src/soc.rs`, `esp32c6/src/soc.rs`, the Jumperly
 mode switches in `wasm/src/chips/`). Source: ESP-IDF v5.5.5 (the `espressif/idf:v5.5.5` image,
 `git describe` v5.5.5), the base of Arduino-ESP32 3.3.x; Rust 1.100, Windows 11. Owner decision

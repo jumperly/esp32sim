@@ -2,7 +2,7 @@
 //! ESP-IDF v5.5.4 components/soc/esp32/register/soc/sens_reg.h:473-516,708-739;
 //! register/soc/rtc_io_reg.h defines DAC power/mux bits;
 //! include/soc/adc_channel.h and rtc_io_periph.c define pin mappings.
-//! Touch counts are inferred, not silicon calibration. Jumperly patch J48: conversions give the
+//! Touch counts are inferred, not silicon calibration. Jumperly patch J49: conversions give the
 //! code of a typical chip, the inverse of ESP-IDF's line fitting (`esp_periph::sar_adc`).
 use esp_periph::{AnalogInputs, Device, RegRam, WriteEffect};
 use esp_periph::sar_adc::Calibration;
@@ -206,7 +206,7 @@ impl ClassicAdc {
             let attenuation =
                 ((self.sens.read(0x34 + unit as u32 * 4) >> (channel * 2)) & 3) as usize;
             let width = ((self.sens.read(0x2c) >> (unit * 2)) & 3) + 9;
-            // Jumperly patch J48: the code a typical chip gives, the inverse of ESP-IDF v5.5.5's
+            // Jumperly patch J49: the code a typical chip gives, the inverse of ESP-IDF v5.5.5's
             // line fitting with its 12 dB lookup table at the burned 1100 mV Vref; a narrower
             // width keeps the code's top bits.
             let calibration = if unit == 0 { Calibration::Esp32Adc1 } else { Calibration::Esp32Adc2 };
@@ -299,7 +299,7 @@ mod tests {
             assert_eq!(sample(&mut adc, 0, 6), 817 >> (3 - width));
         }
         adc.write_sens(0x2c, 0xf);
-        // Jumperly patch J48: the nearest code of ESP-IDF 5.5.5's line fitting (Vref 1100 mV) at 0.8 V
+        // Jumperly patch J49: the nearest code of ESP-IDF 5.5.5's line fitting (Vref 1100 mV) at 0.8 V
         // (`esp_periph::sar_adc::calibration_tests`), no longer the rounded inverse of the line
         let expected = [3079, 2310, 1603, 817];
         for attenuation in 0..4 {
@@ -357,7 +357,7 @@ mod tests {
         assert!(adc.dac_outputs().is_empty());
     }
 
-    /// Jumperly patch J48: at 12 dB above code 2880 the codes follow ESP-IDF 5.5.5's lookup table
+    /// Jumperly patch J49: at 12 dB above code 2880 the codes follow ESP-IDF 5.5.5's lookup table
     /// (adc_cali_line_fitting.c:70-101, 254-263, 408-431) at Vref 1100 mV, both units: 3.0 V reads
     /// 3789 on ADC1, not the 3547 of the line alone; ADC1 reads 4095 from 3135 mV, ADC2 from 3123 mV
     /// (the tops of their tables). A narrower width drops the low bits of that code (the SAR stops

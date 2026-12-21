@@ -744,7 +744,7 @@ mod chip_temp_tests {
     }
 }
 
-/// Jumperly patch J48: the C6's ADC calibration comes from its block revision, unchanged by J48.
+/// Jumperly patch J49: the C6's ADC calibration comes from its block revision, unchanged by J49.
 /// BLK1 word 3 (0x600B_0850) carries BLK_VERSION_MINOR 3 [29:27] and BLK_VERSION_MAJOR 0 [31:30]
 /// (ESP-IDF v5.5.5 efuse/esp32c6/esp_efuse_table.csv:170-171): `efuse_hal_blk_version` = 0 * 100 + 3
 /// (hal/efuse_hal.c:28-31), which `esp_efuse_rtc_calib_get_ver` makes calibration version 2

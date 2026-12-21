@@ -438,7 +438,7 @@ impl Peripherals {
 mod tests {
     use super::*;
 
-    /// Jumperly patch J48: the C3 reads BLK2 as `Efuse::new` writes it (`efuse_c3` changes BLK1
+    /// Jumperly patch J49: the C3 reads BLK2 as `Efuse::new` writes it (`efuse_c3` changes BLK1
     /// only): BLK_VERSION_MAJOR 1 at 0x6000886c [1:0] (ESP-IDF v5.5.5 efuse/esp32c3/
     /// esp_efuse_table.csv:179), calibration version 1 (esp_efuse_rtc_calib.c:12-23), and zero
     /// differences in the fields after it (:181-189), so ADC1's reference is code 2000 at

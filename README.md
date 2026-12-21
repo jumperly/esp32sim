@@ -143,4 +143,4 @@ Third-party code, data and demo files keep their own licenses:
   GPL-3.0), downloaded, not in the repo.
 - ESP-IDF ADC calibration data (Espressif, Apache-2.0): the curve-fitting coefficients and S3 ADC1
   calibration from #165, and the classic ESP32's line-fitting constants and lookup tables (Jumperly
-  patch J48), in `esp-periph/src/sar_adc.rs`; see `esp-periph/LICENSE-ADC`.
+  patch J49), in `esp-periph/src/sar_adc.rs`; see `esp-periph/LICENSE-ADC`.
