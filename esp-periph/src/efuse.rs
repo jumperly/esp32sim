@@ -41,4 +41,19 @@ mod tests {
         assert_eq!(e.read(0x4c), 0, "SPI_PAD_CONFIG_CS/HD/WP/DQS zero");
         assert_eq!((e.read(0x50) >> 18) & 7, 0, "WAFER_VERSION_MINOR_LO: rev v0.0 as before");
     }
+
+    /// Jumperly patch J50: BLK2 (EFUSE_RD_SYS_PART1_DATA0..7, 0x5c..0x78) is a production S3's or
+    /// C3's with zero calibration differences: BLK_VERSION_MAJOR (BLK2 bits 128..129, DATA4 [1:0]) = 1,
+    /// "ADC calib V1" (ESP-IDF v5.5.5 efuse/esp32s3/esp_efuse_table.csv:219, esp32c3/...:179), which
+    /// `esp_efuse_rtc_calib_get_ver` turns into calibration version 1 (efuse/esp32s3/
+    /// esp_efuse_rtc_calib.c:15-26, esp32c3/...:12-23), so `adc_cali_create_scheme_curve_fitting`
+    /// succeeds (esp_adc/adc_cali_curve_fitting.c:78-80); TEMP_CALIB, OCODE and every ADC init code and
+    /// calibration voltage difference after it (bits 130..255) read 0, the base values.
+    #[test]
+    fn blk2_is_adc_calibration_v1_with_zero_differences() {
+        let e = Efuse::new([0x7c, 0xdf, 0xa1, 0x02, 0x03, 0x04]);
+        assert_eq!(e.read(0x6c) & 3, 1, "BLK_VERSION_MAJOR");
+        assert_eq!(e.read(0x6c) >> 2, 0, "TEMP_CALIB, OCODE, ADC1_INIT_CODE_ATTEN0..");
+        for off in [0x70, 0x74, 0x78] { assert_eq!(e.read(off), 0, "BLK2 word {off:#x}"); }
+    }
 }

@@ -647,6 +647,42 @@ TSENS_OUT is a fixed 0x80, 35 °C; the C3's and the classic's read 0, the C6's i
 then 60.00, -10.00, -40.00, 125.00 (after 91.00 and 119.00) and 37.00 for 36.60, which a host
 reset keeps; on the classic 25.00, 60.00, -10.56, -17.78, 123.89 and 36.67.
 
+## ADC pads
+
+Jumperly patch J50. `esp32sim_adc_set` sets a pad's voltage (S3 GPIO1..20, C3 GPIO0..5, C6
+GPIO0..6, classic ADC1 GPIO32..39 and ADC2 GPIO0, 2, 4, 12..15, 25..27), and a conversion gives
+the code a typical production chip gives for it, with or without Jumperly mode: the code that
+ESP-IDF v5.5.5's own calibration (what Arduino-ESP32 3.3.x uses for `analogReadMilliVolts()`)
+turns back into that voltage, with the eFuse values the emulated chip carries, those of a
+production chip with zero differences:
+
+- Classic ESP32: line fitting from the burned 1100 mV Vref (EFUSE_RD_ADC_VREF 0x10, no two-point
+  values) and, at 12 dB from code 2880 on, the lookup table (`esp_adc/esp32/adc_cali_line_fitting.c`);
+  ADC1 and ADC2 with their own constants. A width of 9..11 bits keeps the 12-bit code's top bits.
+- ESP32-S3: curve fitting, calibration version 1 (BLK_VERSION_MAJOR 1); ADC1 and ADC2 with their
+  own reference codes and error terms.
+- ESP32-C3: curve fitting, version 1; ADC2 reads with ADC1's calibration, as ESP-IDF converts it.
+- ESP32-C6: curve fitting, version 2 (block version 0.3).
+
+So `analogReadMilliVolts()` reports the pad voltage (within 2 mV; the classic's exactly at
+12 bits), and `analogRead()` reads what such a chip reads: at 12 dB 1.65 V reads 1872 on the
+classic's ADC1, 1779 on the S3's ADC1, 2421 on the C3 and 1678 on the C6. A voltage above the top
+of the calibrated curve reads 4095: from 3135 mV on the classic's ADC1 (ADC2 3123 mV), 3247 / 3189
+mV on the S3's ADC1 / ADC2, 2728 mV on the C3 and 4016 mV on the C6, whose 12 dB curve goes past
+the 3.3 V supply (3.3 V reads 3362). On the S3 at 12 dB ESP-IDF's conversion overflows its 64-bit
+arithmetic from code 3992 (ADC1) / 3803 (ADC2) up and reports about 5 V there; the emulator gives
+the codes of the curve without the overflow, so the sketch's `analogReadMilliVolts()` reads about
+5 V from about 3.23 / 3.12 V up, as ESP-IDF v5.5.5 computes it on a board. Chip-to-chip spread,
+noise and nonlinearity beyond Espressif's fitted curves are not modelled.
+
+Until J50 Jumperly mode turned a straight line on (J5 on the S3 and C3, J28 on the classic, J37 on
+the C6: 0..3.1 V read 0..4095 at 11 dB); it is gone. Sources, method and a table of codes:
+`docs/jumperly/adc-real-2026-12-21/README.md`. Tests: `esp-periph` `sar_adc::calibration_tests`
+(every code of every calibration against ESP-IDF v5.5.5's own source, built), `sar_adc::one_shot_tests`,
+`rtc_cntl::sens_adc_tests`, the eFuse tests of each chip, `esp32` `adc::tests`, and
+`wasm/tests/jumperly.rs` `analog_read_follows_the_pad_voltage`,
+`esp32_analog_read_follows_the_pad_voltage`, `c6_adc_reads_like_a_typical_chip`.
+
 ## Classic ESP32 in the browser
 
 Jumperly patch J28. `esp32sim_new("esp32", …)` builds the classic ESP32 (ESP32-D0WDQ6, two Xtensa
@@ -660,10 +696,10 @@ The Jumperly ABI behind the `JumperlyChip` trait (`wasm/src/chip.rs`, `wasm/src/
 works as on the S3: pins GPIO0..39 (34..39 input only: no drive, no pulls in the state word),
 console ports 0..2 (no USB-Serial/JTAG: port 3 takes nothing and has nothing), RMT frames
 (RMT_SIG_OUT0 = 87), PWM outputs from LEDC (signals 71..86; Arduino's channels 0..7 are the
-high-speed group 71..78; ESP32Servo and `tone()` use LEDC on this chip), the linear ADC on ADC1
-(GPIO32..39) and ADC2 (GPIO0, 2, 4, 12..15, 25..27; the Arduino core itself returns 0 for ADC2
-while Wi-Fi runs), the I2C bridge on both controllers, the SPI bridge on HSPI (host 2) and VSPI
-(host 3, Arduino's default `SPI`), the I2S host on ports 0 and 1, BLE, Wi-Fi, the LAN and
+high-speed group 71..78; ESP32Servo and `tone()` use LEDC on this chip), the ADC (the codes of a
+typical chip, [ADC pads](#adc-pads)) on ADC1 (GPIO32..39) and ADC2 (GPIO0, 2, 4, 12..15,
+25..27; the Arduino core itself returns 0 for ADC2 while Wi-Fi runs), the I2C bridge on both
+controllers, the SPI bridge on HSPI (host 2) and VSPI (host 3, Arduino's default `SPI`), the I2S host on ports 0 and 1, BLE, Wi-Fi, the LAN and
 `esp32sim_reset`. Every reset takes the strapping byte from the circuit: a pad the host drives
 (`esp32sim_gpio_set_input` level 0 or 1) gives its level, a free one — never set, or floating
 (level 2) — its reset pull (GPIO0, 5, 15 up; 2, 4, 12 down), so an empty circuit boots
@@ -864,9 +900,8 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   boot, the XIAO ESP32C6's default); port 2 has nothing. `esp32sim_uart_in` takes what fits in a
   UART's receive FIFO and everything on port 3. `esp32sim_uart_pins` / `esp32sim_uart_baud` read
   upstream's `uart_route` (`UartPins::C6`: U0TXD / U1TXD signal 6 / 9, UART0's own pads 16 / 17).
-- `esp32sim_adc_set` on GPIO0..6 (ADC1 CH0..6) through upstream's `analog_set`; Jumperly mode
-  turns on the straight line (mV * 4095 / 3100 at 11 dB, clamped at 4095), as J5 on the C3. The
-  3100 mV full scale is J5's convention from the ESP32-S3 datasheet, not a C6 figure.
+- `esp32sim_adc_set` on GPIO0..6 (ADC1 CH0..6) through upstream's `analog_set`; the codes are a
+  typical C6's (J50, [ADC pads](#adc-pads)): at 12 dB 3.3 V reads 3362 and 4095 comes at 4016 mV.
 - `esp32sim_pwm_take`: the LEDC's six channels on signals 0..5 (`esp32c6/src/pwm.rs`), clocked by
   PCR (PCR_LEDC_CONF / PCR_LEDC_SCLK_CONF). A channel or timer write with PARA_UP (CHn_CONF0 bit 4,
   TIMERn_CONF bit 26) or a write of those two PCR registers checks the channels; a hardware fade's
@@ -883,9 +918,9 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   which EN low does not promise on a board; the device time keeps going. The S3, C3 and classic
   ESP32 keep the guest's last cause on a host reset. The host's reset also keeps Jumperly mode, the
   pin watch and its mask, the circuit's input levels (upstream's `Gpio::restore_external`), the ADC
-  voltages with the straight line, and reports the pins the reset released and every running PWM
-  channel as off at the reset's cycle. A transaction waiting for the host goes with the guest that
-  started it: `esp32sim_bus_pending` reads 0 and a late `esp32sim_bus_service` runs nothing.
+  voltages, and reports the pins the reset released and every running PWM channel as off at the
+  reset's cycle. A transaction waiting for the host goes with the guest that started it:
+  `esp32sim_bus_pending` reads 0 and a late `esp32sim_bus_service` runs nothing.
 - The bus bridges, as on the C3 (part 2): one I2C controller (I2C0, `SOC_HP_I2C_NUM` 1; matrix
   signals I2CEXT0_SCL 45 / SDA 46) and SPI2 (FSPI: FSPICLK 63, FSPIQ 64, FSPID 65). With
   `esp32sim_bus_host(i2c, ...)` an I2C transaction stops at TRANS_START, with `(..., spi)` a SPI2

@@ -2,8 +2,10 @@
 //! ESP-IDF v5.5.4 components/soc/esp32/register/soc/sens_reg.h:473-516,708-739;
 //! register/soc/rtc_io_reg.h defines DAC power/mux bits;
 //! include/soc/adc_channel.h and rtc_io_periph.c define pin mappings.
-//! Conversion transfer functions and touch counts are inferred, not silicon calibration.
+//! Touch counts are inferred, not silicon calibration. Jumperly patch J50: conversions give the
+//! code of a typical chip, the inverse of ESP-IDF's line fitting (`esp_periph::sar_adc`).
 use esp_periph::{AnalogInputs, Device, RegRam, WriteEffect};
+use esp_periph::sar_adc::Calibration;
 
 const ADC1_PINS: [u8; 8] = [36, 37, 38, 39, 32, 33, 34, 35];
 const ADC2_PINS: [u8; 10] = [4, 0, 2, 15, 13, 12, 14, 27, 25, 26];
@@ -55,9 +57,6 @@ pub struct ClassicAdc {
     pub now_cycles: u64,
     touched: [bool; 10],
     pub(crate) touch_timer: bool,
-    /// Jumperly patch J28: a straight line from 0 V to the attenuation's full scale instead of
-    /// IDF's line fitting, so the sketch reads what the circuit's voltage says (J5 on the S3/C3).
-    pub adc_linear: bool,
     /// Jumperly patch J28: the DAC outputs (GPIO25, GPIO26) the host last heard of, mV.
     dac_last: [Option<u32>; 2],
     /// Jumperly patch J30: the die temperature for SENS_SAR_SLAVE_ADDR3's TSENS_OUT (+0x44).
@@ -88,7 +87,7 @@ impl ClassicAdc {
             now_cycles: 0,
             touched: [false; 10],
             touch_timer: false,
-            adc_linear: false, dac_last: [None; 2],   // Jumperly patch J28
+            dac_last: [None; 2],                     // Jumperly patch J28
             chip_temp: Default::default(),           // Jumperly patch J30
         }
     }
@@ -207,20 +206,12 @@ impl ClassicAdc {
             let attenuation =
                 ((self.sens.read(0x34 + unit as u32 * 4) >> (channel * 2)) & 3) as usize;
             let width = ((self.sens.read(0x2c) >> (unit * 2)) & 3) + 9;
-            // IDF v5.5.4 components/esp_adc/esp32/adc_cali_line_fitting.c:84-87, nominal Vref.
-            let scales = [
-                [57431, 76236, 105481, 196602],
-                [57236, 76175, 105678, 197170],
-            ];
-            let offsets = [[75, 78, 107, 142], [63, 66, 89, 128]];
-            let slope = 1100 * scales[unit][attenuation] / 4096;
-            let linear = self.adc_linear;   // Jumperly patch J28
+            // Jumperly patch J50: the code a typical chip gives, the inverse of ESP-IDF v5.5.5's
+            // line fitting with its 12 dB lookup table at the burned 1100 mV Vref; a narrower
+            // width keeps the code's top bits.
+            let calibration = if unit == 0 { Calibration::Esp32Adc1 } else { Calibration::Esp32Adc2 };
             raw = self.analog.convert(pins[channel], self.now_cycles, |volts| {
-            let mv = (volts.clamp(0.0, 3.3) * 1000.0).round() as u32;
-            // Jumperly patch J28: full scale 1100 / 1500 / 2200 / 3100 mV at 0 / 2.5 / 6 / 11 dB.
-            if linear { return (mv * 4095 / [1100, 1500, 2200, 3100][attenuation]).min(4095); }
-            let mv = mv.saturating_sub(offsets[unit][attenuation]);
-            ((mv * 65536 + slope / 2) / slope).min(4095)
+                esp_periph::sar_adc::voltage_code(volts, attenuation as u32, calibration)
             }) >> (12 - width);
             if control & (1 << (28 + unit)) == 0 {
                 raw ^= (1 << width) - 1;
@@ -308,7 +299,9 @@ mod tests {
             assert_eq!(sample(&mut adc, 0, 6), 817 >> (3 - width));
         }
         adc.write_sens(0x2c, 0xf);
-        let expected = [3081, 2311, 1603, 817];
+        // Jumperly patch J50: the nearest code of ESP-IDF 5.5.5's line fitting (Vref 1100 mV) at 0.8 V
+        // (`esp_periph::sar_adc::calibration_tests`), no longer the rounded inverse of the line
+        let expected = [3079, 2310, 1603, 817];
         for attenuation in 0..4 {
             adc.write_sens(0x34, attenuation << 12);
             assert_eq!(sample(&mut adc, 0, 6), expected[attenuation as usize]);
@@ -364,34 +357,33 @@ mod tests {
         assert!(adc.dac_outputs().is_empty());
     }
 
-    /// Jumperly patch J28: the linear ADC reads a straight line from 0 V to the attenuation's full
-    /// scale (1100 / 1500 / 2200 / 3100 mV), clamped; without the flag upstream's line fitting holds.
+    /// Jumperly patch J50: at 12 dB above code 2880 the codes follow ESP-IDF 5.5.5's lookup table
+    /// (adc_cali_line_fitting.c:70-101, 254-263, 408-431) at Vref 1100 mV, both units: 3.0 V reads
+    /// 3789 on ADC1, not the 3547 of the line alone; ADC1 reads 4095 from 3135 mV, ADC2 from 3123 mV
+    /// (the tops of their tables). A narrower width drops the low bits of that code (the SAR stops
+    /// after fewer bits), and ESP-IDF's line fitting at that width (raw << (12 - width), :248-252)
+    /// reads 2997 / 2999 / 2999 mV for it at 9 / 10 / 11 bits, its printed values.
     #[test]
-    fn linear_mode_reads_a_straight_line_to_the_attenuation_full_scale() {
+    fn twelve_db_follows_the_line_fitting_lookup_table() {
+        use esp_periph::sar_adc::{millivolts, Calibration};
         let mut adc = ClassicAdc::new();
         adc.write_sens(0, 1 << 28);                                          // ADC1: not inverted
-        adc.write_sens(0x34, 3 << 12);                                       // CH6 (GPIO34): 11 dB
-        adc.analog.set(34, esp_periph::AnalogSource::Const(1.650));
-        assert_eq!(sample(&mut adc, 0, 6), 1872, "upstream's model without the flag");
-        adc.adc_linear = true;
-        for (volts, raw) in [(0.0, 0), (1.55, 2047), (3.1, 4095), (3.3, 4095)] {
+        adc.write_sens(0x90, 1 << 29);                                       // ADC2: not inverted
+        adc.write_sens(0x34, 3 << 12);                                       // ADC1 CH6 (GPIO34): 12 dB
+        adc.write_sens(0x38, 3 << 4);                                        // ADC2 CH2 (GPIO2): 12 dB
+        for (volts, adc1, adc2) in [(1.65, 1872, 1884), (3.0, 3789, 3807), (3.1, 4015, 4042), (3.122, 4066, 4095), (3.134, 4094, 4095), (3.135, 4095, 4095), (3.3, 4095, 4095)] {
             adc.analog.set(34, esp_periph::AnalogSource::Const(volts));
-            assert_eq!(sample(&mut adc, 0, 6), raw, "{volts} V at 11 dB");
+            adc.analog.set(2, esp_periph::AnalogSource::Const(volts));
+            assert_eq!((sample(&mut adc, 0, 6), sample(&mut adc, 1, 2)), (adc1, adc2), "{volts} V");
         }
-        adc.write_sens(0x34, 0);                                             // 0 dB
-        adc.analog.set(34, esp_periph::AnalogSource::Const(1.1));
-        assert_eq!(sample(&mut adc, 0, 6), 4095);
-        adc.analog.set(34, esp_periph::AnalogSource::Const(0.55));
-        assert_eq!(sample(&mut adc, 0, 6), 2047);
-        adc.write_sens(0x2c, 0xc);                                           // 9 bits
-        assert_eq!(sample(&mut adc, 0, 6), 2047 >> 3);
-        adc.write_sens(0x2c, 0xf);
-        adc.write_sens(0, 0);                                                // inverted data
-        assert_eq!(sample(&mut adc, 0, 6), 4095 - 2047);
-        adc.write_sens(0x90, 1 << 29);                                       // ADC2 not inverted
-        adc.write_sens(0x38, 2 << 4);                                        // ADC2 CH2 (GPIO2): 6 dB
-        adc.analog.set(2, esp_periph::AnalogSource::Const(1.1));
-        assert_eq!(sample(&mut adc, 1, 2), 2047);
+        adc.analog.set(34, esp_periph::AnalogSource::Const(3.0));
+        for (width, mv) in [(0, 2997), (1, 2999), (2, 2999)] {
+            adc.write_sens(0x2c, 0xc | width);                               // ADC1: 9, 10, 11 bits
+            let shift = 3 - width;
+            let code = sample(&mut adc, 0, 6);
+            assert_eq!(code, 3789 >> shift, "{} bits", 9 + width);
+            assert_eq!(millivolts(code << shift, 3, Calibration::Esp32Adc1), mv, "{} bits", 9 + width);
+        }
     }
 
     /// Jumperly patch J28: the host hears an enabled DAC output once per change, and once when it

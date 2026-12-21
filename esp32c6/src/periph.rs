@@ -744,6 +744,25 @@ mod chip_temp_tests {
     }
 }
 
+/// Jumperly patch J50: the C6's ADC calibration comes from its block revision, unchanged by J50.
+/// BLK1 word 3 (0x600B_0850) carries BLK_VERSION_MINOR 3 [29:27] and BLK_VERSION_MAJOR 0 [31:30]
+/// (ESP-IDF v5.5.5 efuse/esp32c6/esp_efuse_table.csv:170-171): `efuse_hal_blk_version` = 0 * 100 + 3
+/// (hal/efuse_hal.c:28-31), which `esp_efuse_rtc_calib_get_ver` makes calibration version 2
+/// (efuse/esp32c6/esp_efuse_rtc_calib.c:20-33); BLK2's fields (TEMP_CALIB from 0x600B_086C on,
+/// esp_efuse_table.csv:176-192) are 0, so ADC1's reference is code 2850 (2900 at 6 dB) at
+/// 750 / 1000 / 1500 / 2800 mV and no channel compensation (esp_efuse_rtc_calib.c:60-96, 98-131).
+#[cfg(test)]
+mod adc_calibration_efuse_tests {
+    use super::*;
+    #[test]
+    fn block_version_0_3_selects_calibration_v2_with_zero_differences() {
+        let mut p = Peripherals::new([0; 6]);
+        let word3 = p.read32(0x600B_0850);
+        assert_eq!((word3 >> 30, word3 >> 27 & 7), (0, 3), "BLK_VERSION_MAJOR, BLK_VERSION_MINOR");
+        for word in [0x600B_086C, 0x600B_0870, 0x600B_0874, 0x600B_0878] { assert_eq!(p.read32(word), 0, "{word:#x}"); }
+    }
+}
+
 #[cfg(test)]
 mod parlio_layout_tests {
     use super::*;

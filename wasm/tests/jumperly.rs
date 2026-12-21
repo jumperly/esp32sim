@@ -277,8 +277,20 @@ fn servo_uses_mcpwm_at_50_hz_with_the_pulse_as_duty() {
     assert!((160..=171).contains(&signal), "GPIO18 routed to signal {signal}");
 }
 
+/// Jumperly patch J50: the code a chip reads for `mv` at the core's 12 dB outside Jumperly mode:
+/// the same `voltage_code` the SENS (S3), APB SAR (C3, C6) and classic SENS models call, which
+/// `cli/tests/adc.rs` and the chips' own tests drive without Jumperly mode.
+fn chip_code(mv: u32, calibration: esp_periph::sar_adc::Calibration) -> u32 {
+    esp_periph::sar_adc::voltage_code(mv as f32 / 1000.0, 3, calibration)
+}
+
+/// Jumperly patch J50 (was J5's straight line): Jumperly mode reads the code of a typical S3 at
+/// 12 dB, the one the chip reads without it: 1.55 V is 1670 on ADC1 (ESP-IDF 5.5.5's curve fitting
+/// at zero eFuse differences, `esp_periph::sar_adc::calibration_tests`), 3.3 V is above ADC2's curve
+/// (it tops at 3188 mV) and reads 4095.
 #[test]
 fn analog_read_follows_the_pad_voltage() {
+    use esp_periph::sar_adc::Calibration::{S3Adc1, S3Adc2};
     let mut e = Emu::boot("adc");
     unsafe {
         assert_eq!(esp32sim_adc_set(e.0, 1, 1550), 0);
@@ -287,7 +299,8 @@ fn analog_read_follows_the_pad_voltage() {
     }
     let (_, text) = e.run_for(400_000 * MHZ);
     let line = text.lines().rev().find(|l| l.starts_with("a1=")).unwrap_or_else(|| panic!("no reading: {text}"));
-    assert_eq!(line.trim(), format!("a1={} a11=4095", 1550 * 4095 / 3100));
+    assert_eq!((chip_code(1550, S3Adc1), chip_code(3300, S3Adc2)), (1670, 4095), "without Jumperly mode");
+    assert_eq!(line.trim(), "a1=1670 a11=4095");
     unsafe { esp32sim_adc_set(e.0, 1, 0) };
     let (_, text) = e.run_for(100_000 * MHZ);
     assert!(text.lines().rev().find(|l| l.starts_with("a1=")).is_some_and(|l| l.starts_with("a1=0 ")), "{text}");
@@ -1584,8 +1597,12 @@ fn esp32_serial2_on_pins_16_17_and_the_uart_pads() {
     assert_eq!(uart_pins(&e, 3), (255, 255));
 }
 
+/// Jumperly patch J50 (was J28's straight line): the classic reads like a chip with a 1100 mV eFuse
+/// Vref in Jumperly mode and without it: ESP-IDF 5.5.5's line fitting puts 1.55 V at 1748 on ADC1,
+/// and its 12 dB lookup table 3.1 V at 4042 on ADC2 (4095 comes from 3123 mV on).
 #[test]
 fn esp32_analog_read_follows_the_pad_voltage() {
+    use esp_periph::sar_adc::Calibration::{Esp32Adc1, Esp32Adc2};
     let mut e = Emu::boot_esp32("esp32-adc");
     unsafe {
         assert_eq!(esp32sim_adc_set(e.0, 34, 1550), 0);                   // ADC1 CH6
@@ -1594,7 +1611,8 @@ fn esp32_analog_read_follows_the_pad_voltage() {
     }
     let (_, _, text) = e.run_esp32(400_000);
     let line = text.lines().rev().find(|l| l.starts_with("a34=")).unwrap_or_else(|| panic!("no reading: {text}"));
-    assert_eq!(line.trim(), format!("a34={} a4=4095", 1550 * 4095 / 3100));
+    assert_eq!((chip_code(1550, Esp32Adc1), chip_code(3100, Esp32Adc2)), (1748, 4042), "without Jumperly mode");
+    assert_eq!(line.trim(), "a34=1748 a4=4042");
     unsafe { assert_eq!(esp32sim_adc_set(e.0, 34, 0), 0) };
     let (_, _, text) = e.run_esp32(100_000);
     assert_eq!(last_value(&text, "a34"), 0, "{text}");
@@ -2758,19 +2776,20 @@ fn c6_uart_pins_and_baud() {
 }
 
 /// The C6's ADC1 CH0..6 are GPIO0..6 (ESP-IDF 5.5 soc/esp32c6/include/soc/adc_channel.h:10-28).
-/// As J5: on the straight line, code = mV * 4095 / 3100 at the core's 11 dB attenuation, clamped
-/// at 4095. The 3100 mV full scale is the fork's J5 convention, taken from the ESP32-S3 datasheet
-/// (`RtcCntl::linear_adc_code` in esp-periph), not a C6 figure.
+/// Jumperly patch J50 (was J5's straight line): at the core's 12 dB each reads the code of a typical
+/// C6, the one it reads outside Jumperly mode: ESP-IDF 5.5.5's curve fitting of calibration version 2
+/// (block revision v0.3) at zero eFuse differences, whose 12 dB curve reaches 4015 mV, so 3.3 V
+/// reads 3362, not full scale.
 #[test]
-fn c6_adc_linear() {
+fn c6_adc_reads_like_a_typical_chip() {
     let mut e = Emu::boot_c6("c6-adc");
     let mv = [0u32, 3300, 1550, 1000, 2000, 3100, 500];
     for (gpio, &v) in mv.iter().enumerate() { assert_eq!(unsafe { esp32sim_adc_set(e.0, gpio as u32, v) }, 0, "GPIO{gpio}"); }
     assert_eq!(unsafe { esp32sim_adc_set(e.0, 7, 1000) }, 1, "GPIO7 is no ADC pad");
     let mut text = e.run_c6_until("Ready", 1_500_000).usb;
     text += &e.run_c6(100_000).usb;
-    let want: Vec<String> = mv.iter().map(|&v| (v * 4095 / 3100).min(4095).to_string()).collect();
-    assert_eq!(want.join(","), "0,4095,2047,1320,2641,4095,660");
+    let want: Vec<String> = mv.iter().map(|&v| chip_code(v, esp_periph::sar_adc::Calibration::C6).to_string()).collect();
+    assert_eq!(want.join(","), "0,3362,1576,1016,2034,3159,508", "without Jumperly mode");
     assert_eq!(last_line(&text, "a="), format!("a={}", want.join(",")), "{text}");
 }
 
@@ -2812,7 +2831,8 @@ fn c6_pwm_tap() {
 }
 
 /// A host reset keeps what the host set: Jumperly mode (raw console bytes), the pin watch mask,
-/// the circuit's inputs, the linear ADC and the PWM tap; the log has the reset.
+/// the circuit's inputs, the ADC's pad voltages (J50: read with the same codes) and the PWM tap;
+/// the log has the reset.
 #[test]
 fn c6_reset_keeps_host_state() {
     take_native_log();
@@ -2837,16 +2857,16 @@ fn c6_reset_keeps_host_state() {
     let released = r.ev.iter().position(|x| x.2 & ENABLE == 0).expect("GPIO2 released by the reset");
     assert!(r.ev[released..].iter().any(|x| driven(x.2)), "GPIO2 not driven again: {:?}", r.ev);
 
-    // the linear ADC: 1550 mV reads 1550 * 4095 / 3100 before and after
+    // the ADC (J50): 1550 mV reads the typical C6's 1576 before and after
     let mut e = Emu::boot_c6("c6-adc");
     assert_eq!(unsafe { esp32sim_adc_set(e.0, 2, 1550) }, 0);
     let mut text = e.run_c6_until("Ready", 1_500_000).usb;
     text += &e.run_c6(100_000).usb;
-    assert_eq!(last_line(&text, "a=").split(',').nth(2), Some("2047"), "{text}");
+    assert_eq!(last_line(&text, "a=").split(',').nth(2), Some("1576"), "{text}");
     assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);
     let mut text = e.run_c6_until("Ready", 1_500_000).usb;
     text += &e.run_c6(100_000).usb;
-    assert_eq!(last_line(&text, "a=").split(',').nth(2), Some("2047"), "after the reset: {text}");
+    assert_eq!(last_line(&text, "a=").split(',').nth(2), Some("1576"), "after the reset: {text}");
 
     // the PWM tap: the reset turns the running channels off at once, the sketch turns them on again
     let mut e = Emu::boot_c6("c6-pwm");

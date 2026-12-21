@@ -1326,6 +1326,23 @@ mod tests {
         assert_eq!(p.read32(0x3ff6_6000), 0x1234, "the rest of SYSCON stays register RAM");
     }
 
+    /// Jumperly patch J50: the eFuse of a production chip with a 1100 mV reference and no Two Point
+    /// values. EFUSE_RD_ADC_VREF (BLK0_RDATA4 [12:8], ESP-IDF v5.5.5 soc/esp32/register/soc/
+    /// efuse_reg.h:169-183) is sign-magnitude in 7 mV steps around 1100 mV, and 0 means "not burned"
+    /// (esp_adc/esp32/adc_cali_line_fitting.c:52-54, 272-276, 291-315), so 0x10 (-0) is 1100 mV
+    /// burned; EFUSE_RD_BLK3_PART_RESERVE (BLK0_RDATA3 bit 14, efuse_reg.h:146-152) is 0, so
+    /// `check_efuse_tp` fails (:278-283) and the line fitting takes the eFuse Vref (:176-180), which the
+    /// Arduino core needs: it passes no default Vref (esp32-hal-adc.c:349-355 of 3.3.12).
+    #[test]
+    fn classic_efuse_burns_a_1100_mv_adc_vref_and_no_two_point_values() {
+        let mut p = Peripherals::new([0; 6]);
+        let bits = p.read32(0x3ff5_a010) >> 8 & 0x1f;
+        assert_eq!(bits, 0x10, "burned");
+        let decoded = if bits & 0x10 != 0 { -((bits & 0xf) as i32) } else { (bits & 0xf) as i32 };
+        assert_eq!(1100 + decoded * 7, 1100);
+        assert_eq!(p.read32(0x3ff5_a00c) & (1 << 14), 0, "BLK3_PART_RESERVE");
+    }
+
     #[test]
     fn slc_links_are_always_parked_so_the_rom_download_boot_proceeds() {
         // The ROM's slc_init_attach writes TXLINK_STOP (bit 28) to SLC_0TX_LINK_REG and spins until PARK (bit 31) reads 1.

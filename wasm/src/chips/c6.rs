@@ -1,5 +1,5 @@
 //! Jumperly patch J37: the ESP32-C6 behind the Jumperly ABI. Part 1: pins, the GPIO inputs, two
-//! UARTs and USB-Serial/JTAG, the linear ADC, the LEDC tap, the host reset (a chip reset: the
+//! UARTs and USB-Serial/JTAG, the ADC pads, the LEDC tap, the host reset (a chip reset: the
 //! power-on cause and the LP domain anew) and the slice yield (the C3's J9 / J19 / J21 / J5 / J4 /
 //! J8 / J1-J2). Part 2: the I2C0 and SPI2 host bridges (J6 / J7), RMT frames (J2), the Wi-Fi
 //! station link with the LAN and the MAC (J11 / J13 / J14), the temperature sensor (J30) and the
@@ -44,11 +44,7 @@ impl JumperlyChip for esp32c6::Machine {
         self.bus.pin_watch = Some(PinWatch::new(&self.bus.periph, C6_ALL_PINS));
         self.bus.rmt_tap = Some(Vec::new());
         self.bus.pwm_tap = Some(Default::default());
-        // J5's straight line: code = mV * 4095 / full scale, 3100 mV at 11 dB. That full scale is the
-        // fork's convention for every chip, taken from the ESP32-S3 datasheet
-        // (`esp_periph::rtc_cntl::RtcCntl::linear_adc_code`), not a C6 figure: the web simulator
-        // reads a potentiometer swept 0..3.3 V as 0..4095 on any board.
-        self.bus.periph.adc.adc_linear = true;
+        // Jumperly patch J50: the SAR ADC reads like a typical chip, as without Jumperly mode.
         self.bus.periph.adc.chip_temp.on = true;   // J30: 25 °C until the host sets another
         self.bus.notes = Some(Default::default());
         // Jumperly patch J38: the RF PLL's calibrations end at once, so a radio start logs no

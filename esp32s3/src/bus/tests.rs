@@ -1731,17 +1731,25 @@ fn the_pwm_tap_follows_a_hardware_fade_to_its_end() {
     assert!(bus.pwm_tap.as_ref().unwrap().events.is_empty());
 }
 
+/// The pad voltages and the bus bridges survive a chip reset; the ADC reads the same code after it
+/// (Jumperly patch J50: the transfer is the chip's own, with nothing to carry across the reset).
 #[test]
-fn reboot_keeps_the_linear_adc_and_the_bus_bridges() {
+fn reboot_keeps_the_pad_voltages_and_the_bus_bridges() {
     let mut bus = SocBus::new(1024, 1024, [0; 6]);
-    bus.periph.rtc.adc_linear = true;
     bus.periph.rtc.analog.set(1, esp_periph::AnalogSource::Const(1.5));
+    let read_gpio1 = |bus: &mut SocBus| {
+        bus.write32(0x6000_8814, 3).unwrap();                         // SENS_SAR_ATTEN1: CH0 at 12 dB
+        bus.write32(0x6000_880c, 1 << 19).unwrap();                   // SENS_SAR_MEAS1_CTRL2: EN_PAD CH0
+        bus.write32(0x6000_880c, (1 << 19) | (1 << 17)).unwrap();     // START
+        bus.read32(0x6000_880c).unwrap() & 0xffff
+    };
+    assert_eq!(read_gpio1(&mut bus), 1616, "1.5 V on ADC1 CH0 at 12 dB");
     bus.i2c_host = true;
     for c in &mut bus.periph.i2c { c.defer = true; }
     bus.spi_host = true;
     esp_soc::SocBus::reboot(&mut bus, [0; 6]);
-    assert!(bus.periph.rtc.adc_linear);
     assert_eq!(bus.periph.rtc.analog.volts(1, 0), 1.5);
+    assert_eq!(read_gpio1(&mut bus), 1616, "the same code after the reset");
     assert!(bus.periph.i2c.iter().all(|c| c.defer));
     assert!(bus.i2c_host && bus.spi_host);
 }

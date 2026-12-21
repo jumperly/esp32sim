@@ -15,14 +15,13 @@ impl JumperlyChip for esp32c3::Machine {
     fn cpu_hz(&self) -> u64 { esp32c3::periph::CPU_HZ }
     fn booted_console(&mut self) -> &mut esp_soc::Console { &mut self.console }
 
-    /// J9: the S3's Jumperly mode, the linear ADC on the C3's SAR ADC.
+    /// J9: the S3's Jumperly mode. Jumperly patch J50: the SAR ADC reads like a typical chip, as without it.
     fn jumperly_mode(&mut self) {
         self.web = None;
         self.console.raw = Some(Default::default());
         self.bus.pin_watch = Some(PinWatch::new(&self.bus.periph, C3_ALL_PINS));
         self.bus.rmt_tap = Some(Vec::new());
         self.bus.pwm_tap = Some(Default::default());   // Jumperly patch J4
-        self.bus.periph.adc.adc_linear = true;   // Jumperly patch J5
         self.bus.periph.adc.chip_temp.on = true; // Jumperly patch J30: 25 °C until the host sets another
     }
 

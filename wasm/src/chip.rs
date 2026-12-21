@@ -18,7 +18,7 @@ pub(crate) trait JumperlyChip {
     /// The machine's console (`Console::raw` holds the bytes per port in Jumperly mode).
     fn booted_console(&mut self) -> &mut esp_soc::Console;
     /// Switch to Jumperly mode (no JSON outbox, raw console bytes, every pin watched, RMT and PWM
-    /// taps, the linear ADC, J30's temperature sensor). The export checks that the chip has not booted.
+    /// taps, J30's temperature sensor). The export checks that the chip has not booted.
     fn jumperly_mode(&mut self);
     /// Watch only the pins in `mask`; false outside Jumperly mode.
     fn set_pin_watch(&mut self, mask: u64) -> bool;
