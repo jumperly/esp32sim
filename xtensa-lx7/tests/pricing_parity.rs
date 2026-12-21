@@ -114,3 +114,32 @@ fn default_native_execution_keeps_jit_enabled() {
     }
     assert_eq!(cpu.timing_extra, 0);
 }
+
+// H5: immediate consumers see a dependency, independent operations retain throughput.
+#[test]
+fn scalar_chains_charge_only_the_immediate_dependency() {
+    // MULL a5,a5,a3; QUOU a5,a3,a5; ADD a6,a5,a3; ADD a6,a4,a3.
+    let mul = [0x30, 0x55, 0x82];
+    let div = [0x50, 0x53, 0xc2];
+    let read = [0x30, 0x65, 0x80];
+    let independent = [0x30, 0x64, 0x80];
+    for (program, extra, result) in [
+        ([mul, mul], 1, 200), ([mul, read], 1, 20), ([mul, independent], 0, 20),
+        ([div, div], 8, 2), ([div, independent], 3, 5),
+    ] {
+        for priced in [false, true] { for split in [false, true] {
+            let (mut cpu, mut ram) = setup(&program.concat());
+            cpu.set_ar(3, 10);
+            cpu.set_ar(5, 2);
+            cpu.price_control = priced;
+            if split {
+                xtensa_lx7::step(&mut cpu, &mut ram).unwrap();
+                assert_eq!(cpu.run(&mut ram, 1), (1, None));
+            } else {
+                assert_eq!(cpu.run(&mut ram, 2), (2, None));
+            }
+            assert_eq!(cpu.get_ar(5), result);
+            assert_eq!(cpu.timing_extra, if priced { extra } else { 0 }, "{program:x?} split={split}");
+        }}
+    }
+}

@@ -141,10 +141,18 @@ pub unsafe extern "C" fn esp32sim_set_s3_high_accuracy(e: *mut Emu) -> u32 {
     let e = unsafe { &mut *e };
     if e.booted { return 1; }
     let Some(m) = e.m.s3_mut() else { return 1 };
-    if m.set_approximate_jit_timing(2, 128).is_err() { return 1; }
+    // J51 / EX272: EX138-141 and EX147 add stalls to a single base cycle.
+    // 320 is a flash fetch estimate per 32-byte line, independent of PSRAM.
+    if m.set_approximate_jit_timing(1, 128).is_err() { return 1; }
+    control_prices(m, true);
+    instruction_cache(m, 320);
     m.bus.enable_approximate_cache(esp32s3::approximate_cache::CacheConfig {
-        capacity_bytes: 32768, ways: 8, line_bytes: 32, hit_cycles: 0, fill_cycles: 120, writeback_cycles: 96,
+        // H3: 32-byte dirty victims take roughly 44 extra cycles on a sequential
+        // write. Scale the generic 64-byte writeback estimate to this line size.
+        capacity_bytes: 32768, ways: 8, line_bytes: 32, hit_cycles: 0, fill_cycles: 120, writeback_cycles: 48,
     });
+    // The H3 stream measured ~83 extra cycles per 32-byte line vs SRAM.
+    if !m.bus.set_approximate_psram_stream(84) { return 1; }
     m.bus.set_approximate_cache_fast_internal(true);
     #[cfg(all(target_arch = "wasm32", feature = "cache-inline"))]
     xtensa_lx7::jit::CACHE_PROBES.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -243,10 +251,14 @@ pub unsafe extern "C" fn esp32sim_set_control_prices(e: *mut Emu, on: u32) -> u3
     let e = unsafe { &mut *e };
     let Some(m) = e.m.s3_mut() else { return 1 };
     if m.insns() != 0 || (on != 0 && !m.has_approximate_jit_timing()) { return 1; }
-    for cpu in &mut m.cores { cpu.price_control = on != 0; }
-    #[cfg(target_arch = "wasm32")]
-    xtensa_lx7::jit::PRICED.store(on != 0, std::sync::atomic::Ordering::Relaxed);
+    control_prices(m, on != 0);
     0
+}
+
+fn control_prices(m: &mut esp32s3::Machine, on: bool) {
+    for cpu in &mut m.cores { cpu.price_control = on; }
+    #[cfg(target_arch = "wasm32")]
+    xtensa_lx7::jit::PRICED.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Scheduling quantum of the exact-clock scheduler (default 256 on wasm32, 64 native). Other values interleave two
@@ -297,11 +309,15 @@ pub unsafe extern "C" fn esp32sim_set_icache_fill(e: *mut Emu, cycles: u32) -> u
     let e = unsafe { &mut *e };
     let Some(m) = e.m.s3_mut() else { return 1 };
     if m.insns() != 0 || cycles > MAX_TIMING_PRICE || (cycles != 0 && !m.has_approximate_jit_timing()) { return 1; }
+    instruction_cache(m, cycles);
+    0
+}
+
+fn instruction_cache(m: &mut esp32s3::Machine, cycles: u32) {
     m.cores[0].fetch_cache.reset();
     for cpu in &mut m.cores { cpu.icache_fill = cycles; }
     #[cfg(target_arch = "wasm32")]
     xtensa_lx7::jit::FETCH_RING.store(cycles != 0, std::sync::atomic::Ordering::Relaxed);
-    0
 }
 
 /// Provisional PIE counts: charged events (0), additional cycles (1).
@@ -510,5 +526,78 @@ mod wifi_nearby_tests {
             // SAFETY: the emulator is not used again.
             unsafe { esp32sim_delete(e) };
         }
+    }
+}
+
+// Verify the profile through execution, including a second core and an unconfigured peer.
+#[cfg(test)]
+#[test]
+fn high_accuracy_charges_fetch_branch_and_interrupt_once() {
+    use xtensa_lx7::{Core, FlatRam, Trap};
+    let name = b"none";
+    for accurate in [false, true] {
+        // SAFETY: this test owns the only handle and frees it after the last access.
+        unsafe {
+            let e = super::esp32sim_new(name.as_ptr(), name.len(), 4, 2);
+            assert!(!e.is_null());
+            if accurate { assert_eq!(esp32sim_set_s3_high_accuracy(e), 0); }
+            let m = (*e).m.s3_mut().unwrap();
+            let base = 0x4200_0000;
+            let mut ram = FlatRam::new(base, 4096);
+            // MOVI a2,1; J +6 (target BASE+9, no fetch straddle).
+            ram.mem[..6].copy_from_slice(&[0x22, 0xa0, 1, 0x86, 0, 0]);
+            for (n, cpu) in m.cores.iter_mut().enumerate() {
+                cpu.pc = base;
+                cpu.ps = 0;
+                let start = cpu.ccount;
+                assert_eq!(cpu.run(&mut ram, 2), (2, None));
+                assert_eq!(cpu.pc, base + 9);
+                assert_eq!(cpu.ccount.wrapping_sub(start), 2);
+                // Both cores share the line. Only the first incurs a miss.
+                let extra = cpu.take_timing_extra();
+                if accurate && n == 0 { assert!(extra > 2); }
+                else { assert_eq!(extra, if accurate { 2 } else { 0 }); }
+                cpu.interrupt = 1;
+                cpu.intenable = 1;
+                assert!(matches!(cpu.run(&mut ram, 1).1, Some(Trap::Interrupt(_))));
+                assert_eq!(cpu.take_timing_extra(), if accurate { 6 } else { 0 });
+            }
+            super::esp32sim_delete(e);
+        }
+    }
+}
+
+// A full, ordered PSRAM read can overlap the next fill. Neither pointer chasing,
+// a different core nor a write should inherit this reduction in stall time.
+#[cfg(test)]
+#[test]
+fn psram_stream_requires_one_full_line_from_the_same_core() {
+    use xtensa_lx7::Bus;
+    use esp32s3::bus::{DBUS_LOW as BASE, MMU_SPIRAM};
+    let name = b"none";
+    // SAFETY: this test is the sole owner until deletion.
+    unsafe {
+        let e = super::esp32sim_new(name.as_ptr(), name.len(), 4, 2);
+        assert!(!e.is_null());
+        assert_eq!(esp32sim_set_s3_high_accuracy(e), 0);
+        let b = &mut (*e).m.s3_mut().unwrap().bus;
+        b.mmu[0] = MMU_SPIRAM;
+        for offset in (0..32).step_by(4) { b.read32(BASE + offset).unwrap(); }
+        let cold = b.take_timing_penalty();
+        b.read32(BASE + 32).unwrap();
+        let streamed = b.take_timing_penalty();
+        assert!(streamed > 0 && streamed < cold);
+        b.read32(BASE + 64).unwrap();
+        assert_eq!(b.take_timing_penalty(), cold);
+        for offset in (68..96).step_by(4) { b.read32(BASE + offset).unwrap(); }
+        b.begin_timing_batch(1, 200);
+        b.read32(BASE + 96).unwrap();
+        assert_eq!(b.take_timing_penalty(), cold);
+        for offset in (100..128).step_by(4) { b.read32(BASE + offset).unwrap(); }
+        b.write32(BASE + 128, 42).unwrap();
+        assert_eq!(b.take_timing_penalty(), cold);
+        assert_eq!(b.read32(BASE + 128).unwrap(), 42);
+        assert_eq!(b.take_timing_penalty(), 0);
+        super::esp32sim_delete(e);
     }
 }

@@ -373,6 +373,17 @@ pub(crate) fn load_use(prev: &Insn, i: &Insn) -> bool {
     load_result(prev).is_some_and(|r| i.gpr_effects().reads & (1 << r) != 0)
 }
 
+// EX272: the S3 dependency chains measure one stalled cycle for a consumed MULL
+// and about 1.6 beyond EX068 for QUOU feeding the next divisor. Only charge
+// adjacent dependencies inside the decoded run. Independent divides keep EX068.
+fn integer_wait(prev: &Insn, i: &Insn) -> u32 {
+    match prev.op {
+        Op::Mull => u32::from(i.gpr_effects().reads & (1 << prev.r) != 0),
+        Op::Quou if i.op == Op::Quou && i.t == prev.r => 2,
+        _ => u32::from(load_use(prev, i)),
+    }
+}
+
 /// EX140: FP registers an instruction reads and the one it writes with a multi-cycle result.
 /// ADD.S, MUL.S and MADD.S results are usable four cycles after issue (EX079, measured);
 /// SUB.S and MSUB.S are assumed to match them. Every other writer counts as ready next cycle.
@@ -408,7 +419,7 @@ fn fp_fast_write(i: &Insn) -> Option<u8> {
 pub(crate) fn static_extras<'a>(insns: impl Iterator<Item = &'a Insn>) -> Vec<u8> {
     let (mut ready, mut qready, mut now, mut prev) = ([0u32; 16], [0u32; 8], 0u32, None::<&Insn>);
     insns.map(|i| {
-        let mut wait = u32::from(prev.is_some_and(|p| load_use(p, i)));
+        let mut wait = prev.map_or(0, |p| integer_wait(p, i));
         // EX146: a loaded Q register is usable two cycles after its load issues (EX080).
         let q = if i.op == Op::Pie { crate::pie_timing::insn_effects(i) } else { Default::default() };
         for (r, &at) in qready.iter().enumerate() { if q.reads & (1 << r) != 0 { wait = wait.max(at.saturating_sub(now)); } }

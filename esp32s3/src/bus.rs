@@ -129,8 +129,28 @@ struct CacheResource {
     fill_cycles: u32,
     fill_service_cycles: u32,
     flash_timing: Option<(u32, u32)>, // demand readiness and shared-bus occupancy
+    psram_stream: Option<PsramStream>,
     writeback_cycles: u32,
     wait_cycles: [u64; 2],
+}
+
+/// EX272: a full line of consecutive word reads can overlap the next PSRAM
+/// refill. Track physical keys per core; do not allocate lines speculatively.
+#[derive(Default)]
+struct PsramStream {
+    next: [Option<u32>; 2],
+    line: u32,
+    ready: u32,
+}
+
+impl PsramStream {
+    fn observe(&mut self, core: usize, key: u32, word_read: bool) -> Option<u32> {
+        let next = &mut self.next[core];
+        let aligned = key.is_multiple_of(self.line);
+        let continued = word_read && *next == Some(key);
+        *next = if continued || (word_read && aligned) { key.checked_add(4) } else { None };
+        (continued && aligned).then_some(self.ready)
+    }
 }
 
 /// What the SDMMC host's IDMAC and the USB-OTG core's DMA reach: internal SRAM through the data
@@ -233,6 +253,7 @@ impl SocBus {
         self.cache_resource.fill_cycles = config.fill_cycles;
         self.cache_resource.fill_service_cycles = config.fill_cycles;
         self.cache_resource.flash_timing = None;
+        self.cache_resource.psram_stream = None;
         self.cache_resource.writeback_cycles = config.writeback_cycles;
         self.approximate_cache = Some(crate::approximate_cache::CacheTiming::new(config));
         self.approximate_cache_pending = 0;
@@ -249,12 +270,24 @@ impl SocBus {
         self.cache_resource.busy_until = self.cycles;
         self.cache_resource.cursor = self.cycles;
         self.cache_resource.core = 0;
+        if let Some(stream) = &mut self.cache_resource.psram_stream { stream.next = [None; 2]; }
         self.cache_resource.wait_cycles = [0; 2];
     }
 
     pub fn approximate_cache_stats(&self) -> Option<crate::approximate_cache::CacheAccess> {
         self.approximate_cache.as_ref().map(|cache| cache.stats())
     }
+    /// Override PSRAM demand readiness after a full line of consecutive 32-bit
+    /// reads. Accesses must pass through the cache helper, including hits.
+    pub fn set_approximate_psram_stream(&mut self, ready: u32) -> bool {
+        let Some(cache) = &self.approximate_cache else { return false };
+        if self.approximate_cache_inline || ready > self.cache_resource.fill_cycles { return false; }
+        self.cache_resource.psram_stream = Some(PsramStream {
+            line: cache.config().line_bytes, ready, ..Default::default()
+        });
+        true
+    }
+
     /// Keep internal SRAM on the generated direct path while external data uses priced helpers.
     pub fn set_approximate_cache_fast_internal(&mut self, enabled: bool) {
         self.approximate_cache_fast_internal = enabled;
@@ -266,7 +299,7 @@ impl SocBus {
     }
 
     pub fn set_approximate_cache_inline(&mut self) -> bool {
-        if !cfg!(all(target_arch = "wasm32", feature = "cache-inline")) { return false; }
+        if self.cache_resource.psram_stream.is_some() || !cfg!(all(target_arch = "wasm32", feature = "cache-inline")) { return false; }
         if self.approximate_cache.as_mut().and_then(|c| c.inline_view()).is_none() { return false; }
         self.approximate_cache_inline = true;
         self.approximate_cache_fast_internal = true;
@@ -315,6 +348,10 @@ impl SocBus {
             let (ready, service) = if entry.src as u8 == SRC_FLASH {
                 resource.flash_timing.unwrap_or(common)
             } else { common };
+            let ready = if let Some(stream) = &mut resource.psram_stream {
+                let read = entry.src as u8 == SRC_PSRAM && !write && width == 4;
+                stream.observe(resource.core, key, read).unwrap_or(ready)
+            } else { ready };
             let result = cache.access_with_fill_cycles(key, width, write, ready);
             if resource.enabled {
                 let mut wait = 0u64;
