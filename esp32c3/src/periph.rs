@@ -438,6 +438,18 @@ impl Peripherals {
 mod tests {
     use super::*;
 
+    /// Jumperly patch J48: the C3 reads BLK2 as `Efuse::new` writes it (`efuse_c3` changes BLK1
+    /// only): BLK_VERSION_MAJOR 1 at 0x6000886c [1:0] (ESP-IDF v5.5.5 efuse/esp32c3/
+    /// esp_efuse_table.csv:179), calibration version 1 (esp_efuse_rtc_calib.c:12-23), and zero
+    /// differences in the fields after it (:181-189), so ADC1's reference is code 2000 at
+    /// 400 / 550 / 750 / 1370 mV (esp_efuse_rtc_calib.c:62-83).
+    #[test]
+    fn blk2_is_adc_calibration_v1_with_zero_differences() {
+        let mut p = Peripherals::new([0; 6]);
+        assert_eq!(p.read32(0x6000_886c), 1, "BLK_VERSION_MAJOR 1, TEMP_CALIB 0, OCODE 0, init codes 0");
+        for word in [0x6000_8870, 0x6000_8874, 0x6000_8878] { assert_eq!(p.read32(word), 0, "{word:#x}"); }
+    }
+
     /// Jumperly patch J30: the temperature sensor's code follows the range the driver writes through
     /// the analog I2C master (ROM `rom_i2c_writeReg_Mask`: block 0x69, register 6 at 0x6000E000),
     /// read at APB_SARADC_APB_TSENS_CTRL (0x60040058).

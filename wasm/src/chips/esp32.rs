@@ -1,6 +1,6 @@
 //! Jumperly patch J28: the classic ESP32 (D0WD, NodeMCU-32S) behind the Jumperly ABI: three UARTs
 //! and no USB-Serial/JTAG, PWM from LEDC, two I2C controllers, the HSPI (host 2) and VSPI (host 3)
-//! bridges, the host I2S receive side, the linear ADC on ADC1 and ADC2, the two DAC outputs and
+//! bridges, the host I2S receive side, the ADC pads on ADC1 and ADC2, the two DAC outputs and
 //! the ten touch pads; no octal flash (the trait's default).
 use crate::chip::{host_transfer, read_flash, HostI2c, JumperlyChip, PwmEvent};
 use ::esp32::jumperly::{pin_state, PinWatch, PINS};
@@ -19,14 +19,13 @@ impl JumperlyChip for ::esp32::Machine {
     fn cpu_hz(&self) -> u64 { ::esp32::periph::CPU_HZ }
     fn booted_console(&mut self) -> &mut esp_soc::Console { &mut self.console }
 
-    /// The S3's Jumperly mode with the linear ADC (as on the C3).
+    /// The S3's Jumperly mode. Jumperly patch J48: the ADC reads like a typical chip, as without it.
     fn jumperly_mode(&mut self) {
         self.web = None;
         self.console.raw = Some(Default::default());
         self.bus.pin_watch = Some(PinWatch::new(&self.bus.periph, ALL_PINS));
         self.bus.rmt_tap = Some(Vec::new());
         self.bus.pwm_tap = Some(Default::default());
-        self.bus.periph.adc.adc_linear = true;
         self.bus.periph.adc.chip_temp.on = true; // Jumperly patch J30: 25 °C until the host sets another
     }
 
@@ -291,15 +290,15 @@ mod tests {
         }
     }
 
-    /// Jumperly patch J28: Jumperly mode turns the linear ADC on and watches all 40 pins.
+    /// Jumperly patch J28: Jumperly mode watches all 40 pins and turns the taps on (J48: the ADC
+    /// keeps the chip's own transfer).
     #[test]
-    fn jumperly_mode_sets_the_linear_adc_and_the_taps() {
+    fn jumperly_mode_sets_the_taps() {
         let e = classic();
         // SAFETY: the test owns the live emulator until it deletes it.
         let m = unsafe { &mut *e };
         m.m.chip_mut().unwrap().jumperly_mode();
         let crate::machine::MachineKind::Esp32(machine) = &m.m else { panic!("the classic") };
-        assert!(machine.bus.periph.adc.adc_linear);
         assert!(machine.bus.periph.adc.chip_temp.on, "Jumperly patch J30");
         assert_eq!(machine.bus.pin_watch.as_ref().unwrap().mask, (1u64 << 40) - 1);
         assert!(machine.bus.rmt_tap.is_some() && machine.bus.pwm_tap.is_some() && machine.web.is_none());

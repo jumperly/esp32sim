@@ -18,7 +18,7 @@ pub(crate) const USB_PORT: u32 = 3;
 fn no_ble() -> String { "BLE needs an ESP32-S3, ESP32-C3, ESP32-C6 or ESP32".into() }
 
 /// Switch an emulator to Jumperly mode before boot: no JSON outbox, raw console bytes, every pin
-/// watched, RMT frames and PWM changes recorded, the linear ADC. ESP32-S3, ESP32-C3, (J28) the
+/// watched, RMT frames and PWM changes recorded. ESP32-S3, ESP32-C3, (J28) the
 /// classic ESP32 and (Jumperly patch J37) the ESP32-C6; returns 1 for other chips or after boot.
 ///
 /// # Safety

@@ -19,9 +19,6 @@ pub struct RtcCntl { pub ram: RegRam, pub slow_ticks: u64, pub time_latch: u64, 
                      /// S3 only: the SENS block at +0x800 converts on SAR_MEAS1_START (see `sens_meas`); the chip refreshes
                      /// `now_cycles` before each access so a waveform source is sampled at the right emulated time.
                      pub sens_adc: bool, pub analog: crate::analog::AnalogInputs, pub now_cycles: u64,
-                     /// Jumperly patch J5: convert pad voltages linearly against the attenuation's full scale instead of
-                     /// upstream's calibrated curve, so a potentiometer swept 0..3.3 V reads 0..4095 (see `linear_adc_code`).
-                     pub adc_linear: bool,
                      /// Jumperly patch J30: the S3's die temperature for SENS_SAR_TSENS_CTRL (+0x850); the chip
                      /// sets `chip_temp.dac` from its analog I2C master before a read.
                      pub chip_temp: crate::ChipTemp }
@@ -54,7 +51,7 @@ impl RtcCntl {
     pub fn new_c3() -> Self { Self::with_wdt_base(0x90) }
     pub fn with_wdt_base(wdt_base: u32) -> Self {
         let mut r = RtcCntl { ram: RegRam::new(), slow_ticks: 0, time_latch: 0, sw_reset: false, reset_cause: RST_POWERON, wdt_base, wdt_count: 0, wdt_stage: 0, wdt_unlocked: false,
-                              sens_adc: false, analog: crate::analog::AnalogInputs::new(240_000_000), now_cycles: 0, adc_linear: false,
+                              sens_adc: false, analog: crate::analog::AnalogInputs::new(240_000_000), now_cycles: 0,
                               chip_temp: Default::default() };
         r.ram.write(0x38, 1 | (1 << 6));           // RESET_STATE: reset cause POWERON for both CPUs
         r.ram.write(0x74, 0);                        // CLK_CONF
@@ -88,20 +85,12 @@ impl RtcCntl {
 }
 
 impl RtcCntl {
-    /// The 12-bit ADC1 code a typical S3 gives for `volts` at `atten`: the inverse of the IDF 4.4
-    /// calibration in `sar_adc` (the code whose calibrated reading is nearest), saturating at 4095, so
-    /// analogReadMilliVolts() on the firmware reports the injected voltage to within a code.
-    /// Noise, INL beyond Espressif's fitted curve and chip-to-chip spread are not modelled.
+    /// The 12-bit ADC1 code a typical S3 gives for `volts` at `atten`: the inverse of the ESP-IDF
+    /// v5.5.5 calibration in `sar_adc` (Jumperly patch J48; the code whose calibrated reading is
+    /// nearest), saturating at 4095, so analogReadMilliVolts() on the firmware reports the injected
+    /// voltage. Noise, INL beyond Espressif's fitted curve and chip-to-chip spread are not modelled.
     pub fn s3_adc_code(volts: f32, atten: u32) -> u32 {
         crate::sar_adc::voltage_code(volts, atten, crate::sar_adc::Calibration::S3Adc1)
-    }
-    /// Jumperly patch J5: the code for `volts` at attenuation code `atten` (0, 2.5, 6, 11 dB) as a straight
-    /// line to the ESP32-S3 datasheet full scale (950, 1250, 1750, 3100 mV), clamped to 4095, with the
-    /// millivolts truncated to whole numbers.
-    pub fn linear_adc_code(volts: f32, atten: u32) -> u32 {
-        const FULL_SCALE_MV: [u32; 4] = [950, 1250, 1750, 3100];
-        let mv = (volts * 1000.0).round().clamp(0.0, 65535.0) as u32;
-        (mv * 4095 / FULL_SCALE_MV[(atten & 3) as usize]).min(4095)
     }
     /// SENS_SAR_MEAS1_CTRL2 (IDF adc_ll_rtc_start_convert / _convert_is_done / _get_convert_value):
     /// EN_PAD [30:19] picks the ADC1 channel, START [17] rising runs one conversion, DONE [16]
@@ -117,10 +106,8 @@ impl RtcCntl {
                 let adc2 = off == 0x830;
                 let atten = (self.ram.read(if adc2 { 0x838 } else { 0x814 }) >> (2 * ch)) & 3;
                 if ch >= 10 { 0 } else {
-                    let linear = self.adc_linear;   // Jumperly patch J5
                     self.analog.convert(ch as u8 + if adc2 { 11 } else { 1 }, self.now_cycles, |v| {
-                        if linear { Self::linear_adc_code(v, atten) }
-                        else if adc2 { crate::sar_adc::voltage_code(v, atten, crate::sar_adc::Calibration::S3Adc2) }
+                        if adc2 { crate::sar_adc::voltage_code(v, atten, crate::sar_adc::Calibration::S3Adc2) }
                         else { Self::s3_adc_code(v, atten) }
                     })
                 }
@@ -141,42 +128,38 @@ impl Device for RtcCntl {
 }
 
 #[cfg(test)]
-mod linear_adc_tests {
+mod sens_adc_tests {
     use super::*;
+    use crate::analog::AnalogSource;
 
-    /// Jumperly patch J5: with `adc_linear` the SENS one-shot reads the pad as a straight line to the
-    /// attenuation's full scale; without it upstream's calibrated curve applies.
-    fn read_ch0(r: &mut RtcCntl) -> u32 {
-        r.write(0x80c, 1 << 19);                              // EN_PAD = ADC1 CH0, START = 0
-        r.write(0x80c, (1 << 19) | (1 << 17));                // START = 1: convert
-        let v = r.read(0x80c);
+    /// One SENS one-shot conversion of channel 0: ADC1 (CTRL2 +0x80c, GPIO1) or ADC2 (+0x830, GPIO11).
+    fn read_ch0(r: &mut RtcCntl, adc2: bool) -> u32 {
+        let ctrl2 = if adc2 { 0x830 } else { 0x80c };
+        r.write(ctrl2, 1 << 19);                              // EN_PAD = CH0, START = 0
+        r.write(ctrl2, (1 << 19) | (1 << 17));                // START = 1: convert
+        let v = r.read(ctrl2);
         assert_ne!(v & (1 << 16), 0, "DONE not set");
         v & 0xffff
     }
 
+    /// Jumperly patch J48: the S3's ADC1 and ADC2 read the code of a typical chip (the table in
+    /// `sar_adc::calibration_tests`) at the attenuation SENS_SAR_ATTEN1 / ATTEN2 select. ADC2 at
+    /// 3.13 V and ADC1 at 3.24 V read past the codes (3803, 3992) where ESP-IDF 5.5.5's own
+    /// calibration wraps, without an overflow here; above its curve each reads 4095.
     #[test]
-    fn linear_transfer_clamps_at_full_scale() {
+    fn sens_one_shot_reads_the_code_of_a_typical_chip() {
         let mut r = RtcCntl::new();
-        r.adc_linear = true;
-        r.write(0x814, 3);                                    // ADC1 CH0: 11 dB (3100 mV)
-        r.analog.set(1, crate::analog::AnalogSource::Const(1.55));
-        assert_eq!(read_ch0(&mut r), 1550 * 4095 / 3100);
-        r.write(0x80c, 0);
-        r.analog.set(1, crate::analog::AnalogSource::Const(3.3));
-        assert_eq!(read_ch0(&mut r), 4095);                   // above full scale
-        r.write(0x80c, 0);
-        r.write(0x814, 0);                                    // 0 dB (950 mV)
-        r.analog.set(1, crate::analog::AnalogSource::Const(0.475));
-        assert_eq!(read_ch0(&mut r), 475 * 4095 / 950);
-    }
-
-    #[test]
-    fn upstream_curve_is_used_without_the_flag() {
-        let mut r = RtcCntl::new();
-        r.write(0x814, 3);
-        r.analog.set(1, crate::analog::AnalogSource::Const(1.55));
-        assert_eq!(read_ch0(&mut r), RtcCntl::s3_adc_code(1.55, 3));
-        assert_ne!(read_ch0(&mut r), 1550 * 4095 / 3100);
+        r.write(0x814, 3);                                    // ADC1 CH0: 12 dB
+        r.write(0x838, 3);                                    // ADC2 CH0: 12 dB
+        for (volts, adc1, adc2) in [(1.65, 1779, 1812), (3.13, 3677, 3821), (3.24, 4043, 4095), (3.3, 4095, 4095), (0.0, 0, 0)] {
+            r.analog.set(1, AnalogSource::Const(volts));
+            r.analog.set(11, AnalogSource::Const(volts));
+            assert_eq!((read_ch0(&mut r, false), read_ch0(&mut r, true)), (adc1, adc2), "{volts} V");
+        }
+        r.write(0x814, 0);                                    // 0 dB
+        r.analog.set(1, AnalogSource::Const(0.5));
+        assert_eq!(read_ch0(&mut r, false), crate::sar_adc::voltage_code(0.5, 0, crate::sar_adc::Calibration::S3Adc1));
+        assert_eq!(RtcCntl::s3_adc_code(0.5, 0), crate::sar_adc::voltage_code(0.5, 0, crate::sar_adc::Calibration::S3Adc1));
     }
 }
 

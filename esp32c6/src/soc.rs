@@ -131,7 +131,6 @@ impl esp_soc::SocBus for SocBus {
         p.efuse = old.efuse;
         p.optional.i2s0.keep_rx_input(&mut old.optional.i2s0);
         p.adc.analog = old.adc.analog;
-        p.adc.adc_linear = old.adc.adc_linear;   // Jumperly patch J37: the straight-line ADC survives a reset
         p.adc.chip_temp = old.adc.chip_temp;     // Jumperly patch J37 (J30): the die does not cool down with a reset
         p.ana_mst.rf_pll_done = old.ana_mst.rf_pll_done;   // Jumperly patch J38: Jumperly mode survives a reset
         p.lp_uart.unconnected = old.lp_uart.unconnected;   // Jumperly patch J39: so does the unconnected LP UART

@@ -74,9 +74,10 @@ fn c3_adc1_adc2_and_c6_adc1_host_contract() {
 #[test]
 fn voltage_inverse_covers_attenuation_and_input_bounds() {
     use esp_periph::sar_adc::millivolts;
-    for c in [Calibration::S3Adc1, Calibration::S3Adc2, Calibration::C3, Calibration::C6] {
+    for c in [Calibration::S3Adc1, Calibration::S3Adc2, Calibration::C3, Calibration::C6, Calibration::Esp32Adc1, Calibration::Esp32Adc2] {
         for atten in 0..4 {
             for mv in [100, 300, 500] {
+                if mv < millivolts(0, atten, c) { continue; }   // the classic's line starts at its offset, 63..142 mV
                 let raw = voltage_code(mv as f32 / 1000.0, atten, c);
                 assert!(millivolts(raw, atten, c).abs_diff(mv) <= 1);
             }

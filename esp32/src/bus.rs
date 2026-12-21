@@ -1545,16 +1545,6 @@ mod tests {
         assert_eq!(b.periph.adc.take_dac_changes(), vec![(25, u32::MAX)]);
     }
 
-    /// Jumperly patch J28: the linear ADC of Jumperly mode survives a chip reset (the RTC domain).
-    #[test]
-    fn reboot_keeps_the_linear_adc() {
-        use esp_soc::SocBus as _;
-        let mut b = SocBus::new(4 << 20, [0; 6]);
-        b.periph.adc.adc_linear = true;
-        b.reboot([0; 6]);
-        assert!(b.periph.adc.adc_linear);
-    }
-
     #[test]
     fn strap_from_circuit_defaults_to_0x13_and_follows_io0() {
         let mut b = SocBus::new(4 << 20, [0; 6]);
