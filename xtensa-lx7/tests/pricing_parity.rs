@@ -2,6 +2,27 @@ use emu_core::Core;
 use xtensa_lx7::{state::sr, Bus, Cpu, FlatRam};
 const BASE: u32 = 0x4037_0000;
 
+#[test]
+fn cached_prices_follow_the_branch_even_at_loop_end() {
+    // BEQZ a2, .+3 targets fall-through at offset 3, which straddles a fetch
+    // word. An implicit backedge at the same PC does not incur either charge.
+    for step in [false, true] {
+        let (mut cpu, mut ram) = setup(&[0x16, 0xf2, 0xff, 0x22, 0xa0, 1]);
+        cpu.lbeg = BASE;
+        cpu.lend = BASE + 3;
+        cpu.lcount = 3;
+        for value in [1, 0, 1, 0] {
+            cpu.pc = BASE;
+            cpu.set_ar(2, value);
+            cpu.timing_extra = 0;
+            if step { xtensa_lx7::step(&mut cpu, &mut ram).unwrap(); }
+            else { assert_eq!(cpu.run(&mut ram, 1), (1, None)); }
+            assert_eq!(cpu.pc, if value == 0 { BASE + 3 } else { BASE });
+            assert_eq!(cpu.timing_extra, if value == 0 { 3 } else { 0 });
+        }
+    }
+}
+
 fn setup(program: &[u8]) -> (Cpu, FlatRam) {
     let mut cpu = Cpu::new(0);
     cpu.pc = BASE;

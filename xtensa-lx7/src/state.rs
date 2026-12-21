@@ -198,6 +198,10 @@ impl Cpu {
         if self.icache_fill == 0 || !(0x4200_0000..0x4400_0000).contains(&lo) { return; }
         // One cache for both cores, as on the chip (the emulator is single-threaded).
         let mut shared = self.fetch_cache.0.lock().unwrap();
+        // Adjacent instructions usually hit the most recent line. Read the
+        // shared tag itself so a remap or a fetch on the other core is visible.
+        let first = lo >> 5;
+        if first == hi >> 5 && shared[(first & 63) as usize][0] == first + 1 { return; }
         for line in lo >> 5..=hi >> 5 {
             let set = &mut shared[(line & 63) as usize];
             if set[0] == line + 1 { continue; }   // already the most recent line of its set

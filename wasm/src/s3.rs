@@ -153,7 +153,8 @@ pub unsafe extern "C" fn esp32sim_set_s3_high_accuracy(e: *mut Emu) -> u32 {
     });
     // The H3 stream measured ~83 extra cycles per 32-byte line vs SRAM.
     if !m.bus.set_approximate_psram_stream(84) { return 1; }
-    m.bus.set_approximate_cache_fast_internal(true);
+    // Jumperly interprets blocks. Keep the default private TLB so flash and
+    // PSRAM translations can be reused without exposing unpriced direct loads.
     #[cfg(all(target_arch = "wasm32", feature = "cache-inline"))]
     xtensa_lx7::jit::CACHE_PROBES.store(false, std::sync::atomic::Ordering::Relaxed);
     m.bus.spi2_timing = true;
@@ -598,6 +599,35 @@ fn psram_stream_requires_one_full_line_from_the_same_core() {
         assert_eq!(b.take_timing_penalty(), cold);
         assert_eq!(b.read32(BASE + 128).unwrap(), 42);
         assert_eq!(b.take_timing_penalty(), 0);
+        super::esp32sim_delete(e);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn high_accuracy_keeps_psram_translations_private_and_charges_physical_lines() {
+    use xtensa_lx7::Bus;
+    use esp32s3::bus::{DBUS_LOW as BASE, MMU_SPIRAM, MMU_TABLE, PAGE};
+    let name = b"none";
+    // SAFETY: this test is the sole owner until deletion.
+    unsafe {
+        let e = super::esp32sim_new(name.as_ptr(), name.len(), 4, 2);
+        assert!(!e.is_null());
+        assert_eq!(esp32sim_set_s3_high_accuracy(e), 0);
+        let b = &mut (*e).m.s3_mut().unwrap().bus;
+        b.write32(MMU_TABLE, MMU_SPIRAM).unwrap();
+        b.write32(MMU_TABLE + 4, MMU_SPIRAM).unwrap();
+        b.write32(BASE, 123).unwrap();
+        assert_eq!(b.take_timing_penalty(), 120);
+        assert_eq!(b.read32(BASE + PAGE).unwrap(), 123);
+        assert_eq!(b.take_timing_penalty(), 0);
+        b.write32(MMU_TABLE, MMU_SPIRAM | 1).unwrap();
+        b.write32(BASE, 456).unwrap();
+        assert_eq!(b.take_timing_penalty(), 120);
+        assert_eq!(b.read32(BASE).unwrap(), 456);
+        assert_eq!(b.read32(BASE + PAGE).unwrap(), 123);
+        assert_eq!(b.take_timing_penalty(), 0);
+        assert!(b.fast_mem().is_none(), "generated loads must not bypass priced accesses");
         super::esp32sim_delete(e);
     }
 }

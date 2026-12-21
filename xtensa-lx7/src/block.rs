@@ -94,7 +94,7 @@ pub struct BlockCache {
     pub profile: crate::jit::profile::Profile,
     entries: Vec<Entry>,
     arena: Vec<BlockInsn>,
-    /// EX140: `exec::static_extras` of every arena instruction, filled when its block is built.
+    /// EX140 dependency waits, with CHECK_CONTROL for instructions with a separate price.
     extras: Vec<u8>,
     /// A block cut short by the caller's budget or a timer deadline resumes here rather than
     /// spawning a new block at the cut point: (entry index, arena index, pc at that index).
@@ -318,6 +318,10 @@ pub(crate) fn must_start_block(i: &Insn) -> bool {
         && matches!(i.imm as u32, sr::CCOUNT | sr::INTERRUPT | sr::INTCLEAR | sr::ICOUNT | 240..=242)
 }
 
+// Dependency waits use at most three cycles. Keep the high bit for opcodes
+// that need control pricing on retirement, without growing the decoded arena.
+const CHECK_CONTROL: u8 = 0x80;
+
 /// Decode a block starting at `pc0` and register it. Only the first fetch can fault: a later
 /// unmapped instruction simply ends the block and faults when it is reached as a block start.
 fn build<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Result<(u32, u32, u16), Trap> {
@@ -355,10 +359,15 @@ fn decode_block<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Option<(u32, u3
     }
     cpu.blocks.extras.truncate(start as usize);
     if cpu.price_control {
-        let extras = crate::exec::static_extras(cpu.blocks.arena[start as usize..].iter().map(|b| &b.insn));
-        cpu.blocks.extras.extend(extras);
+        let block = &cpu.blocks.arena[start as usize..];
+        let extras = crate::exec::static_extras(block.iter().map(|b| &b.insn));
+        cpu.blocks.extras.extend(extras.into_iter().zip(block).map(|(wait, b)| {
+            debug_assert!(wait < CHECK_CONTROL);
+            if crate::exec::control_price(b.insn.op, true) != 0 { wait | CHECK_CONTROL } else { wait }
+        }));
     } else {
-        cpu.blocks.extras.resize(cpu.blocks.arena.len(), 0);
+        // Preserve the dynamic check if pricing is enabled on a decoded block.
+        cpu.blocks.extras.resize(cpu.blocks.arena.len(), CHECK_CONTROL);
     }
     let last_byte = last.wrapping_add(cpu.blocks.arena[(start + n as u32 - 1) as usize].insn.len.max(1) as u32 - 1);
     let vidx0 = bus.code_page(pc0);
@@ -552,7 +561,7 @@ fn find_block<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<(u32, u32, u32), Tra
 pub(crate) fn step_extra<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn) -> u32 {
     let Ok((ei, k, end)) = find_block(cpu, bus) else { return 0; };
     cpu.blocks.resume = if k + 1 < end { (ei, k + 1, cpu.pc.wrapping_add(i.len as u32)) } else { (0, 0, 1) };
-    cpu.blocks.extras[k as usize] as u32
+    (cpu.blocks.extras[k as usize] & !CHECK_CONTROL) as u32
 }
 
 // Only WASM can continue into another block here. Keep the native return path direct.
@@ -762,9 +771,13 @@ fn run_decoded_once<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32, ei: u32, mu
         seq = cpu.pc == expected;
         done += 1; k += 1;
         if cpu.price_control && r.is_ok() {
-            let taken = crate::exec::control_taken(cpu, &e.insn);
-            cpu.timing_extra += crate::exec::control_price(e.insn.op, taken) + cpu.blocks.extras[k as usize - 1] as u32
-                + u32::from(taken && crate::exec::transfers(e.insn.op) && crate::exec::straddles(bus, cpu.pc));
+            let extra = cpu.blocks.extras[k as usize - 1];
+            cpu.timing_extra += (extra & !CHECK_CONTROL) as u32;
+            if extra & CHECK_CONTROL != 0 {
+                let taken = crate::exec::control_taken(cpu, &e.insn);
+                cpu.timing_extra += crate::exec::control_price(e.insn.op, taken)
+                    + u32::from(taken && crate::exec::straddles(bus, cpu.pc));
+            }
         }
         if let Err(t) = r { trap = Some(t); break; }
         if cpu.pc != expected || bus.block_break() { broke = true; break; }

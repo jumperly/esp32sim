@@ -93,6 +93,36 @@ impl CacheTiming {
 
     /// Override only demand-fill readiness; geometry, hit cost and writeback cost are unchanged.
     pub fn access_with_fill_cycles(&mut self, address: u32, width: u32, is_write: bool, fill_cycles: u32) -> CacheAccess {
+        // J51: a scalar access within one 32-byte line needs no 64-bit division
+        // or range walk. Keep the physical tag, per-access readiness and full counters.
+        if self.config.line_bytes == 32 && self.config.capacity_bytes == 32768 && self.config.ways == 8
+            && self.config.hit_cycles == 0 && width != 0 && width <= 32 - (address & 31)
+        {
+            let tag = address >> 5;
+            let set = tag as usize & 127;
+            let ways = &mut self.lines[set * 8..set * 8 + 8];
+            // Empty lines have tag u32::MAX. A 32-byte line tag has only 27 bits.
+            if let Some(line) = ways.iter_mut().find(|line| line.tag == tag) {
+                line.dirty |= u32::from(is_write);
+                self.stats.hits += 1;
+                return CacheAccess { hits: 1, ..Default::default() };
+            }
+            // All fills, including multi-line accesses, take the first empty slot
+            // until the set fills. No line can become invalid before reset.
+            let next = &mut self.next_way[set];
+            let victim = &mut ways[*next];
+            let dirty = u64::from(victim.dirty != 0);
+            *victim = Line { tag, dirty: u32::from(is_write), valid: 1 };
+            *next = (*next + 1) & 7;
+            let extra_cycles = u64::from(fill_cycles) + dirty * u64::from(self.config.writeback_cycles);
+            let result = CacheAccess { hits: 0, line_fills: 1, dirty_writebacks: dirty, extra_cycles };
+            self.stats.add(result);
+            return result;
+        }
+        self.access_generic(address, width, is_write, fill_cycles)
+    }
+
+    fn access_generic(&mut self, address: u32, width: u32, is_write: bool, fill_cycles: u32) -> CacheAccess {
         let mut result = CacheAccess::default();
         if width == 0 {
             return result;
@@ -133,6 +163,36 @@ impl CacheTiming {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn s3_word_path_matches_generic_replacement_and_prices() {
+        let config = CacheConfig { line_bytes: 32, writeback_cycles: 48, ..Default::default() };
+        let mut fast = CacheTiming::new(config);
+        let mut reference = fast.clone();
+        for round in 0..3 {
+            // Same-set conflicts, hits in every way, mixed widths, line crossings and aliases.
+            for step in 0..4096u32 {
+                let base = ((step / 32 % 13) << 12) | ((step / 512) << 5);
+                let address = match step % 32 {
+                    0..=7 => (step % 8) << 12,
+                    8 => u32::MAX,
+                    9 => 0x3000_0000 | base,
+                    _ => base + (step & 31),
+                };
+                let width = [4, 2, 1, 4, 0, 4, 32, 8, 3][step as usize % 9];
+                let write = (step + round) % 3 == 1;
+                let ready = if step & 1 == 0 { 84 } else { 120 };
+                assert_eq!(fast.access_with_fill_cycles(address, width, write, ready),
+                    reference.access_generic(address, width, write, ready), "round {round}, step {step}");
+                assert_eq!(fast.stats(), reference.stats());
+            }
+            assert_eq!(fast.next_way, reference.next_way);
+            for (a, b) in fast.lines.iter().zip(&reference.lines) {
+                assert_eq!((a.tag, a.valid, a.dirty), (b.tag, b.valid, b.dirty));
+            }
+            fast.reset();
+            reference.reset();
+        }
+    }
     #[test]
     fn sequential_words_amortize_fill() {
         let mut c = CacheTiming::new(CacheConfig::default());

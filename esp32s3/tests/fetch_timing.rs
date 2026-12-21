@@ -3,6 +3,26 @@ use esp_soc::{Soc, SocBus};
 use esp32s3::bus::{IBUS_LOW, MMU_TABLE, PAGE};
 
 #[test]
+fn repeated_fetches_preserve_shared_lru_and_cross_line_costs() {
+    let mut m = esp32s3::machine([1; 6]);
+    for core in &mut m.cores { core.icache_fill = 7; }
+    // Both CPUs use the same set. A warm hit must protect the oldest line from eviction.
+    for way in 0..8 {
+        let addr = IBUS_LOW + way * 2048;
+        m.cores[0].touch_fetch_lines(addr, addr + 2);
+    }
+    for _ in 0..10 { m.cores[1].touch_fetch_lines(IBUS_LOW, IBUS_LOW + 2); }
+    let ninth = IBUS_LOW + 8 * 2048;
+    m.cores[0].touch_fetch_lines(ninth, ninth + 2);
+    m.cores[1].touch_fetch_lines(IBUS_LOW + 30, IBUS_LOW + 32);
+    m.cores[1].touch_fetch_lines(IBUS_LOW + 31, IBUS_LOW + 33);
+    assert_eq!((m.cores[1].icache_misses, m.cores[1].timing_extra), (1, 7));
+    let evicted = IBUS_LOW + 2048;
+    m.cores[0].touch_fetch_lines(evicted, evicted + 2);
+    assert_eq!((m.cores[0].icache_misses, m.cores[0].timing_extra), (10, 70));
+}
+
+#[test]
 fn fetch_cache_cold_after_remap_and_chip_reset_keeps_core_reset() {
     const SPIN: [u8; 3] = [0x06, 0xff, 0xff]; // j .
     let mut m = esp32s3::machine([1, 2, 3, 4, 5, 6]);
