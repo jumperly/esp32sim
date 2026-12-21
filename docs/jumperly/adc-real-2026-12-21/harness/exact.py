@@ -1,5 +1,7 @@
 # ESP-IDF v5.5.5 adc_cali_curve_fitting.c:142-145, 181-216 evaluated without the uint64 wrap (Python ints),
 # S3 coefficients from esp32s3/curve_fitting_coefficients.c:26-52, digi/voltage from efuse/esp32s3/esp_efuse_rtc_calib.c:86-96.
+# This transcribes the ESP-IDF v5.5.5 ADC calibration (arithmetic, coefficients and reference points), copyright
+# 2015-2023 Espressif Systems (Shanghai) CO LTD, Apache-2.0: see esp-periph/LICENSE-ADC at the root of this repository.
 S3 = {1: ([(644403418269478,10**15,-1),(644334888647536,10**16,-1),(1297891447611,10**16,1),(70769718,10**15,-1),(13515,10**15,1)], 900),
       2: ([(12247719764336924,10**16,1),(755717904943462,10**16,-1),(1478791187119,10**16,1),(79672528,10**15,-1),(15038,10**15,1)], 915)}
 def i32(x):

@@ -1,7 +1,10 @@
 """Inverse codes from the compiled ESP-IDF v5.5.5 forward tables (out/*.txt).
 Rule: V rounded to whole mV; V < 0 -> 0; V above the top point (max of the curve) -> 4095; else the code
 whose calibrated mV is nearest to V, ties -> the smaller code. S3 atten 3: the curve is the firmware's
-own arithmetic without the uint64 wrap (exact.py), the firmware's wrapped value is reported beside it."""
+own arithmetic without the uint64 wrap (exact.py), the firmware's wrapped value is reported beside it.
+This transcribes the ESP-IDF v5.5.5 ADC calibration (the S3 curve fitting's arithmetic, coefficients and
+reference points), copyright 2015-2023 Espressif Systems (Shanghai) CO LTD, Apache-2.0: see
+esp-periph/LICENSE-ADC at the root of this repository."""
 import sys, pathlib, json
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 out = pathlib.Path(sys.argv[1])
