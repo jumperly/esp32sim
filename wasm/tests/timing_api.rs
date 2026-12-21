@@ -18,6 +18,25 @@ impl Drop for Emulator {
 }
 
 #[test]
+fn s3_high_accuracy_configures_the_scheduler_and_cache_on_one_instance_only() {
+    let board = Emulator::new("none");
+    let other = Emulator::new("none");
+    let c3 = Emulator::new("esp32c3");
+    // SAFETY: the three handles are live, distinct and exclusively borrowed.
+    unsafe {
+        assert_eq!(esp32sim_set_s3_high_accuracy(c3.0), 1);
+        assert_eq!(esp32sim_set_s3_high_accuracy(board.0), 0);
+        assert_eq!(esp32sim_set_quantum(board.0, 128), 1);
+        assert_eq!(esp32sim_set_approximate_cache_contention(board.0, 0), 0);
+        assert_eq!(esp32sim_set_quantum(other.0, 128), 0);
+        assert_eq!(esp32sim_set_approximate_cache_contention(other.0, 0), 1);
+        assert_eq!(esp32sim_set_approximate_timing(other.0), 0);
+        assert_eq!(esp32sim_set_s3_high_accuracy(other.0), 1);
+        assert_eq!(esp32sim_set_approximate_cache_contention(other.0, 0), 1);
+    }
+}
+
+#[test]
 fn prices_require_approximate_scheduler_not_just_a_cost_model() {
     for cost_model in [false, true] {
         let e = Emulator::new("atech14");

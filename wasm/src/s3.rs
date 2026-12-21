@@ -129,6 +129,29 @@ pub unsafe extern "C" fn esp32sim_set_spi2_timing(e: *mut Emu, enabled: u32) -> 
     0
 }
 
+/// Jumperly patch J49: board-local timing profile, selected before boot. The 32 KiB,
+/// 8-way, 32-byte data cache matches Arduino-ESP32 3.3.12 (IDF 5.5.5,
+/// esp32s3/qio_opi/include/sdkconfig.h). Cycle costs are estimates from H3.
+/// Keep the generic 64-byte cache ABI and the default scheduler unchanged.
+///
+/// # Safety
+/// `e` must be a live exclusively borrowed emulator.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_set_s3_high_accuracy(e: *mut Emu) -> u32 {
+    let e = unsafe { &mut *e };
+    if e.booted { return 1; }
+    let Some(m) = e.m.s3_mut() else { return 1 };
+    if m.set_approximate_jit_timing(2, 128).is_err() { return 1; }
+    m.bus.enable_approximate_cache(esp32s3::approximate_cache::CacheConfig {
+        capacity_bytes: 32768, ways: 8, line_bytes: 32, hit_cycles: 0, fill_cycles: 120, writeback_cycles: 96,
+    });
+    m.bus.set_approximate_cache_fast_internal(true);
+    #[cfg(all(target_arch = "wasm32", feature = "cache-inline"))]
+    xtensa_lx7::jit::CACHE_PROBES.store(false, std::sync::atomic::Ordering::Relaxed);
+    m.bus.spi2_timing = true;
+    0
+}
+
 /// Select the measured CO5300 TE waveform before boot. Returns 1 for other boards or after boot.
 ///
 /// # Safety
