@@ -253,6 +253,11 @@ fn spi2_dma_without_a_bound_channel_aborts_and_accepts_cpu_commands() {
         bus.write32(SPI2 + 0x30, 0).unwrap();
         bus.write32(SPI2 + 0x98, 0xa5).unwrap();
         bus.write32(SPI2, 1 << 24).unwrap();
+        if timing {
+            bus.tick(23); // one byte at the undivided 80 MHz source
+            assert_eq!(bus.periph.spi2.transfers, 0);
+            bus.tick(1);
+        }
         assert_eq!(bus.periph.spi2.transfers, 1);
         assert_eq!(&*events.lock().unwrap(), &["spi:2:[a5]:0"]);
     }
@@ -1982,4 +1987,112 @@ fn mmio_write_delivers_pending_time_and_leaves_the_post_write_budget() {
         bus.write32(reg, value).unwrap();
         assert_eq!(bus.periph.usb.int_raw & 2, raw, "write {reg:#x}={value}");
     }
+}
+
+// Jumperly patch J48. S3 SPI2, IDF 5.5.5 components/soc/esp32s3/register/soc/spi_reg.h: CMD.USR,
+// CLOCK.CLKCNT_N, USER.USR_MOSI/USR_MISO/DOUTDIN, MS_DLEN and DMA_INT_RAW.TRANS_DONE.
+#[test]
+fn timed_spi2_fifo_holds_usr_until_the_last_clock_and_only_then_yields_to_the_host() {
+    for (n, cycles) in [(7, 12288), (3, 6144), (1, 3072)] { // 512 bits at 10/20/40 MHz, 240 MHz CPU
+        let mut bus = SocBus::new(1024, 1024, [0; 6]);
+        bus.spi_host = true;
+        bus.spi2_timing = true;
+        bus.write32(SPI2 + 0x0c, n << 12).unwrap();
+        bus.write32(SPI2 + 0x10, (1 << 27) | (1 << 28) | 1).unwrap();
+        bus.write32(SPI2 + 0x1c, 511).unwrap();
+        bus.write32(SPI2 + 0x98, 0x4433_2211).unwrap();
+        bus.write32(SPI2, 1 << 24).unwrap();
+        assert!(!bus.slice_yield, "host must not service the transaction at submission");
+        bus.tick(37);
+        // Reprogramming the clock and a second USR while busy must not restart this transfer.
+        bus.write32(SPI2 + 0x0c, 1 << 31).unwrap();
+        bus.write32(SPI2, 1 << 24).unwrap();
+        bus.tick(cycles - 38);
+        assert_ne!(bus.read32(SPI2).unwrap() & (1 << 24), 0);
+        assert_eq!(bus.read32(SPI2 + 0x3c).unwrap() & (1 << 12), 0);
+        assert!(bus.periph.spi2.host_wait.is_none());
+        assert_eq!(bus.next_deadline(), 1);
+        bus.tick(1);
+        assert!(std::mem::take(&mut bus.slice_yield));
+        // The guest cannot see MISO or completion until the host supplies the reply.
+        assert_ne!(bus.read32(SPI2).unwrap() & (1 << 24), 0);
+        assert_eq!(bus.read32(SPI2 + 0x98).unwrap(), 0x4433_2211);
+        assert_eq!(bus.read32(SPI2 + 0x3c).unwrap() & (1 << 12), 0);
+        let t = bus.periph.spi2.host_wait.take().expect("SPI2 due");
+        assert_eq!((t.tx.len(), t.rx_len), (64, 64));
+        assert_eq!(&t.tx[..4], &[0x11, 0x22, 0x33, 0x44]);
+        bus.periph.spi2.finish_transfer(t, &[0x55, 0xaa]);
+        assert_eq!(bus.read32(SPI2).unwrap() & (1 << 24), 0);
+        assert_eq!(bus.read32(SPI2 + 0x98).unwrap() & 0xffff, 0xaa55);
+        assert_ne!(bus.read32(SPI2 + 0x3c).unwrap() & (1 << 12), 0);
+    }
+}
+
+#[test]
+fn timed_spi2_fifo_delays_command_and_interrupt_without_holding_spi3() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.spi2_timing = true;
+    bus.board = Box::new(ProbeBoard { events: events.clone() });
+    bus.write32(SPI2 + 0x34, 1 << 12).unwrap();
+    for host in [SPI2, SPI3] {
+        bus.write32(host + 0x0c, (1 << 18) | (1 << 12)).unwrap(); // 80 MHz / 2 / 2
+        bus.write32(host + 0x10, 1 << 31).unwrap();
+        bus.write32(host + 0x18, (7 << 28) | 0x2c).unwrap();
+        bus.write32(host, 1 << 24).unwrap();
+    }
+    bus.irq_dirty = false;
+    bus.tick(95);
+    bus.flush_ticks();
+    assert_eq!(&*events.lock().unwrap(), &["spi:3:[2c]:0"]);
+    assert!(!bus.periph.spi2.irq());
+    bus.tick(1);
+    assert!(bus.irq_dirty && bus.periph.spi2.irq());
+    assert_eq!(bus.read32(SPI2).unwrap() & (1 << 24), 0);
+    assert_eq!(&*events.lock().unwrap(), &["spi:3:[2c]:0", "spi:2:[2c]:0"]);
+}
+
+#[test]
+fn timed_spi2_fifo_full_rgb565_frame_obeys_the_clock_at_each_rate() {
+    for (n, cycles, total) in [(7, 12288, 58_982_400), (3, 6144, 29_491_200), (1, 3072, 14_745_600)] {
+        let mut bus = SocBus::new(1024, 1024, [0; 6]);
+        bus.spi2_timing = true;
+        bus.write32(SPI2 + 0x0c, n << 12).unwrap();
+        bus.write32(SPI2 + 0x10, 1 << 27).unwrap();
+        bus.write32(SPI2 + 0x1c, 511).unwrap();
+        for _ in 0..4800 { // 320 x 480 x 2 bytes in 64-byte chunks
+            bus.write32(SPI2, 1 << 24).unwrap();
+            bus.tick(cycles - 1);
+            assert_ne!(bus.read32(SPI2).unwrap() & (1 << 24), 0);
+            bus.tick(1);
+            assert_eq!(bus.read32(SPI2).unwrap() & (1 << 24), 0);
+        }
+        assert_eq!(bus.cycles, total);
+        assert_eq!(bus.periph.spi2.transfers, 4800);
+    }
+}
+
+#[test]
+fn timed_spi2_fifo_reboot_drops_the_old_deadline_and_payload() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.spi2_timing = true;
+    bus.board = Box::new(ProbeBoard { events: events.clone() });
+    let send = |bus: &mut SocBus, byte| {
+        bus.write32(SPI2 + 0x0c, 3 << 12).unwrap();
+        bus.write32(SPI2 + 0x10, 1 << 27).unwrap();
+        bus.write32(SPI2 + 0x1c, 7).unwrap();
+        bus.write32(SPI2 + 0x98, byte).unwrap();
+        bus.write32(SPI2, 1 << 24).unwrap();
+    };
+    send(&mut bus, 0x55);
+    bus.tick(50);
+    esp_soc::SocBus::reboot(&mut bus, [0; 6]);
+    assert_eq!(bus.read32(SPI2).unwrap() & (1 << 24), 0);
+    send(&mut bus, 0xa5);
+    bus.tick(95);
+    bus.flush_ticks();
+    assert!(events.lock().unwrap().is_empty());
+    bus.tick(1);
+    assert_eq!(&*events.lock().unwrap(), &["spi:2:[a5]:0"]);
 }

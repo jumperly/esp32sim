@@ -4,7 +4,7 @@ use crate::periph::{Peripherals, PERIPH_BASE, PERIPH_END};
 use crate::board::Board;
 mod dma;
 pub use dma::{DmaDescriptorFault, DmaDescriptorWord};
-use dma::Spi2DmaCompletion;
+use dma::Spi2Completion;
 #[cfg(test)]
 use dma::SPI2_DMA_DESCRIPTOR_STEP_BUDGET;
 use xtensa_lx7::bus::{Bus, Fault};
@@ -59,7 +59,7 @@ pub struct SocBus {
     pub spi2_dma_fault: Option<DmaDescriptorFault>,
     /// Experimental register-derived SPI2 wire timing; disabled for baseline runs.
     pub spi2_timing: bool,
-    spi2_scheduled: Option<(u64, Spi2DmaCompletion)>,
+    spi2_scheduled: Option<(u64, Spi2Completion)>,
     spi2_pins: Option<esp_soc::board::SpiPins>,
     /// SPI3's DMA descriptor fault and routes, as SPI2's above (no wire timing).
     pub spi3_dma_fault: Option<DmaDescriptorFault>,
@@ -556,10 +556,9 @@ impl SocBus {
         let spi = matches!(a >> 12, 0x60024 | 0x60025 | 0x6003f);
         let sources = |p: &Peripherals| (p.spi2.irq(), p.spi3.irq(), esp_periph::Device::irq_sources(&p.gdma));
         let before = if spi { sources(&self.periph) } else { (false, false, 0) };
-        if a == PERIPH_BASE + 0x24_000 && v & (1 << 24) != 0 {
-            self.spi2_dma_fault = None;
-            self.spi2_scheduled = None;
-        }
+        // Jumperly patch J48: a busy GpSpi ignores CMD.USR. Keep the original deadline.
+        let start_spi2 = a == PERIPH_BASE + 0x24_000 && v & (1 << 24) != 0
+            && !self.periph.spi2.has_pending_transfer() && self.periph.spi2.host_wait.is_none();
         if a == PERIPH_BASE + 0x25_000 && v & (1 << 24) != 0 {
             self.spi3_dma_fault = None;
         }
@@ -568,7 +567,7 @@ impl SocBus {
         // snapshotted for a chain that no longer exists, so hardware-model semantics
         // are abort without TRANS_DONE. OUT_LINK STOP only stops later fetches and
         // plain W1C interrupt clears or configuration writes never cancel.
-        if let Some((_, completion)) = &self.spi2_scheduled {
+        if let Some((_, Spi2Completion::Dma(completion))) = &self.spi2_scheduled {
             if a >= PERIPH_BASE + 0x3f_000 && a < PERIPH_BASE + 0x3f_000 + crate::periph::GDMA_CH_STRIDE * crate::periph::GDMA_CHANNELS as u32 {
                 let offset = a & 0xfff;
                 let (channel, register) = ((offset / crate::periph::GDMA_CH_STRIDE) as usize, offset % crate::periph::GDMA_CH_STRIDE);
@@ -586,13 +585,18 @@ impl SocBus {
         let old_gpio_enable = self.periph.gpio.enable;
         let ena_port = UART_FIFOS.iter().position(|&f| f + 0xc == a);
         let old_ena = ena_port.map_or(0, |i| self.periph.uart[i].int_ena);
-        if a == PERIPH_BASE + 0x24_000 && v & (1 << 24) != 0 && !self.periph.spi2.has_pending_transfer() {
+        if start_spi2 {
+            self.spi2_dma_fault = None;
             self.spi2_pins = self.board.uses_spi_pins().then(|| self.periph.spi2_pins());
         }
         if a == PERIPH_BASE + 0x25_000 && v & (1 << 24) != 0 && !self.periph.spi3.has_pending_transfer() {
             self.spi3_pins = self.board.uses_spi_pins().then(|| self.periph.spi3_pins());
         }
         self.periph.write32(a, v);
+        // Only a new CPU transfer starts here. DMA schedules after descriptor collection.
+        if start_spi2 && self.spi2_timing && self.periph.spi2.dma_tx_pending.is_none() {
+            self.schedule_spi2(Spi2Completion::Fifo);
+        }
         let twai_sync = self.periph.twai.take_sync_request();
         // Only an SDMMC register write starts a command, only a USB-OTG one can make the cable's work due.
         if matches!(a >> 12, 0x60028 | 0x60080) && (self.periph.sdmmc.pending() || self.periph.usb_otg.pending()) { self.run_dma_hosts(); }
@@ -614,8 +618,7 @@ impl SocBus {
         if twai_sync { self.note_pin_write(); self.slice_yield = true; }
         if self.pwm_tap.is_some() && pwm_commit(a, v) { self.note_pwm(); }   // Jumperly patch J4
         if self.periph.i2c.iter().any(|c| c.deferred) { self.slice_yield = true; }   // Jumperly patch J6
-        self.complete_spi2_dma();
-        self.deliver_spi2_transfer();
+        self.service_spi2();
         self.complete_spi3_dma();
         self.deliver_spi3_transfer();
         // Resolved output changes can raise edge or level input interrupts.
@@ -1038,8 +1041,7 @@ impl SocBus {
             }
         }
         if self.board_edges { self.irq_dirty |= esp_soc::gpio::drain_board_inputs(&mut *self.board, &mut self.periph.gpio, &mut self.gpio_events, self.cycles); }
-        self.complete_spi2_dma();
-        self.deliver_spi2_transfer();
+        self.service_spi2();
         self.complete_spi3_dma();
         self.deliver_spi3_transfer();
         self.dma_i2s_step(cycles as u64);

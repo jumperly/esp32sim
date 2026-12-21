@@ -13,6 +13,9 @@ pub(super) enum M2mFault { Source, Destination }
 pub use esp_periph::gdma::{DmaDescriptorFault, DmaDescriptorWord};
 use esp_periph::gdma::DescriptorWalk;
 
+/// Jumperly patch J48: FIFO stays in GpSpi.pending (USR set); only GDMA needs a descriptor snapshot.
+pub(super) enum Spi2Completion { Fifo, Dma(Spi2DmaCompletion) }
+
 /// One GP-SPI data phase collected from GDMA (SPI2 or SPI3).
 pub(super) struct Spi2DmaCompletion {
     /// The GP-SPI host, 2 or 3.
@@ -92,14 +95,24 @@ impl SocBus {
         self.irq_dirty = true;
     }
 
-    pub(super) fn complete_spi2_dma(&mut self) {
+    /// Latch the divider and enabled phases at submission. Normal S3 80 MHz SPI source,
+    /// IDF v5.5.5 components/soc/esp32s3/register/soc/spi_reg.h (SPI_CLOCK_REG).
+    pub(super) fn schedule_spi2(&mut self, completion: Spi2Completion) {
+        let cycles = self.periph.spi2.wire_source_cycles() * (crate::periph::CPU_HZ / 80_000_000);
+        self.spi2_scheduled = Some((self.cycles.saturating_add(cycles), completion));
+    }
+
+    pub(super) fn service_spi2(&mut self) {
         if let Some((deadline, _)) = &self.spi2_scheduled {
             if self.cycles < *deadline { return; }
-            let (_, completion) = self.spi2_scheduled.take().unwrap();
-            self.commit_spi2_dma(completion);
-            return;
+            match self.spi2_scheduled.take().unwrap().1 {
+                Spi2Completion::Dma(completion) => self.commit_spi2_dma(completion),
+                Spi2Completion::Fifo => self.irq_dirty = true, // TRANS_DONE can now rise outside a register write
+            }
+        } else if self.periph.spi2.dma_tx_pending.is_some() {
+            self.complete_gpspi_dma(2);
         }
-        if self.periph.spi2.dma_tx_pending.is_some() { self.complete_gpspi_dma(2); }
+        self.deliver_spi2_transfer();
     }
 
     /// SPI3's DMA data phase, through the GDMA OUT channel of trigger 1
@@ -126,10 +139,8 @@ impl SocBus {
         match self.spi2_dma_completion(host) {
             Ok(Some(completion)) => {
                 if host == 2 && self.spi2_timing {
-                    // Rough wire-time floor, assuming the normal 80 MHz SPI source.
                     // Payload is snapshotted at submission; no progressive SRAM reads yet.
-                    let cycles = self.periph.spi2.wire_source_cycles() * (crate::periph::CPU_HZ / 80_000_000);
-                    self.spi2_scheduled = Some((self.cycles.saturating_add(cycles), completion));
+                    self.schedule_spi2(Spi2Completion::Dma(completion));
                     // Collection reads descriptor words through the bus, and one may be another
                     // device's register (mmio-s1 compares only SPI2/GDMA sources; review blocker).
                     self.irq_dirty = true;
@@ -180,7 +191,7 @@ impl SocBus {
     // EX255: every device flush and register write services both GP-SPI hosts, almost always
     // with nothing queued. Test that inline; the out-of-line body keeps its own checks.
     #[inline(always)]
-    pub(super) fn deliver_spi2_transfer(&mut self) { if self.periph.spi2.has_pending_transfer() { self.deliver_gpspi_transfer(2); } }
+    pub(super) fn deliver_spi2_transfer(&mut self) { if self.periph.spi2.has_pending_transfer() && self.spi2_scheduled.is_none() { self.deliver_gpspi_transfer(2); } }
     /// The same for SPI3 (the board's `host` 3).
     #[inline(always)]
     pub(super) fn deliver_spi3_transfer(&mut self) { if self.periph.spi3.has_pending_transfer() { self.deliver_gpspi_transfer(3); } }
