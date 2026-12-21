@@ -44,7 +44,7 @@ impl JumperlyChip for esp32c6::Machine {
         self.bus.pin_watch = Some(PinWatch::new(&self.bus.periph, C6_ALL_PINS));
         self.bus.rmt_tap = Some(Vec::new());
         self.bus.pwm_tap = Some(Default::default());
-        // Jumperly patch J49: the SAR ADC reads like a typical chip, as without Jumperly mode.
+        // Jumperly patch J50: the SAR ADC reads like a typical chip, as without Jumperly mode.
         self.bus.periph.adc.chip_temp.on = true;   // J30: 25 °C until the host sets another
         self.bus.notes = Some(Default::default());
         // Jumperly patch J38: the RF PLL's calibrations end at once, so a radio start logs no

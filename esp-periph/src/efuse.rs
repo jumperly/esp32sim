@@ -42,7 +42,7 @@ mod tests {
         assert_eq!((e.read(0x50) >> 18) & 7, 0, "WAFER_VERSION_MINOR_LO: rev v0.0 as before");
     }
 
-    /// Jumperly patch J49: BLK2 (EFUSE_RD_SYS_PART1_DATA0..7, 0x5c..0x78) is a production S3's or
+    /// Jumperly patch J50: BLK2 (EFUSE_RD_SYS_PART1_DATA0..7, 0x5c..0x78) is a production S3's or
     /// C3's with zero calibration differences: BLK_VERSION_MAJOR (BLK2 bits 128..129, DATA4 [1:0]) = 1,
     /// "ADC calib V1" (ESP-IDF v5.5.5 efuse/esp32s3/esp_efuse_table.csv:219, esp32c3/...:179), which
     /// `esp_efuse_rtc_calib_get_ver` turns into calibration version 1 (efuse/esp32s3/

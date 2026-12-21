@@ -1,7 +1,7 @@
 //! The SAR ADC voltage transfer of the classic ESP32, the S3, the C3 and the C6, and the C3/C6 APB
 //! SAR one-shot controller.
 //!
-//! Jumperly patch J49: a pad voltage converts to the code a typical production chip gives: the code
+//! Jumperly patch J50: a pad voltage converts to the code a typical production chip gives: the code
 //! that the firmware's own calibration (ESP-IDF v5.5.5, what Arduino-ESP32 3.3.x builds on) turns
 //! back into that voltage, with the eFuse calibration values the emulated chips carry, a production
 //! chip's with zero differences: the classic's line fitting with its 12 dB lookup table at a burned
@@ -27,7 +27,7 @@ pub fn sens_oneshot(prev: u32, value: u32, convert: impl FnOnce() -> u32) -> u32
     out
 }
 
-/// The calibration a unit's codes follow (Jumperly patch J49: the classic's units too).
+/// The calibration a unit's codes follow (Jumperly patch J50: the classic's units too).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Calibration {
     S3Adc1,
@@ -85,7 +85,7 @@ const ESP32_LUT: [[[u32; 20]; 2]; 2] = [
 /// (`read_efuse_vref`, adc_cali_line_fitting.c:291-315; `esp32::periph::ClassicEfuse`).
 const ESP32_VREF_MV: u32 = 1100;
 
-/// Jumperly patch J49: what ESP-IDF v5.5.5 calibrates a 12-bit `raw` code at attenuation `atten`
+/// Jumperly patch J50: what ESP-IDF v5.5.5 calibrates a 12-bit `raw` code at attenuation `atten`
 /// into, in mV, with the eFuse values of the emulated chip (`adc_cali_raw_to_voltage`; narrower
 /// widths shift their code up to 12 bits first, adc_cali_line_fitting.c:248-252).
 ///
@@ -146,7 +146,7 @@ fn line_fitting(raw: u32, atten: usize, unit: usize) -> i32 {
     ((linear * 64 + lut * x - linear * x + 32) / 64) as i32
 }
 
-/// Jumperly patch J49: the code for `volts` on the pad at `atten`: of the codes 0..4095, the one
+/// Jumperly patch J50: the code for `volts` on the pad at `atten`: of the codes 0..4095, the one
 /// whose calibrated reading (`millivolts`) is nearest to the voltage rounded to whole millivolts,
 /// the lower one on a tie; 0 at or below 0 V (and for NaN), 4095 above the top of the curve. The
 /// calibration's integer rounding makes its readings dip by 1-2 mV here and there; they are taken
@@ -239,7 +239,7 @@ impl Device for SarAdc {
     }
 }
 
-/// Jumperly patch J49: the C3 / C6 APB SAR one-shot reads the code of a typical chip (the table in
+/// Jumperly patch J50: the C3 / C6 APB SAR one-shot reads the code of a typical chip (the table in
 /// `calibration_tests`) at the attenuation the register selects, on ADC1 and on the C3's ADC2.
 #[cfg(test)]
 mod one_shot_tests {
@@ -331,7 +331,7 @@ mod calibration_tests {
     use Calibration::*;
     const ALL: [Calibration; 6] = [Esp32Adc1, Esp32Adc2, S3Adc1, S3Adc2, C3, C6];
 
-    // Jumperly patch J49: the expected numbers come from ESP-IDF v5.5.5 itself, not from this file.
+    // Jumperly patch J50: the expected numbers come from ESP-IDF v5.5.5 itself, not from this file.
     // Its calibration sources - components/esp_adc/adc_cali_curve_fitting.c,
     // esp_adc/esp32/adc_cali_line_fitting.c, esp_adc/<chip>/curve_fitting_coefficients.c and
     // efuse/<chip>/esp_efuse_rtc_calib.c - were compiled unchanged with the host gcc 13.3 of the

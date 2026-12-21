@@ -277,14 +277,14 @@ fn servo_uses_mcpwm_at_50_hz_with_the_pulse_as_duty() {
     assert!((160..=171).contains(&signal), "GPIO18 routed to signal {signal}");
 }
 
-/// Jumperly patch J49: the code a chip reads for `mv` at the core's 12 dB outside Jumperly mode:
+/// Jumperly patch J50: the code a chip reads for `mv` at the core's 12 dB outside Jumperly mode:
 /// the same `voltage_code` the SENS (S3), APB SAR (C3, C6) and classic SENS models call, which
 /// `cli/tests/adc.rs` and the chips' own tests drive without Jumperly mode.
 fn chip_code(mv: u32, calibration: esp_periph::sar_adc::Calibration) -> u32 {
     esp_periph::sar_adc::voltage_code(mv as f32 / 1000.0, 3, calibration)
 }
 
-/// Jumperly patch J49 (was J5's straight line): Jumperly mode reads the code of a typical S3 at
+/// Jumperly patch J50 (was J5's straight line): Jumperly mode reads the code of a typical S3 at
 /// 12 dB, the one the chip reads without it: 1.55 V is 1670 on ADC1 (ESP-IDF 5.5.5's curve fitting
 /// at zero eFuse differences, `esp_periph::sar_adc::calibration_tests`), 3.3 V is above ADC2's curve
 /// (it tops at 3188 mV) and reads 4095.
@@ -1597,7 +1597,7 @@ fn esp32_serial2_on_pins_16_17_and_the_uart_pads() {
     assert_eq!(uart_pins(&e, 3), (255, 255));
 }
 
-/// Jumperly patch J49 (was J28's straight line): the classic reads like a chip with a 1100 mV eFuse
+/// Jumperly patch J50 (was J28's straight line): the classic reads like a chip with a 1100 mV eFuse
 /// Vref in Jumperly mode and without it: ESP-IDF 5.5.5's line fitting puts 1.55 V at 1748 on ADC1,
 /// and its 12 dB lookup table 3.1 V at 4042 on ADC2 (4095 comes from 3123 mV on).
 #[test]
@@ -2776,7 +2776,7 @@ fn c6_uart_pins_and_baud() {
 }
 
 /// The C6's ADC1 CH0..6 are GPIO0..6 (ESP-IDF 5.5 soc/esp32c6/include/soc/adc_channel.h:10-28).
-/// Jumperly patch J49 (was J5's straight line): at the core's 12 dB each reads the code of a typical
+/// Jumperly patch J50 (was J5's straight line): at the core's 12 dB each reads the code of a typical
 /// C6, the one it reads outside Jumperly mode: ESP-IDF 5.5.5's curve fitting of calibration version 2
 /// (block revision v0.3) at zero eFuse differences, whose 12 dB curve reaches 4015 mV, so 3.3 V
 /// reads 3362, not full scale.
@@ -2831,7 +2831,7 @@ fn c6_pwm_tap() {
 }
 
 /// A host reset keeps what the host set: Jumperly mode (raw console bytes), the pin watch mask,
-/// the circuit's inputs, the ADC's pad voltages (J49: read with the same codes) and the PWM tap;
+/// the circuit's inputs, the ADC's pad voltages (J50: read with the same codes) and the PWM tap;
 /// the log has the reset.
 #[test]
 fn c6_reset_keeps_host_state() {
@@ -2857,7 +2857,7 @@ fn c6_reset_keeps_host_state() {
     let released = r.ev.iter().position(|x| x.2 & ENABLE == 0).expect("GPIO2 released by the reset");
     assert!(r.ev[released..].iter().any(|x| driven(x.2)), "GPIO2 not driven again: {:?}", r.ev);
 
-    // the ADC (J49): 1550 mV reads the typical C6's 1576 before and after
+    // the ADC (J50): 1550 mV reads the typical C6's 1576 before and after
     let mut e = Emu::boot_c6("c6-adc");
     assert_eq!(unsafe { esp32sim_adc_set(e.0, 2, 1550) }, 0);
     let mut text = e.run_c6_until("Ready", 1_500_000).usb;

@@ -1727,7 +1727,7 @@ fn the_pwm_tap_follows_a_hardware_fade_to_its_end() {
 }
 
 /// The pad voltages and the bus bridges survive a chip reset; the ADC reads the same code after it
-/// (Jumperly patch J49: the transfer is the chip's own, with nothing to carry across the reset).
+/// (Jumperly patch J50: the transfer is the chip's own, with nothing to carry across the reset).
 #[test]
 fn reboot_keeps_the_pad_voltages_and_the_bus_bridges() {
     let mut bus = SocBus::new(1024, 1024, [0; 6]);

@@ -15,7 +15,7 @@ impl JumperlyChip for esp32c3::Machine {
     fn cpu_hz(&self) -> u64 { esp32c3::periph::CPU_HZ }
     fn booted_console(&mut self) -> &mut esp_soc::Console { &mut self.console }
 
-    /// J9: the S3's Jumperly mode. Jumperly patch J49: the SAR ADC reads like a typical chip, as without it.
+    /// J9: the S3's Jumperly mode. Jumperly patch J50: the SAR ADC reads like a typical chip, as without it.
     fn jumperly_mode(&mut self) {
         self.web = None;
         self.console.raw = Some(Default::default());

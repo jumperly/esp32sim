@@ -1326,7 +1326,7 @@ mod tests {
         assert_eq!(p.read32(0x3ff6_6000), 0x1234, "the rest of SYSCON stays register RAM");
     }
 
-    /// Jumperly patch J49: the eFuse of a production chip with a 1100 mV reference and no Two Point
+    /// Jumperly patch J50: the eFuse of a production chip with a 1100 mV reference and no Two Point
     /// values. EFUSE_RD_ADC_VREF (BLK0_RDATA4 [12:8], ESP-IDF v5.5.5 soc/esp32/register/soc/
     /// efuse_reg.h:169-183) is sign-magnitude in 7 mV steps around 1100 mV, and 0 means "not burned"
     /// (esp_adc/esp32/adc_cali_line_fitting.c:52-54, 272-276, 291-315), so 0x10 (-0) is 1100 mV
