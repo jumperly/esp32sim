@@ -1,11 +1,12 @@
 //! Every `PROVIDE` of `tools/sdk/ld/eagle.rom.addr.v6.ld` in the Arduino ESP8266 core 3.1.2
-//! (the ESP8266 mask ROM's symbols; the commented-out ones left out), sorted by address.
+//! (the ESP8266 mask ROM's symbols; the commented-out ones left out, but for `ets_intr_lock` and
+//! `ets_intr_unlock`, which other SDK users call), sorted by address.
 //! Generated from that file by `esp8266/tools/gen_rom_table.py`; do not edit by hand. To
 //! regenerate: `python esp8266/tools/gen_rom_table.py <core>/tools/sdk/ld/eagle.rom.addr.v6.ld
 //! esp8266/src/rom/table.rs`.
 use super::RomEntry;
 
-/// 348 symbols: ROM code at 0x4000_0000..0x4001_0000 and the ROM's data in DRAM.
+/// 350 symbols: ROM code at 0x4000_0000..0x4001_0000 and the ROM's data in DRAM.
 pub const ENTRIES: &[RomEntry] = &[
     RomEntry { addr: 0x3fffc000, name: "_xtos_exc_handler_table" },
     RomEntry { addr: 0x3fffc100, name: "_xtos_c_handler_table" },
@@ -41,6 +42,8 @@ pub const ENTRIES: &[RomEntry] = &[
     RomEntry { addr: 0x40000dd0, name: "ets_task" },
     RomEntry { addr: 0x40000e04, name: "ets_run" },
     RomEntry { addr: 0x40000e24, name: "ets_post_rom" },
+    RomEntry { addr: 0x40000f74, name: "ets_intr_lock" },
+    RomEntry { addr: 0x40000f80, name: "ets_intr_unlock" },
     RomEntry { addr: 0x40000f88, name: "ets_isr_attach" },
     RomEntry { addr: 0x40000f98, name: "ets_isr_mask" },
     RomEntry { addr: 0x40000fa8, name: "ets_isr_unmask" },

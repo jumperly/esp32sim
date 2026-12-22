@@ -335,7 +335,11 @@ impl ClassicGpio {
         oe.then_some(level)
     }
     fn pad_level(&self, pin: usize) -> bool {
+        // GPIO_PINn_PAD_DRIVER (bit 2, IDF v5.5.4 components/soc/esp32/register/soc/gpio_reg.h):
+        // an open-drain pad pulls low only. Released, it reads the line another device may hold.
+        let open_drain = self.gpio.pin[pin] & (1 << 2) != 0;
         self.driven(pin)
+            .filter(|&level| !(level && open_drain))
             .unwrap_or(self.gpio.input & (1 << pin) != 0)
     }
     fn driven_levels(&self) -> [Option<bool>; 40] {
@@ -1686,6 +1690,28 @@ mod tests {
         assert_eq!(p.gpio.signal_input(64), Some(true));
     }
 
+    #[test]
+    fn classic_open_drain_pad_released_high_reads_the_line_not_the_latch() {
+        const GPIO: u32 = 0x3ff4_4000;
+        let mut p = Peripherals::new([0; 6]);
+        let read = |p: &mut Peripherals| p.read32(GPIO + 0x3c) >> 4 & 1;
+        p.write32(0x3ff4_9048, (2 << 12) | (1 << 9)); // GPIO function, FUN_IE
+        p.write32(GPIO + 0x88 + 4 * 4, 1 << 2); // GPIO_PIN4: PAD_DRIVER
+        p.write32(GPIO + 0x24, 1 << 4); // ENABLE_W1TS
+        p.write32(GPIO + 0x08, 1 << 4); // OUT_W1TS: released
+        assert_eq!(read(&mut p), 1, "no external driver");
+        p.gpio.set_input(4, false);
+        assert_eq!(read(&mut p), 0, "another device holds the line low");
+        p.gpio.set_input(4, true);
+        assert_eq!(read(&mut p), 1);
+        p.write32(GPIO + 0x0c, 1 << 4); // OUT_W1TC: the pad pulls low itself
+        assert_eq!(read(&mut p), 0);
+        // Push-pull: the pad's own strong level, as before.
+        p.write32(GPIO + 0x08, 1 << 4);
+        p.gpio.set_input(4, false);
+        p.write32(GPIO + 0x88 + 4 * 4, 0);
+        assert_eq!(read(&mut p), 1);
+    }
     #[test]
     fn classic_gpio_falling_and_level_interrupt_status_clear_correctly() {
         let mut p = Peripherals::new([0; 6]);

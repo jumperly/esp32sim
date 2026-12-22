@@ -371,7 +371,7 @@ const IMPLEMENTED: &[(&str, Handler)] = &[
     ("_xtos_c_wrapper_handler", xtos::c_wrapper_handler), ("_xtos_set_exception_handler", xtos::set_exception_handler),
     ("_xtos_p_none", xtos::p_none), ("ets_isr_attach", xtos::ets_isr_attach), ("ets_isr_mask", xtos::ets_isr_mask),
     ("ets_isr_unmask", xtos::ets_isr_unmask), ("_xtos_ints_on", xtos::xtos_ints_on), ("_xtos_ints_off", xtos::xtos_ints_off),
-    ("_xtos_set_intlevel", xtos::xtos_set_intlevel),
+    ("_xtos_set_intlevel", xtos::xtos_set_intlevel), ("ets_intr_lock", xtos::ets_intr_lock), ("ets_intr_unlock", xtos::ets_intr_unlock),
     // scheduler
     ("ets_task", sched::ets_task), ("ets_post_rom", sched::ets_post), ("ets_run", sched::ets_run), ("ets_set_idle_cb", sched::ets_set_idle_cb),
     // PHY
@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn the_table_is_the_linker_scripts_and_every_model_names_one_of_its_entries() {
-        assert_eq!(ENTRIES.len(), 348);
+        assert_eq!(ENTRIES.len(), 350);
         assert!(ENTRIES.windows(2).all(|w| w[0].addr <= w[1].addr));
         assert_eq!(name_at(0x4000_0080), Some("_ResetVector"));
         assert_eq!(name_at(0x4000_4b1c), Some("SPIRead"));

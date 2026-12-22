@@ -204,6 +204,27 @@ pub fn xtos_set_intlevel(core: &mut Lx106, bus: &mut SocBus) {
     ret(core, bus, old);
 }
 
+/// Where `ets_intr_lock` keeps the PS it found (ROM data, the literal at 0x4000_0f70).
+const INTR_LOCK_PS: u32 = 0x3fff_dcc0;
+
+/// `ets_intr_lock()` (0x4000_0f74): `rsil a2, 3`, the old PS stored at `INTR_LOCK_PS`, `ret`, by
+/// the ROM listing of github.com/trebisky/esp8266 (reverse/bootrom/boot.txt). The Arduino core
+/// replaces it (esp8266/Arduino #6484); MicroPython's port calls the ROM's.
+pub fn ets_intr_lock(core: &mut Lx106, bus: &mut SocBus) {
+    let old = sreg(core, sr::PS);
+    core.write_sr(sr::PS, (old & !ps::INTLEVEL_MASK) | 3);
+    wr(bus, INTR_LOCK_PS, old);
+    ret(core, bus, old);
+}
+
+/// `ets_intr_unlock()` (0x4000_0f80): `rsil a2, 0`, `ret`. It does not restore the saved level, so
+/// locks do not nest, as on the chip.
+pub fn ets_intr_unlock(core: &mut Lx106, bus: &mut SocBus) {
+    let old = sreg(core, sr::PS);
+    core.write_sr(sr::PS, old & !ps::INTLEVEL_MASK);
+    ret(core, bus, old);
+}
+
 // ------------------------------------------------------------------ exceptions
 
 /// `_xtos_set_exception_handler(cause, fn)`: as the Arduino core's own copy of it
