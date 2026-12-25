@@ -134,9 +134,9 @@ impl SocBus {
         }
     }
     /// Jumperly patch J28: the GP-SPI transfer waiting for the host: (controller 2 = HSPI / SPI2,
-    /// 3 = VSPI / SPI3, MOSI bytes, MISO bytes wanted).
-    pub fn pending_spi_host(&self) -> Option<(u8, Vec<u8>, usize)> {
-        self.spi_wait.as_ref().map(|w| (w.index as u8 + 2, w.transfer.tx.clone(), w.transfer.rx_len))
+    /// 3 = VSPI / SPI3) and, Jumperly patch J56, the bytes on its wire.
+    pub fn pending_spi_host(&self) -> Option<(u8, esp_periph::SpiWire)> {
+        self.spi_wait.as_ref().map(|w| (w.index as u8 + 2, w.transfer.phases.wire(&w.transfer.tx, w.transfer.rx_len)))
     }
     /// Jumperly patch J28: finish the waiting transfer with the host's MISO bytes (missing ones read
     /// 0xFF), then start what the other controller queued meanwhile. False when nothing waits.
@@ -145,10 +145,19 @@ impl SocBus {
         let mut rx = rx.to_vec();
         rx.resize(wait.transfer.rx_len, 0xff);
         self.finish_gp_spi(wait, &rx);
+        self.note_select();   // Jumperly patch J56
         self.run_gp_spi();
         self.flush_gpio();
         self.irq_dirty = true;
         true
+    }
+    /// Jumperly patch J56: the (CLK, MOSI, MISO) pads of GP-SPI `host` 2 (HSPI) or 3 (VSPI), through
+    /// the matrix or on its IO_MUX pads; the lowest pad when an output fans out.
+    pub fn spi_pads(&self, host: u8) -> [Option<u8>; 3] {
+        if !(2..=3).contains(&host) { return [None; 3]; }
+        let (clk, mosi, miso, _) = crate::spi::signals(usize::from(host));
+        let gpio = &self.periph.gpio;
+        [gpio.routed_output(clk), gpio.routed_output(mosi), gpio.input_pin(miso)]
     }
     /// Jumperly patch J28: drop a transfer the host still has (the chip reset its controller).
     pub(crate) fn drop_spi_wait(&mut self) { self.spi_wait = None; }
@@ -186,6 +195,12 @@ impl SocBus {
     pub(crate) fn note_pin_write(&mut self) {
         if let Some(w) = &mut self.pin_watch {
             if w.check(&self.periph, self.cycles) { self.slice_yield = true; }
+        }
+    }
+    /// Jumperly patch J56: a transfer of the host started or ended: its chip select may have moved.
+    fn note_select(&mut self) {
+        if let Some(w) = &mut self.pin_watch {
+            if w.check_selects(&self.periph, self.cycles) { self.slice_yield = true; }
         }
     }
     fn load<const N: usize>(&mut self, a: u32) -> Result<[u8; N], Fault> {
@@ -406,6 +421,7 @@ impl SocBus {
         }
         if dac_before.is_some_and(|before| before != self.periph.adc.dac_outputs()) { self.slice_yield = true; }
         if matches!(a >> 12, 0x3ff44 | 0x3ff49) || (0x3ff4_8400..0x3ff4_8500).contains(&a) { self.note_pin_write(); }   // Jumperly patch J28: GPIO, IO_MUX, RTC_IO
+        if matches!(a, 0x3ff6_4034 | 0x3ff6_5034) { self.note_select(); }       // Jumperly patch J56: HSPI, VSPI PIN
         if self.pwm_tap.is_some() && pwm_commit(a, v) { self.note_pwm(); }      // Jumperly patch J28
         if self.periph.i2c.iter().any(|c| c.deferred) { self.slice_yield = true; }   // Jumperly patch J28
         if self.pins_active {
@@ -651,6 +667,7 @@ impl SocBus {
                 // Jumperly patch J28: the host answers between slices (`finish_spi_host`).
                 self.periph.spi[index].host_busy = true;
                 self.spi_wait = Some(wait);
+                self.note_select();   // Jumperly patch J56
                 self.slice_yield = true;
                 return;
             }
@@ -1441,13 +1458,18 @@ mod tests {
 
     const VSPI: u32 = 0x3ff6_5000;
 
-    /// One CPU-buffer transfer: MOSI `byte` from W0, one MISO byte back into W0.
+    /// One CPU-buffer transfer: MOSI `byte` from W0, one MISO byte back into W0, at the same time.
     fn start_cpu_transfer(b: &mut SocBus, base: u32, byte: u32) {
         b.write32(base + 0x80, byte).unwrap();                               // W0
-        b.write32(base + 0x1c, (1 << 28) | (1 << 27)).unwrap();              // USER: MISO, MOSI
+        b.write32(base + 0x1c, (1 << 28) | (1 << 27) | 1).unwrap();          // USER: MISO, MOSI, DOUTDIN
         b.write32(base + 0x28, 7).unwrap();                                  // MOSI_DLEN: 8 bits
         b.write32(base + 0x2c, 7).unwrap();                                  // MISO_DLEN: 8 bits
         b.write32(base, 1 << 18).unwrap();                                   // CMD.USR
+    }
+
+    /// Jumperly patch J56: a full-duplex transfer of `mosi` alone, waiting for the host.
+    fn waits(host: u8, mosi: &[u8]) -> Option<(u8, esp_periph::SpiWire)> {
+        Some((host, esp_periph::SpiWire { mosi: mosi.to_vec(), miso: 0..mosi.len() }))
     }
 
     /// Jumperly patch J28: with the SPI bridge on, a transfer waits for the host (USR stays set,
@@ -1458,7 +1480,7 @@ mod tests {
         let mut b = SocBus::new(4 << 20, [0; 6]);
         b.spi_host = true;
         start_cpu_transfer(&mut b, VSPI, 0x5a);
-        assert_eq!(b.pending_spi_host(), Some((3, vec![0x5a], 1)), "VSPI is host 3");
+        assert_eq!(b.pending_spi_host(), waits(3, &[0x5a]), "VSPI is host 3");
         assert!(b.take_slice_yield());
         assert_ne!(b.read32(VSPI).unwrap() & (1 << 18), 0, "USR stays set while the host has it");
         b.write32(VSPI, 1 << 18).unwrap();                                   // USR again: still the one transfer
@@ -1478,10 +1500,10 @@ mod tests {
         b.spi_host = true;
         start_cpu_transfer(&mut b, VSPI, 0x33);
         start_cpu_transfer(&mut b, SPI2, 0x22);
-        assert_eq!(b.pending_spi_host(), Some((3, vec![0x33], 1)));
+        assert_eq!(b.pending_spi_host(), waits(3, &[0x33]));
         assert_ne!(b.read32(SPI2).unwrap() & (1 << 18), 0, "HSPI's transfer is queued");
         assert!(b.finish_spi_host(&[0x03]));
-        assert_eq!(b.pending_spi_host(), Some((2, vec![0x22], 1)), "HSPI is host 2");
+        assert_eq!(b.pending_spi_host(), waits(2, &[0x22]), "HSPI is host 2");
         assert!(b.finish_spi_host(&[]));
         assert_eq!(b.read32(SPI2 + 0x80).unwrap() & 0xff, 0xff, "missing MISO bytes read 0xFF");
         assert_eq!((b.periph.spi[0].transfers, b.periph.spi[1].transfers), (1, 1));
@@ -1502,11 +1524,11 @@ mod tests {
         b.write32(tx_buf, 0x0033_2211).unwrap();
         b.write32(SPI2 + 0x104, (1 << 29) | (tx_desc & 0xfffff)).unwrap();
         b.write32(SPI2 + 0x108, (1 << 29) | (rx_desc & 0xfffff)).unwrap();
-        b.write32(SPI2 + 0x1c, (1 << 28) | (1 << 27)).unwrap();
+        b.write32(SPI2 + 0x1c, (1 << 28) | (1 << 27) | 1).unwrap();
         b.write32(SPI2 + 0x28, 23).unwrap();
         b.write32(SPI2 + 0x2c, 23).unwrap();
         b.write32(SPI2, 1 << 18).unwrap();
-        assert_eq!(b.pending_spi_host(), Some((2, vec![0x11, 0x22, 0x33], 3)));
+        assert_eq!(b.pending_spi_host(), waits(2, &[0x11, 0x22, 0x33]));
         assert!(b.finish_spi_host(&[0xa1, 0xa2, 0xa3]));
         assert_eq!(b.read32(rx_buf), Ok(0x00a3_a2a1));
         assert_eq!((b.read32(rx_desc).unwrap() >> 12) & 0xfff, 3);

@@ -7,7 +7,13 @@
 //! Register facts: ESP-IDF 5.5.5 as the Arduino-ESP32 3.3.12 core ships it
 //! (`tools/esp32c6-libs/3.3.12/include/soc/esp32c6/`), files named below.
 use crate::periph::Peripherals;
-use esp_soc::pins::ChipPins;
+use esp_soc::pins::{ChipPins, NativeSpi};
+
+/// CLK, MISO, MOSI, CS0..5 of SPI2 in the GPIO matrix (IDF v5.5.4
+/// components/soc/esp32c6/include/soc/gpio_sig_map.h:115-126,197-209) and its IO_MUX set, function
+/// 2 (register/soc/io_mux_reg.h:182-209,243-272).
+pub(crate) const SPI2_SIGNALS: [u32; 9] = [63, 64, 65, 68, 101, 102, 103, 104, 105];
+pub(crate) const SPI2_NATIVE: &NativeSpi = &[(2, 6, 7, 2, &[16, 17, 18, 19, 20, 21])];
 
 /// GPIO0..GPIO30 (SOC_GPIO_PIN_COUNT 31, include/soc/soc_caps.h:191).
 pub const PINS: usize = 31;
@@ -35,6 +41,8 @@ const C6_PLAIN_GPIO: u32 = 128;
 const FUN_PD: u32 = 1 << 7;
 const FUN_PU: u32 = 1 << 8;
 const FUN_IE: u32 = 1 << 9;
+/// IO_MUX MCU_SEL, the pad's function: 1 is the GPIO matrix (register/soc/io_mux_reg.h).
+const MCU_SEL: u32 = 7 << 12;
 /// GPIO_PINn_PAD_DRIVER: open drain (register/soc/gpio_reg.h:377-380).
 const PAD_DRIVER: u32 = 1 << 2;
 
@@ -49,7 +57,11 @@ pub fn pin_state(p: &Peripherals, pin: usize) -> u32 {
     // OUT / ENABLE as on the S3 and the C3: the GPIO function (MCU_SEL 1) with the plain-GPIO
     // selector reports the drive `PinRoutes::software_output` resolves (OUT_INV_SEL bit 8,
     // OEN_INV_SEL bit 10: gpio_reg.h:5005, :5020).
-    let (out, enable) = if sel == C6_PLAIN_GPIO && routes.function(pin, 1) {
+    // Jumperly patch J56: a chip select of SPI2 reports the controller's own level, as TWAI TX does.
+    let select = if sel != C6_PLAIN_GPIO || mux & MCU_SEL > 1 << 12 { p.chip_select(pin) } else { None };
+    let (out, enable) = if let Some((_, level)) = select {
+        (level, true)
+    } else if sel == C6_PLAIN_GPIO && routes.function(pin, 1) {
         routes.software_output(pin as u8).map_or((g.out & bit != 0, false), |level| (level, true))
     } else { (g.out & bit != 0, g.enable & bit != 0) };
     let mut s = 0;
@@ -59,9 +71,12 @@ pub fn pin_state(p: &Peripherals, pin: usize) -> u32 {
     if mux & FUN_PD != 0 { s |= state::PULL_DOWN; }
     if mux & FUN_IE != 0 { s |= state::INPUT_ENABLE; }
     if g.pin[pin] & PAD_DRIVER != 0 { s |= state::OPEN_DRAIN; }
-    let signal = if sel == C6_PLAIN_GPIO { state::PLAIN_GPIO } else { sel };
+    let signal = if let Some((signal, _)) = select { signal } else if sel == C6_PLAIN_GPIO { state::PLAIN_GPIO } else { sel };
     s | (signal << state::SIGNAL_SHIFT)
 }
+
+/// Jumperly patch J56: a pin state that carries a chip select of SPI2, FSPICS0..5.
+fn is_select(state: u32) -> bool { SPI2_SIGNALS[3..].contains(&(state >> state::SIGNAL_SHIFT)) }
 
 /// Last reported state of every pin and the changes not yet taken by the host.
 pub struct PinWatch {
@@ -69,23 +84,35 @@ pub struct PinWatch {
     last: [u32; PINS],
     /// (cycle, pin, state) in the order they happened
     pub events: Vec<(u64, u8, u32)>,
+    /// Jumperly patch J56: the pads that carry a chip select of a GP-SPI
+    selects: u64,
 }
 
 impl PinWatch {
     pub fn new(p: &Peripherals, mask: u64) -> Self {
         let mut last = [0; PINS];
         for (pin, s) in last.iter_mut().enumerate() { *s = pin_state(p, pin); }
-        PinWatch { mask, last, events: Vec::new() }
+        let selects = (0..PINS).filter(|&pin| is_select(last[pin])).fold(0, |m, pin| m | 1 << pin);
+        PinWatch { mask, last, events: Vec::new(), selects }
     }
 
     /// Record every watched pin whose state changed since the last check; true if any did.
-    pub fn check(&mut self, p: &Peripherals, cycle: u64) -> bool {
+    pub fn check(&mut self, p: &Peripherals, cycle: u64) -> bool { self.check_pads(p, cycle, u64::MAX) }
+
+    /// Jumperly patch J56: the same after a GP-SPI transfer started or ended, which moves nothing but
+    /// its chip select.
+    pub fn check_selects(&mut self, p: &Peripherals, cycle: u64) -> bool {
+        self.selects != 0 && self.check_pads(p, cycle, self.selects)
+    }
+
+    fn check_pads(&mut self, p: &Peripherals, cycle: u64, pads: u64) -> bool {
         let mut changed = false;
         for pin in 0..PINS {
-            if self.mask & (1u64 << pin) == 0 { continue; }
+            if self.mask & pads & (1u64 << pin) == 0 { continue; }
             let s = pin_state(p, pin);
             if s != self.last[pin] {
                 self.last[pin] = s;
+                self.selects = self.selects & !(1 << pin) | u64::from(is_select(s)) << pin;
                 self.events.push((cycle, pin as u8, s));
                 changed = true;
             }
@@ -195,6 +222,16 @@ impl Peripherals {
     pub fn uart_baud(&self, port: u8) -> Option<u32> {
         if port > 1 { return None; }
         self.uart_route(port as usize).baud
+    }
+    /// Jumperly patch J56: the chip select SPI2 drives on `pin`: its matrix signal, on an IO_MUX pad
+    /// too, and its level.
+    fn chip_select(&self, pin: usize) -> Option<(u32, bool)> {
+        ChipPins::C6.routes(&self.gpio, &self.io_mux).spi_select(pin, &SPI2_SIGNALS[3..], SPI2_NATIVE)
+            .map(|n| (SPI2_SIGNALS[3 + n], self.spi2.cs_level(n)))
+    }
+    /// Jumperly patch J56: the (CLK, MOSI, MISO) pads of SPI2.
+    pub fn spi_pads(&self) -> [Option<u8>; 3] {
+        ChipPins::C6.routes(&self.gpio, &self.io_mux).spi_pads([SPI2_SIGNALS[0], SPI2_SIGNALS[1], SPI2_SIGNALS[2]], SPI2_NATIVE)
     }
 }
 

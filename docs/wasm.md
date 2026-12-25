@@ -585,6 +585,15 @@ before serving the transaction, so a board answering as a SPI slave or I2C targe
 its state at that time (an AVR slave has reloaded SPDR in its interrupt). The ESP8266's soft I2C
 answers inside the slice and never waits.
 
+Jumperly patch J56: `host_spi_bus(host, tx, tx_len, rx, rx_len)` gets the whole wire of a transfer.
+`tx` has one byte for each byte of time: the command and address phases, the whole bytes of the
+dummy phase, the MOSI data, and in half duplex the MISO data after them, 0xFF wherever the
+controller sends nothing. `rx_len` is `tx_len`, or 0 when the controller receives nothing; the chip
+takes the bytes of its MISO phase. So a part that is clocked through every byte answers where it
+does on a board, behind the register number the controller sent as a command. Dummy clocks beyond
+whole bytes are left out: ESP-IDF's master adds one or two of its own in half duplex at high clock
+rates, against the delay of the MISO path the simulator does not have.
+
 `wasm/tests/jumperly.rs` (`bus_pending_shows_a_waiting_transfer_until_bus_service`) runs the
 `spi` fixture with the SPI bridge on: every slice that ends at a transfer reports it, the service
 runs exactly that one, and the flag clears.
@@ -608,6 +617,28 @@ the sketch asks for exactly those pins).
 the `serial12` fixture (Serial1 RX 16 / TX 17, Serial2 RX 4 / TX 5) and `c3-serial1` (Serial1 RX 3 /
 TX 4): the bytes come out of console ports 1 and 2, the pads are found, and lines fed to the ports
 come back on UART0.
+
+## SPI pads and chip selects
+
+Jumperly patch J56. The host plays the devices of a GP-SPI from whole transfers (`host_spi_bus`), so
+it needs the pads of the bus and the chip select, and no clock or data edges.
+
+| Export | Contract |
+| --- | --- |
+| `esp32sim_spi_pins(e, host)` | The pads of the controller `host_spi_bus` calls `host` (2 and 3 on the S3 and the classic ESP32, 2 on the C3 and the C6, 1 on the ESP8266) as `clk \| mosi << 8 \| miso << 16`, 255 for none and for a controller the chip does not have. A pad counts through the GPIO matrix (the lowest when an output fans out) and on the controller's own IO_MUX function with the matrix bypassed, which ESP-IDF picks when a program asks for exactly those pins. |
+
+A chip select the controller drives itself (`spics_io_num` of ESP-IDF's `spi_master`, `with_cs` of
+esp-hal, `SPI.setHwCs(true)` of Arduino) is a pin like any other: `esp32sim_pin_state` gives its pad
+the level and the matrix signal of the chip select, on the IO_MUX function as well, with OUT the
+level and ENABLE set. The signals: S3 110..115 (SPI2) and 71, 72, 127 (SPI3), C3 68..73, C6 68 and
+101..105, classic ESP32 11, 61, 62 (HSPI) and 68, 69, 70 (VSPI). With the SPI bridge on, the pad goes
+active when the transfer starts to wait for the host and idle when `esp32sim_bus_service` ended it,
+and either edge ends the slice, so the part is selected before it is clocked. The polarity
+(MASTER_CS_POL) and a disabled chip select are the registers'; a transfer that ends with
+CS_KEEP_ACTIVE (`SPI_TRANS_CS_KEEP_ACTIVE`) leaves the pad active for the next one.
+
+`wasm/src/jumperly.rs` (`bus_host_tests`) checks the pads, the frame around a transfer, the phases
+and a receive by DMA on the S3, C3, C6 and the classic ESP32.
 
 ## Chip temperature sensor
 
@@ -846,7 +877,8 @@ The Jumperly ABI (`wasm/src/chips/esp8266.rs`, `esp8266/src/jumperly.rs`):
   another chip, a pin above 15, `sda == scl` or a pin of another pair.
 - **HSPI** is host **1** of `host_spi_bus`: with the SPI bridge on, a transaction (`SPI.transfer`
   on GPIO12..15, function 2) waits until `esp32sim_bus_service`; `shiftOut` on the same pins stays
-  pin events.
+  pin events. The data phases follow the byte order bits SPIUWRBYO and SPIURDBYO, which MicroPython
+  sets (Jumperly patch J56).
 - `esp32sim_reset` is the RST pad: ROM cause 2 (`rst cause:2`, the SDK's "External System"), RTC
   memory kept, the RTC registers cleared; during deep sleep it is the wake-up (cause 5). The
   strapping (GPIO15, GPIO0, GPIO2) is read from the circuit at every hardware reset: GPIO0 held low
@@ -928,13 +960,13 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   `esp32sim_bus_service` runs it through `host_i2c` (bus 0) / `host_spi_bus` (host 2). I2C0 is an
   optional device in the C6's peripheral table, so the bridge re-reads its interrupt source after
   a host change. The bridges survive a chip reset; turning one off finishes the waiting transfer
-  without the host (unknown addresses NACK, SPI reads 0xFF). On the C6, as on the C3, only the
-  FIFO path gets the host's MISO bytes: upstream's GP-SPI of both chips leaves them in W0..W15
-  whatever DMA_CONF's DMA_RX_ENA says (only the S31 diverts a DMA receive to its GDMA), so a
-  receive by DMA (ESP-IDF's `spi_master` with a DMA channel) is not diverted to the host and its
-  buffer never sees them. The bytes a transfer sends by DMA do reach the host (the bus collects
-  them from the GDMA OUT channel first), and Arduino's `SPI` uses the FIFO path in both directions
-  (`esp32-hal-spi.c` of the 3.3.12 core clears DMA_CONF).
+  without the host (unknown addresses NACK, SPI reads 0xFF). The bytes a transfer sends by DMA
+  reach the host (the bus collects them from the GDMA OUT channel first), and with DMA_RX_ENA the
+  host's MISO bytes go to the GDMA IN channel of the same trigger (Jumperly patch J56, on the S3 and
+  the C3 as well), which is how ESP-IDF's `spi_master` receives on a bus with a DMA channel. A
+  transfer that receives goes on without an OUT channel, sending zeros, when DMA_TX_ENA is left
+  from the one before. Arduino's `SPI` uses the FIFO path in both directions (`esp32-hal-spi.c` of
+  the 3.3.12 core clears DMA_CONF).
 - `esp32sim_rmt_take`: every finished RMT transmission (`rgbLedWrite`, NeoPixel) as one frame per
   routed output pad (RMT_SIG_OUT0 71 onwards), which ends the slice. A channel routed nowhere gives
   no frame (upstream's `deliver_rmt_frames` walks the routed pads), as on the C3.

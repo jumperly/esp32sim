@@ -159,6 +159,13 @@ impl SocBus {
         }
     }
 
+    /// Jumperly patch J56: a transfer of the host started or ended: its chip select may have moved.
+    fn note_select(&mut self) {
+        if let Some(w) = &mut self.pin_watch {
+            if w.check_selects(&self.periph, self.cycles) { self.slice_yield = true; }
+        }
+    }
+
     /// Resolve to (buffer, offset, writable). Cache windows go through the MMU.
     fn resolve(&mut self, addr: u32) -> Option<(&mut Vec<u8>, usize, bool)> {
         match addr {
@@ -262,6 +269,7 @@ impl SocBus {
             self.deliver_gpio_output();
         }
         if matches!(a >> 12, 0x60004 | 0x60009) { self.note_pin_write(); }   // Jumperly patch J9: GPIO, IO_MUX
+        if a == 0x6002_4020 { self.note_select(); }                          // Jumperly patch J56: SPI2 MISC
         if self.pwm_tap.is_some() && pwm_commit(a, v) { self.note_pwm(); }   // Jumperly patch J4
         if self.periph.i2c.deferred { self.slice_yield = true; }             // Jumperly patch J6
         if let Some(port) = match a { 0x60000000 => Some(0), 0x60010000 => Some(1), _ => None } {
@@ -301,7 +309,7 @@ impl SocBus {
     #[inline(never)]
     fn spi2_dma_step(&mut self) {
         let Some(bits) = self.periph.spi2.dma_tx_pending else { return };
-        let Some(ch) = self.periph.gdma.gdma.out_channel_for(0) else { return };
+        let Some(ch) = self.periph.gdma.gdma.out_channel_for(0) else { self.periph.spi2.underflow_dma_tx(); return };   // Jumperly patch J56: underflow
         let wanted = bits.div_ceil(8) as usize;
         let mut payload = Vec::with_capacity(wanted);
         let mut memory = CodeOut::new(&mut self.sram, &mut self.code_ver, &mut self.periph.gdma.gdma.out[ch]);
@@ -356,6 +364,7 @@ impl SocBus {
         let Some(transfer) = self.periph.spi2.take_transfer() else { return };
         if self.spi_host {
             self.periph.spi2.host_wait = Some(transfer);
+            self.note_select();   // Jumperly patch J56
             self.slice_yield = true;
             return;
         }   // Jumperly patch J7
@@ -367,6 +376,18 @@ impl SocBus {
         self.periph.spi2.finish_transfer(transfer, &rx);
         if let Some(data) = self.periph.spi2.dma_rx.take() { self.spi2_dma_rx(&data); }
         self.irq_dirty = true;
+    }
+
+    /// Jumperly patch J56: end the transfer SPI2 handed to the host (`host_wait`) with its MISO
+    /// bytes, as the board's answer ends one: through the GDMA when the driver receives by DMA.
+    /// False when nothing waits.
+    pub fn finish_spi_host(&mut self, rx: &[u8]) -> bool {
+        let Some(transfer) = self.periph.spi2.host_wait.take() else { return false };
+        self.periph.spi2.finish_transfer(transfer, rx);
+        if let Some(data) = self.periph.spi2.dma_rx.take() { self.spi2_dma_rx(&data); }
+        self.note_select();
+        self.irq_dirty = true;
+        true
     }
 
     /// MISO of a GP-SPI2 transfer with DMA_CONF.DMA_RX_ENA (bit 27) into the GDMA IN channel of

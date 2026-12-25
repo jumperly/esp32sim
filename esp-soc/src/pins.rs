@@ -17,6 +17,9 @@ impl ChipPins {
     pub fn routes<'a>(&'a self, gpio: &'a Gpio, mux: &'a RegRam) -> PinRoutes<'a> { PinRoutes { chip: self, gpio, mux } }
 }
 
+/// The IO_MUX pads of a GP-SPI, a tuple a set: function, CLK, MOSI and MISO pins, CS pins.
+pub type NativeSpi = [(u32, usize, usize, usize, &'static [usize])];
+
 pub struct PinRoutes<'a> {
     chip: &'a ChipPins,
     gpio: &'a Gpio,
@@ -62,31 +65,60 @@ impl PinRoutes<'_> {
     pub fn i2c_pin(&self, signal: usize) -> Option<u8> {
         self.matrix_input(signal).filter(|&pin| self.matrix_output(pin as usize, signal as u32))
     }
+    /// The pads a GP-SPI output reaches: `signal` through the matrix, or the `role` pin (0 CLK, 1
+    /// MOSI) of a native set whose function is selected.
+    fn spi_output(&self, signal: u32, role: usize, native: &NativeSpi) -> u64 {
+        let mut mask = 0;
+        for pin in 0..64 {
+            if self.valid_pin(pin)
+                && (self.matrix_output(pin, signal)
+                    || native.iter().any(|&(f, c, o, _, _)| {
+                        self.mux(pin) & (7 << 12) == f << 12 && [c, o][role] == pin
+                    }))
+            {
+                mask |= 1 << pin;
+            }
+        }
+        mask
+    }
+    /// The pad MISO `signal` reads: through the matrix, or of the native set whose function is
+    /// selected while the matrix input is bypassed.
+    fn spi_input(&self, signal: u32, native: &NativeSpi) -> Option<u8> {
+        if self.gpio.func_in_sel[signal as usize] & self.chip.input_select != 0 {
+            return self.matrix_input(signal as usize);
+        }
+        native.iter().find_map(|&(f, _, _, pin, _)| self.input_function(pin, f).then_some(pin as u8))
+    }
+    /// Jumperly patch J56: the CLK, MOSI and MISO pads of a GP-SPI whatever phases its next transfer
+    /// has, for a host that plays the devices on them; the lowest pad when an output fans out.
+    /// `signals` are CLK, MISO, MOSI, as in `spi_pins`.
+    pub fn spi_pads(&self, signals: [u32; 3], native: &NativeSpi) -> [Option<u8>; 3] {
+        let lowest = |mask: u64| (mask != 0).then(|| mask.trailing_zeros() as u8);
+        [
+            lowest(self.spi_output(signals[0], 0, native)),
+            lowest(self.spi_output(signals[2], 1, native)),
+            self.spi_input(signals[1], native),
+        ]
+    }
+    /// Jumperly patch J56: the chip select of a GP-SPI on `pin`, an index into `selects` (CS0.. in the
+    /// matrix), through the matrix or as the native pad.
+    pub fn spi_select(&self, pin: usize, selects: &[u32], native: &NativeSpi) -> Option<usize> {
+        (0..selects.len()).find(|&cs| {
+            self.matrix_output(pin, selects[cs])
+                || native.iter().any(|&(f, _, _, _, pads)| pads.get(cs) == Some(&pin) && self.function(pin, f))
+        })
+    }
     /// Signals are CLK, MISO, MOSI, CS0..5; native tuples hold function, CLK/MOSI/MISO and CS pins.
     /// IDF v5.5.4 components/soc/esp32c6/register/soc/spi_reg.h:365-403,497-559
     /// defines the shared USER phase and MISC CS disable/polarity fields.
-    pub fn spi_pins(&self, spi: &GpSpi, signals: [u32; 9], gpio_signal: u32, native: &[(u32, usize, usize, usize, &[usize])]) -> SpiPins {
-        let outputs = |signal, role| {
-            let mut mask = 0;
-            for pin in 0..64 {
-                if self.valid_pin(pin)
-                    && (self.matrix_output(pin, signal)
-                        || native.iter().any(|&(f, c, o, _, _)| {
-                            self.mux(pin) & (7 << 12) == f << 12 && [c, o][role] == pin
-                        }))
-                {
-                    mask |= 1 << pin;
-                }
-            }
-            mask
-        };
+    pub fn spi_pins(&self, spi: &GpSpi, signals: [u32; 9], gpio_signal: u32, native: &NativeSpi) -> SpiPins {
         let user = spi.read(0x10);
         let mut pins = SpiPins {
-            sclk: outputs(signals[0], 0),
+            sclk: self.spi_output(signals[0], 0, native),
             ..Default::default()
         };
         if user & (1 << 31 | 1 << 30 | 1 << 27) != 0 {
-            pins.mosi = outputs(signals[2], 1);
+            pins.mosi = self.spi_output(signals[2], 1, native);
         }
         for pin in 0..64 {
             if !self.valid_pin(pin) {
@@ -110,12 +142,7 @@ impl PinRoutes<'_> {
             }
         }
         if user & (1 << 28) != 0 {
-            pins.miso = self.matrix_input(signals[1] as usize);
-            if self.gpio.func_in_sel[signals[1] as usize] & self.chip.input_select == 0 {
-                pins.miso = native.iter().find_map(|&(f, _, _, pin, _)| {
-                    self.input_function(pin, f).then_some(pin as u8)
-                });
-            }
+            pins.miso = self.spi_input(signals[1], native);
         }
         pins
     }

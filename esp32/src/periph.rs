@@ -482,6 +482,17 @@ impl ClassicGpio {
                 || ((self.mux(pin) >> 12) & 7 == 1 && Self::direct_signal(pin) == Some(signal))
         }).fold(0, |mask, pin| mask | (1 << pin))
     }
+    /// Jumperly patch J56: the peripheral signal on `pin`, through the matrix or as its IO_MUX
+    /// function, whether the peripheral drives it at the moment or not.
+    pub(crate) fn output_signal(&self, pin: usize) -> Option<usize> {
+        if (self.mux(pin) >> 12) & 7 == 1 { return Self::direct_signal(pin); }
+        let signal = (self.gpio.func_out_sel[pin] & 0x1ff) as usize;
+        (signal != 0x100 && self.matrix_pad(pin)).then_some(signal)
+    }
+    /// Jumperly patch J56: the lowest pad with `signal` (`output_signal`).
+    pub(crate) fn routed_output(&self, signal: usize) -> Option<u8> {
+        (0..34).find(|&pin| self.output_signal(pin) == Some(signal)).map(|pin| pin as u8)
+    }
     /// Resolve a peripheral input routed through GPIO_FUNCm_IN_SEL_CFG.
     pub fn signal_input(&self, signal: usize) -> Option<bool> {
         if let Some(pin) = Self::direct_pin(signal) {

@@ -65,7 +65,11 @@ pub fn pin_state(p: &Peripherals, pin: usize) -> u32 {
     // selector (256) report the drive `PinRoutes::software_output` resolves (enable and output
     // inversion).
     let routes = p.gpio.routes();
-    let (out, enable) = if g.func_out_sel[pin] & 0x1ff == state::PLAIN_GPIO && routes.function(pin, 1) {
+    // Jumperly patch J56: a chip select of a GP-SPI reports the controller's own level.
+    let select = chip_select(p, pin);
+    let (out, enable) = if let Some((_, level)) = select {
+        (level, true)
+    } else if g.func_out_sel[pin] & 0x1ff == state::PLAIN_GPIO && routes.function(pin, 1) {
         routes.software_output(pin as u8).map_or((g.out & bit != 0, false), |level| (level, true))
     } else { (g.out & bit != 0, g.enable & bit != 0) };
     if out { s |= state::OUT; }
@@ -74,8 +78,21 @@ pub fn pin_state(p: &Peripherals, pin: usize) -> u32 {
     if mux & (1 << 8) != 0 || rtc_up { s |= state::PULL_UP; }    // FUN_WPU | RTC_IO RUE
     if mux & (1 << 7) != 0 || rtc_down { s |= state::PULL_DOWN; } // FUN_WPD | RTC_IO RDE
     if g.pin[pin] & (1 << 2) != 0 { s |= state::OPEN_DRAIN; }    // GPIO_PINn.PAD_DRIVER
-    s | ((g.func_out_sel[pin] & 0x1ff) << state::SIGNAL_SHIFT)   // OUT_SEL; 256 = PLAIN_GPIO
+    let signal = select.map_or(g.func_out_sel[pin] & 0x1ff, |(signal, _)| signal);   // OUT_SEL; 256 = PLAIN_GPIO
+    s | (signal << state::SIGNAL_SHIFT)
 }
+
+/// Jumperly patch J56: the chip select HSPI (HSPICS0..2) or VSPI (VSPICS0..2) drives on `pin`
+/// (soc/esp32/include/soc/gpio_sig_map.h): its matrix signal, on an IO_MUX pad too, and its level.
+fn chip_select(p: &Peripherals, pin: usize) -> Option<(u32, bool)> {
+    let signal = p.gpio.output_signal(pin)?;
+    let host = (2..=3).find(|&host| crate::spi::signals(host).3.contains(&signal))?;
+    let n = crate::spi::signals(host).3.iter().position(|&s| s == signal)?;
+    Some((signal as u32, p.spi[host - 2].cs_level(n)))
+}
+
+/// Jumperly patch J56: a pin state that carries a chip select of a GP-SPI.
+fn is_select(state: u32) -> bool { matches!(state >> state::SIGNAL_SHIFT, 11 | 61 | 62 | 68..=70) }
 
 /// Last reported state of every pin and the changes not yet taken by the host.
 pub struct PinWatch {
@@ -83,23 +100,35 @@ pub struct PinWatch {
     last: [u32; PINS],
     /// (cycle, pin, state) in the order they happened
     pub events: Vec<(u64, u8, u32)>,
+    /// Jumperly patch J56: the pads that carry a chip select of a GP-SPI
+    selects: u64,
 }
 
 impl PinWatch {
     pub fn new(p: &Peripherals, mask: u64) -> Self {
         let mut last = [0; PINS];
         for (pin, s) in last.iter_mut().enumerate() { *s = pin_state(p, pin); }
-        PinWatch { mask, last, events: Vec::new() }
+        let selects = (0..PINS).filter(|&pin| is_select(last[pin])).fold(0, |m, pin| m | 1 << pin);
+        PinWatch { mask, last, events: Vec::new(), selects }
     }
 
     /// Record every watched pin whose state changed since the last check; true if any did.
-    pub fn check(&mut self, p: &Peripherals, cycle: u64) -> bool {
+    pub fn check(&mut self, p: &Peripherals, cycle: u64) -> bool { self.check_pads(p, cycle, u64::MAX) }
+
+    /// Jumperly patch J56: the same after a GP-SPI transfer started or ended, which moves nothing but
+    /// its chip select.
+    pub fn check_selects(&mut self, p: &Peripherals, cycle: u64) -> bool {
+        self.selects != 0 && self.check_pads(p, cycle, self.selects)
+    }
+
+    fn check_pads(&mut self, p: &Peripherals, cycle: u64, pads: u64) -> bool {
         let mut changed = false;
         for pin in 0..PINS {
-            if self.mask & (1u64 << pin) == 0 { continue; }
+            if self.mask & pads & (1u64 << pin) == 0 { continue; }
             let s = pin_state(p, pin);
             if s != self.last[pin] {
                 self.last[pin] = s;
+                self.selects = self.selects & !(1 << pin) | u64::from(is_select(s)) << pin;
                 self.events.push((cycle, pin as u8, s));
                 changed = true;
             }

@@ -150,6 +150,13 @@ impl SocBus {
         }
     }
 
+    /// Jumperly patch J56: a transfer of the host started or ended: its chip select may have moved.
+    fn note_select(&mut self) {
+        if let Some(w) = &mut self.pin_watch {
+            if w.check_selects(&self.periph, self.cycles) { self.slice_yield = true; }
+        }
+    }
+
     /// Decoded code may no longer match anything: after changing memory or the MMU from outside
     /// the guest's own accesses.
     pub fn invalidate_code(&mut self) { for v in &mut self.code_ver { *v = v.wrapping_add(1); } }
@@ -291,6 +298,7 @@ impl SocBus {
             self.board.gpio_waveform_at(self.cycles, esp_soc::pins::ChipPins::C6.routes(&self.periph.gpio, &self.periph.io_mux));
         }
         if matches!(a >> 12, 0x60090 | 0x60091) { self.note_pin_write(); }   // Jumperly patch J37: IO_MUX, GPIO (reg_base.h:47-48)
+        if a == 0x6008_1020 { self.note_select(); }                          // Jumperly patch J56: SPI2 MISC
         if self.pwm_tap.is_some() && pwm_commit(a, v) { self.note_pwm(); }   // Jumperly patch J37
         if self.periph.i2c.deferred { self.slice_yield = true; }             // Jumperly patch J37 (J6): the host runs it
         if let Some(n) = &mut self.notes { n.check(a, v); }                  // Jumperly patch J37: sleep, TWAI; J39: LP UART
@@ -480,7 +488,7 @@ impl SocBus {
     fn spi2_dma_tx(&mut self) {
         let Some(bits) = self.periph.spi2.dma_tx_pending else { return };
         let want = (bits as usize).div_ceil(8);
-        let Some(ch) = self.periph.gdma.gdma.out_channel_for(0) else { return };   // not started yet: the round's end retries
+        let Some(ch) = self.periph.gdma.gdma.out_channel_for(0) else { self.periph.spi2.underflow_dma_tx(); return };   // not started yet: the round's end retries; Jumperly patch J56: underflow
         // A malformed chain still completes the transfer with the bytes gathered before the
         // fault, as before the shared gather; GDMA additionally reports OUT_DSCR_ERR.
         let mut data = Vec::with_capacity(want);
@@ -528,13 +536,17 @@ impl SocBus {
     fn deliver_board_events(&mut self) {
         if !self.periph.gpio.changes.is_empty() { self.deliver_gpio_output(); }
         // Jumperly patch J37 (J7): with the host bridge the transfer waits (USR busy) for `bus_service`
-        if self.spi_host { if let Some(t) = self.periph.spi2.take_transfer() { self.periph.spi2.host_wait = Some(t); self.slice_yield = true; } }
+        if self.spi_host {
+            if let Some(t) = self.periph.spi2.take_transfer() {
+                self.periph.spi2.host_wait = Some(t);
+                self.note_select();   // Jumperly patch J56
+                self.slice_yield = true;
+            }
+        }
         if let Some(transfer) = self.periph.spi2.take_transfer() {
             let rx = if self.board.uses_spi_pins() {
-                // IDF v5.5.4 components/soc/esp32c6/include/soc/gpio_sig_map.h:115-126,197-209;
-                // register/soc/io_mux_reg.h:182-209,243-272 gives native function 2 and pins.
                 let pins = esp_soc::pins::ChipPins::C6.routes(&self.periph.gpio, &self.periph.io_mux)
-                    .spi_pins(&self.periph.spi2, [63, 64, 65, 68, 101, 102, 103, 104, 105], 128, &[(2, 6, 7, 2, &[16, 17, 18, 19, 20, 21])]);
+                    .spi_pins(&self.periph.spi2, crate::jumperly::SPI2_SIGNALS, 128, crate::jumperly::SPI2_NATIVE);
                 self.board.spi_transfer_pins(2, pins, &transfer.tx, transfer.rx_len)
             } else {
                 self.board.spi_transfer(2, &transfer.tx, transfer.rx_len)
@@ -543,6 +555,18 @@ impl SocBus {
             if let Some(data) = self.periph.spi2.dma_rx.take() { self.spi2_dma_rx(&data); }
         }
         if !self.periph.rmt.rmt.done.is_empty() { self.deliver_rmt_frames(); }
+    }
+
+    /// Jumperly patch J56: end the transfer SPI2 handed to the host (`host_wait`) with its MISO
+    /// bytes, as the board's answer ends one: through the GDMA when the driver receives by DMA.
+    /// False when nothing waits.
+    pub fn finish_spi_host(&mut self, rx: &[u8]) -> bool {
+        let Some(transfer) = self.periph.spi2.host_wait.take() else { return false };
+        self.periph.spi2.finish_transfer(transfer, rx);
+        if let Some(data) = self.periph.spi2.dma_rx.take() { self.spi2_dma_rx(&data); }
+        self.note_select();
+        self.irq_dirty = true;
+        true
     }
 
     /// MISO of a GP-SPI2 transfer with DMA_CONF.DMA_RX_ENA (bit 27) into the GDMA IN channel of

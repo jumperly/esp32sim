@@ -68,6 +68,7 @@ impl JumperlyChip for ::esp8266::Machine {
     fn gpio_in_pin(&self, _signal: u32) -> u32 { 255 }
 
     fn uart_pins(&self, port: u8) -> (Option<u8>, Option<u8>) { self.bus.uart_pins(port) }
+    fn spi_pads(&self, host: u8) -> [Option<u8>; 3] { if u32::from(host) == HSPI_HOST { self.bus.spi_pads() } else { [None; 3] } }
     fn uart_baud(&self, port: u8) -> Option<u32> { self.bus.uart_baud(port) }
 
     /// UART0 takes what fits in its FIFO; UART1 has no receiver on the module and takes nothing.
@@ -133,7 +134,7 @@ impl JumperlyChip for ::esp8266::Machine {
 
     fn bus_service(&mut self) -> u32 {
         let Some(t) = self.bus.periph.spi1.host_wait.as_ref() else { return 0 };
-        let rx = host_transfer(HSPI_HOST, &t.tx, t.rx_len);
+        let rx = host_transfer(HSPI_HOST, &t.phases.wire(&t.tx, t.rx_len));
         self.bus.finish_spi_transfer(&rx);
         self.bus.irq_dirty = true;
         1

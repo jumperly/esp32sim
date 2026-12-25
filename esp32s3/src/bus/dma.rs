@@ -128,6 +128,11 @@ impl SocBus {
         }
         let peri = u32::from(host - 2);                                 // GDMA trigger: SPI2 0, SPI3 1
         let channel = self.periph.gdma.out_channel_for(peri);
+        if channel.is_none() && self.periph.gpspi_mut(host).underflow_dma_tx() {   // Jumperly patch J56
+            if host == 2 && self.spi2_timing { self.schedule_spi2(Spi2Completion::Fifo); }
+            self.irq_dirty = true;
+            return;
+        }
         if channel.is_none() && !self.periph.gdma.out.iter().any(|c| c.peri_sel == peri && c.desc != 0) {
             // A DMA command without a bound channel cannot progress. Abort it just
             // like a descriptor failure so firmware can issue a later CPU command.
@@ -215,7 +220,12 @@ impl SocBus {
             self.periph.gpio.changes.clear();
         }
         let pins = if host == 2 { self.spi2_pins.take() } else { self.spi3_pins.take() };
-        if self.spi_host { self.periph.gpspi_mut(host).host_wait = Some(transfer); self.slice_yield = true; return; }   // Jumperly patch J7 / J18
+        if self.spi_host {   // Jumperly patch J7 / J18
+            self.periph.gpspi_mut(host).host_wait = Some(transfer);
+            self.note_select();   // Jumperly patch J56
+            self.slice_yield = true;
+            return;
+        }
         let rx = if let Some(pins) = pins {
             self.board.spi_transfer_pins(host, pins, &transfer.tx, transfer.rx_len)
         } else {
@@ -223,6 +233,17 @@ impl SocBus {
         };
         self.periph.gpspi_mut(host).finish_transfer(transfer, &rx);
         if let Some(data) = self.periph.gpspi_mut(host).dma_rx.take() { self.gpspi_dma_rx(host, &data); }
+    }
+
+    /// Jumperly patch J56: end the transfer GP-SPI `host` handed to the host (`host_wait`) with its
+    /// MISO bytes, as the board's answer ends one: through the GDMA when the driver receives by DMA.
+    /// False when nothing waits.
+    pub fn finish_spi_host(&mut self, host: u8, rx: &[u8]) -> bool {
+        let Some(transfer) = self.periph.gpspi_mut(host).host_wait.take() else { return false };
+        self.periph.gpspi_mut(host).finish_transfer(transfer, rx);
+        if let Some(data) = self.periph.gpspi_mut(host).dma_rx.take() { self.gpspi_dma_rx(host, &data); }
+        self.note_select();
+        true
     }
 
     /// MISO of a GP-SPI transfer with DMA_CONF.DMA_RX_ENA (bit 27) into the GDMA IN channel of
