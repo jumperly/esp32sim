@@ -3,28 +3,14 @@
 //! (`esp8266::pwm`), I2C decoded from the software master on the circuit's pin pairs
 //! (`esp8266::soft_i2c`, `esp32sim_soft_i2c`), the HSPI bridge as host 1. No radio is modelled:
 //! no Wi-Fi link, no BLE (the trait's `None`), the host log says so when the sketch starts Wi-Fi.
-use crate::chip::{host_transfer, read_flash, HostI2c, JumperlyChip, PwmEvent};
+use crate::chip::{host_transfer, read_flash, soft_i2c_host, JumperlyChip, PwmEvent};
 use ::esp8266::jumperly::{pin_state, PinWatch, ADC_PIN, PINS};
-use esp_periph::i2c::I2cHost;
 
 /// UART0 and UART1 (UART1 has no receive pin on the module).
 const UARTS: u32 = 2;
 const ALL_PINS: u64 = (1u64 << PINS) - 1;
 /// The `host_spi_bus` controller number of HSPI (SPI1).
 const HSPI_HOST: u32 = 1;
-
-/// The soft I2C decoders' targets: `host_i2c` with the pair as the bus (`sda | scl << 8`).
-fn soft_i2c_host() -> ::esp8266::soft_i2c::HostFn {
-    Box::new(|bus, op, arg| {
-        let mut h = HostI2c { bus };
-        match op {
-            0 => u32::from(h.start((arg >> 1) as u8, arg & 1 != 0)),
-            1 => u32::from(h.write(arg as u8)),
-            2 => u32::from(h.read()),
-            _ => { h.stop(); 0 }
-        }
-    })
-}
 
 impl JumperlyChip for ::esp8266::Machine {
     fn pins(&self) -> u32 { PINS as u32 }

@@ -96,6 +96,9 @@ pub struct SocBus {
     pub pin_watch: Option<crate::jumperly::PinWatch>,
     pub pwm_tap: Option<crate::pwm::PwmTap>,
     pub(crate) slice_yield: bool,
+    /// Jumperly patch J57: the pads of the circuit's I2C targets, for a program that does I2C on them
+    /// itself (`crate::jumperly`).
+    pub soft_i2c: Option<esp_soc::soft_i2c::SoftPads>,
     /// Jumperly patch J37: RMT frames (cycle, pin, bits) for the host, one per routed pin (J2 / J9).
     pub rmt_tap: Option<Vec<(u64, u8, Vec<bool>)>>,
     /// Jumperly patch J37: Wire and SPI2 transactions wait for the host instead of the board (J6 / J7).
@@ -132,7 +135,7 @@ impl SocBus {
             mmu: [0; MMU_ENTRIES], mmu_index: 0, mmu_power_ctrl: 0,
             periph: Peripherals::new(mac), code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES], board: Box::new(esp_soc::NoBoard), uart_pins: false,
             cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(), board_edges: false,
-            pin_watch: None, pwm_tap: None, slice_yield: false, rmt_tap: None, i2c_host: false, spi_host: false, notes: None,   // Jumperly patch J37
+            pin_watch: None, pwm_tap: None, slice_yield: false, soft_i2c: None, rmt_tap: None, i2c_host: false, spi_host: false, notes: None,   // Jumperly patch J37
         }
     }
 
@@ -145,6 +148,7 @@ impl SocBus {
 
     /// Jumperly patch J37: a GPIO or IO_MUX register changed: record pin states, end the slice.
     pub(crate) fn note_pin_write(&mut self) {
+        esp_soc::soft_i2c::SoftI2cBus::note_soft_i2c(self);   // Jumperly patch J57: before the pins are looked at
         if let Some(w) = &mut self.pin_watch {
             if w.check(&self.periph, self.cycles) { self.slice_yield = true; }
         }

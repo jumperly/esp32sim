@@ -86,6 +86,9 @@ pub struct PinWatch {
     pub events: Vec<(u64, u8, u32)>,
     /// Jumperly patch J56: the pads that carry a chip select of a GP-SPI
     selects: u64,
+    /// Jumperly patch J57: the pads of a software I2C transaction with a target of the circuit, and
+    /// the state each shows meanwhile (`SoftPads::hidden`)
+    pub hidden: Vec<(u8, u32)>,
 }
 
 impl PinWatch {
@@ -93,7 +96,7 @@ impl PinWatch {
         let mut last = [0; PINS];
         for (pin, s) in last.iter_mut().enumerate() { *s = pin_state(p, pin); }
         let selects = (0..PINS).filter(|&pin| is_select(last[pin])).fold(0, |m, pin| m | 1 << pin);
-        PinWatch { mask, last, events: Vec::new(), selects }
+        PinWatch { mask, last, events: Vec::new(), selects, hidden: Vec::new() }
     }
 
     /// Record every watched pin whose state changed since the last check; true if any did.
@@ -109,7 +112,8 @@ impl PinWatch {
         let mut changed = false;
         for pin in 0..PINS {
             if self.mask & pads & (1u64 << pin) == 0 { continue; }
-            let s = pin_state(p, pin);
+            let hidden = self.hidden.iter().find(|h| usize::from(h.0) == pin);
+            let s = hidden.map_or_else(|| pin_state(p, pin), |h| h.1);
             if s != self.last[pin] {
                 self.last[pin] = s;
                 self.selects = self.selects & !(1 << pin) | u64::from(is_select(s)) << pin;
@@ -232,6 +236,17 @@ impl Peripherals {
     /// Jumperly patch J56: the (CLK, MOSI, MISO) pads of SPI2.
     pub fn spi_pads(&self) -> [Option<u8>; 3] {
         ChipPins::C6.routes(&self.gpio, &self.io_mux).spi_pads([SPI2_SIGNALS[0], SPI2_SIGNALS[1], SPI2_SIGNALS[2]], SPI2_NATIVE)
+    }
+}
+
+/// Jumperly patch J57: software I2C on the pads (`esp_soc::soft_i2c`).
+impl esp_soc::soft_i2c::SoftI2cBus for crate::bus::SocBus {
+    const SOFT_PADS: u64 = esp_soc::pins::ChipPins::C6.valid;
+    fn soft_pads(&mut self) -> &mut Option<esp_soc::soft_i2c::SoftPads> { &mut self.soft_i2c }
+    fn pad_state(&self, pin: u8) -> u32 { pin_state(&self.periph, usize::from(pin)) }
+    fn hide_pads(&mut self, pads: Vec<(u8, u32)>) {
+        if let Some(w) = &mut self.pin_watch { w.hidden = pads; }
+        self.slice_yield = true;
     }
 }
 
