@@ -80,6 +80,9 @@ pub struct SocBus {
     pub i2c_host: bool,
     pub spi_host: bool,
     pub(crate) slice_yield: bool,
+    /// Jumperly patch J57: the pads of the circuit's I2C targets, for a program that does I2C on them
+    /// itself (`crate::jumperly`).
+    pub soft_i2c: Option<esp_soc::soft_i2c::SoftPads>,
     pub debug: esp_soc::DebugFlags,
     /// Software TLB: the last resolved mapping per 64 KiB page, so loads, stores and fetches skip
     /// the address-range walk and the flash MMU. Cleared whenever the MMU changes.
@@ -218,7 +221,7 @@ impl SocBus {
             ble: Default::default(),
             sram: vec![0; SRAM_SIZE], irom: vec![0; (IROM_MASK_HIGH - IROM_MASK_LOW) as usize], drom: vec![0; (DROM_MASK_HIGH - DROM_MASK_LOW) as usize],
             rtc_fast: vec![0; 8192], rtc_slow: vec![0; 8192], flash: vec![0xff; flash_size], psram: vec![0; psram_size],
-            mmu: [MMU_INVALID; MMU_ENTRIES], periph: Peripherals::new(mac), board: Box::new(crate::board::Atech14::new()), uart_pins: false, cycles: 0, last_fault: None, spi2_dma_fault: None, irq_dirty: false, ena_latency: Default::default(), pin_watch: None, rmt_tap: None, pwm_tap: None, i2c_host: false, spi_host: false, slice_yield: false, gpio_events: None, debug: Default::default(), board_edges: true,
+            mmu: [MMU_INVALID; MMU_ENTRIES], periph: Peripherals::new(mac), board: Box::new(crate::board::Atech14::new()), uart_pins: false, cycles: 0, last_fault: None, spi2_dma_fault: None, irq_dirty: false, ena_latency: Default::default(), pin_watch: None, rmt_tap: None, pwm_tap: None, i2c_host: false, spi_host: false, slice_yield: false, soft_i2c: None, gpio_events: None, debug: Default::default(), board_edges: true,
             spi2_timing: false, spi2_scheduled: None, spi2_pins: None, spi3_dma_fault: None, spi3_pins: None,
             tlb: vec![TlbEntry::EMPTY; TLB_SIZE], page_ver: Vec::new(), ver_base: [0; 7], flash_epoch: BUS_EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32, code_blk: Vec::new(), tick_pending: 0, tick_budget: 0, defer_mmio: false, mmio_deferred: false, vq_violations: 0,
             approximate_cache: None, approximate_cache_pending: 0, approximate_cache_fast_internal: false, approximate_cache_inline: false,
@@ -969,6 +972,7 @@ impl Bus for SocBus {
 impl SocBus {
     /// Jumperly patch J2: a GPIO or IO_MUX register changed — record pin states, end the slice.
     pub(crate) fn note_pin_write(&mut self) {
+        esp_soc::soft_i2c::SoftI2cBus::note_soft_i2c(self);   // Jumperly patch J57: before the pins are looked at
         if let Some(w) = &mut self.pin_watch {
             if w.check(&self.periph, self.cycles) { self.slice_yield = true; }
         }

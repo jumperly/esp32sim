@@ -126,6 +126,9 @@ pub struct SocBus {
     pub i2c_host: bool,
     pub spi_host: bool,
     pub(crate) slice_yield: bool,
+    /// Jumperly patch J57: the pads of the circuit's I2C targets, for a program that does I2C on them
+    /// itself (`crate::jumperly`).
+    pub soft_i2c: Option<esp_soc::soft_i2c::SoftPads>,
 }
 
 impl SocBus {
@@ -141,7 +144,7 @@ impl SocBus {
             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
             periph: Peripherals::new(mac), board: Box::new(esp_soc::NoBoard), uart_pins: false, board_edges: false, pins_active: false,
             cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(),
-            pin_watch: None, rmt_tap: None, pwm_tap: None, i2c_host: false, spi_host: false, slice_yield: false,
+            pin_watch: None, rmt_tap: None, pwm_tap: None, i2c_host: false, spi_host: false, slice_yield: false, soft_i2c: None,
         }
     }
 
@@ -154,6 +157,7 @@ impl SocBus {
 
     /// Jumperly patch J9: a GPIO or IO_MUX register changed — record pin states, end the slice.
     pub(crate) fn note_pin_write(&mut self) {
+        esp_soc::soft_i2c::SoftI2cBus::note_soft_i2c(self);   // Jumperly patch J57: before the pins are looked at
         if let Some(w) = &mut self.pin_watch {
             if w.check(&self.periph, self.cycles) { self.slice_yield = true; }
         }

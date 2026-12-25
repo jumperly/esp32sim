@@ -582,8 +582,8 @@ transfer for the host (J7, J18, J28; the ESP8266's HSPI, J29) ends the slice and
 `esp32sim_bus_service` runs it. `esp32sim_bus_pending(e)` is 1 while one waits, else 0. A host
 with several boards in one circuit uses it to let the other boards reach this chip's time
 before serving the transaction, so a board answering as a SPI slave or I2C target does so from
-its state at that time (an AVR slave has reloaded SPDR in its interrupt). The ESP8266's soft I2C
-answers inside the slice and never waits.
+its state at that time (an AVR slave has reloaded SPDR in its interrupt). Software I2C answers
+inside the slice and never waits.
 
 Jumperly patch J56: `host_spi_bus(host, tx, tx_len, rx, rx_len)` gets the whole wire of a transfer.
 `tx` has one byte for each byte of time: the command and address phases, the whole bytes of the
@@ -639,6 +639,41 @@ CS_KEEP_ACTIVE (`SPI_TRANS_CS_KEEP_ACTIVE`) leaves the pad active for the next o
 
 `wasm/src/jumperly.rs` (`bus_host_tests`) checks the pads, the frame around a transfer, the phases
 and a receive by DMA on the S3, C3, C6 and the classic ESP32.
+
+## Software I2C
+
+Jumperly patch J57 (J29 on the ESP8266, which has no I2C controller). A program can be an I2C master
+on any two pads by moving them itself: MicroPython's `SoftI2C`, the software buses of display
+libraries, a sketch's own bit-banging. Its edges are 1 to 5 us apart and a target answers within half
+a bit, while a slice of the host is up to 1000 us, so the emulator plays the targets itself.
+
+| Export | Contract |
+| --- | --- |
+| `esp32sim_soft_i2c(e, sda, scl, on)` | Register (`on` nonzero) or drop a pair of pins whose nets carry I2C targets. The host may register every combination of the chip's pins on the two nets, and pairs may share a line; the clock the program pulls low after its START says whose transaction it is. 1 for a pin without an output driver, `sda == scl`, and a pin that is the other line of another pair. |
+
+With the I2C bridge on (`esp32sim_bus_host(e, 1, ...)`), START, bytes and STOP on a pair call
+`host_i2c(bus, op, arg)` during the run, as a controller's transaction does, with `bus` =
+`sda | scl << 8 | 1 << 16` (without bit 16 on the ESP8266). The program's pads read the target's ACK
+and data bits at once. A pad counts as low when the program drives it low, by the direction of the
+pad (`pinMode`) or by the latch of an open-drain pad; otherwise it is as the circuit last left it, so
+a bus without pull-ups, or a line somebody holds down, behaves as it does on a board.
+
+Outside a transaction the two pads are plain pins, which may also carry an SPI clock, a button or
+another board's line. Inside one the nets show them released, as with a controller:
+
+- op 4 marks a START before the nets hear of it. The host answers 1 when nobody but I2C targets
+  hears the two lines: nothing of the transaction is on the nets, up to STOP.
+- Otherwise (another board, another pin of this chip, a part that is no I2C target) the nets see the
+  START and the address, and the rest only if no target of this circuit acknowledges it.
+
+The slice ends where the pads go off the nets and where they come back, so the circuit is up to date
+before a transaction and the program right after it: the outputs of a port expander follow its STOP.
+Not modelled: clock stretching by a target, a second master in the middle of a transaction.
+
+`esp-soc/src/soft_i2c.rs` (the decoder and `SoftPads`), `wasm/src/chip.rs`
+(`software_i2c_on_the_pads_reaches_the_host`, by the registers of the S3, C3, C6 and the classic
+ESP32) and `esp8266/src/jumperly.rs` check it; in the monorepo MicroPython's `SoftI2C` does, on the
+five chips (`apps/web/src/sim/microPython.test.ts`).
 
 ## Chip temperature sensor
 
@@ -873,8 +908,9 @@ The Jumperly ABI (`wasm/src/chips/esp8266.rs`, `esp8266/src/jumperly.rs`):
   START, bytes and STOP on those pins during the run and calls `host_i2c(bus, op, arg)` as the
   hardware bridge does, with `bus = sda | scl << 8`; it drives SDA low in the chip's input for the
   targets' ACKs and read bits until the next SCL falling edge, combined with the level the circuit
-  gives the pin. The pair's pin events do not end the slice. No clock stretching. Returns 1 for
-  another chip, a pin above 15, `sda == scl` or a pin of another pair.
+  gives the pin. The pair's pin events do not end the slice, and the host keeps them off its nets;
+  START and STOP do end it (Jumperly patch J57). Otherwise as on the other chips ("Software I2C"
+  above). Returns 1 for a pin above 15, `sda == scl` or a pin that is the other line of another pair.
 - **HSPI** is host **1** of `host_spi_bus`: with the SPI bridge on, a transaction (`SPI.transfer`
   on GPIO12..15, function 2) waits until `esp32sim_bus_service`; `shiftOut` on the same pins stays
   pin events. The data phases follow the byte order bits SPIUWRBYO and SPIURDBYO, which MicroPython

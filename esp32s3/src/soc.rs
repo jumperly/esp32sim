@@ -215,6 +215,7 @@ impl esp_soc::SocBus for SocBus {
         self.irq_dirty = true;
         for area in self.debug.iter() { esp_periph::Dispatch::debug(&mut self.periph, area, true); }
         self.periph.misc.log_all = self.debug.has("mmio");
+        esp_soc::soft_i2c::SoftI2cBus::reset_soft_i2c(self);   // Jumperly patch J57
         self.note_pin_write();   // Jumperly patch J2: the reset released every pin; report it
         cause
     }

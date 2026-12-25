@@ -181,7 +181,7 @@ pub struct HostState {
     /// `GPIO_OUT & GPIO_ENABLE` as the PWM detector last saw it
     pub last_out: u32,
     /// the guest's open-drain drive (bit n: GPIOn driven low) as the I2C decoders last saw it
-    pub last_low: u32,
+    pub last_low: u64,
     /// the APB cycle FRC1 last ran out at (`SocBus::tick`)
     pub frc1_fired: u64,
     /// the divider the guest wrote to UARTn's CLKDIV since the last reset
@@ -199,7 +199,11 @@ pub struct HostState {
 }
 
 /// The guest's open-drain drive: GPIO0..15 with ENABLE set and OUT clear are driven low.
-fn driven_low(p: &Peripherals) -> u32 { p.gpio.enable & !p.gpio.out & 0xffff }
+fn driven_low(p: &Peripherals) -> u64 { u64::from(p.gpio.enable & !p.gpio.out & 0xffff) }
+
+/// Jumperly patch J57: no soft I2C pairs; `Wire` takes its pins from GPIO0..15 (`GPES`, `GPEC`), and
+/// without controllers `sda | scl << 8` is the bus.
+fn soft_i2c() -> SoftI2c { SoftI2c::new(0xffff, 0) }
 
 /// The SAR result words libphy's `read_sar_dout` reads (Blink image 0x4022c090: eight words at
 /// 0x60000D80..0x60000D9C, each `v = !word`, a sample of `(v & 0x700) + min(255, max(0, (v & 0xff)
@@ -269,16 +273,19 @@ impl SocBus {
             let low = driven_low(&self.periph) & i2c.pins();
             if low != self.jumperly.last_low {
                 self.jumperly.last_low = low;
-                let before = i2c.pulled();
-                i2c.update(low);
+                let (before, busy) = (i2c.pulled(), i2c.busy());
+                i2c.update(low, low);
                 moved = before ^ i2c.pulled();
+                // Jumperly patch J57: the slice ends at a START and at a STOP, so the circuit is up to
+                // date before the transaction and the chip after it (the outputs of a port expander).
+                if i2c.busy() != busy { self.slice_yield = true; }
             }
         }
         for pin in 0..16 { if moved & 1 << pin != 0 { self.apply_input(pin); } }
-        // a pin in `pwm` mode reports through the detector; the soft I2C pins report without
-        // ending the slice, since the decoders play the targets inline
+        // a pin in `pwm` mode reports through the detector; the edges of the soft I2C pins end no
+        // slice, since the decoders play the targets inline
         let skip = self.pwm_tap.as_ref().map_or(0, |d| d.pwm_pins());
-        let quiet = self.soft_i2c.as_ref().filter(|i| i.active()).map_or(0, |i| i.pins());
+        let quiet = self.soft_i2c.as_ref().filter(|i| i.active()).map_or(0, |i| i.pins()) as u32;
         if let Some(w) = &mut self.pin_watch {
             let before = w.events.len();
             if w.check(&self.periph, cycle, skip) & !quiet != 0 { self.slice_yield = true; self.pin_cut |= self.in_round; }
@@ -325,7 +332,7 @@ impl SocBus {
     pub fn set_soft_i2c(&mut self, sda: u8, scl: u8, on: bool) -> bool {
         if sda > 15 || scl > 15 || sda == scl { return false; }
         let low = driven_low(&self.periph);
-        let i2c = self.soft_i2c.get_or_insert_with(SoftI2c::default);
+        let i2c = self.soft_i2c.get_or_insert_with(soft_i2c);
         let pulled = i2c.pulled();
         let ok = i2c.set_pair(sda, scl, on, low);
         self.jumperly.last_low = low & i2c.pins();
@@ -336,7 +343,7 @@ impl SocBus {
     /// The I2C targets (`host_i2c`) for the soft I2C pairs, or none: the decoders stop and let go.
     pub fn set_soft_i2c_host(&mut self, host: Option<HostFn>) {
         let low = driven_low(&self.periph);
-        let i2c = self.soft_i2c.get_or_insert_with(SoftI2c::default);
+        let i2c = self.soft_i2c.get_or_insert_with(soft_i2c);
         // The bridge flag is set again by every host call; the decoders restart only when the
         // presence of the host changes, so a repeat keeps a transaction and its ACK pull.
         if i2c.host.is_some() == host.is_some() {
@@ -519,8 +526,8 @@ mod tests {
         let mut b = SocBus::new(4 << 20, [0; 6]);
         assert!(b.set_soft_i2c(4, 5, true));
         b.set_soft_i2c_host(host());
-        let (sda, scl) = (1u32 << 4, 1u32 << 5);
-        let drive = |b: &mut SocBus, low: u32| b.soft_i2c.as_mut().unwrap().update(low);
+        let (sda, scl) = (1u64 << 4, 1u64 << 5);
+        let drive = |b: &mut SocBus, low: u64| b.soft_i2c.as_mut().unwrap().update(low, low);
         // START, then the address byte 0xEC; the target pulls SDA for the ACK slot
         drive(&mut b, 0);
         drive(&mut b, sda);
@@ -633,6 +640,29 @@ mod tests {
         b.tick(40);
         let w = b.pin_watch.as_ref().unwrap();
         assert_eq!(w.events.iter().filter(|e| e.1 == 4).map(|e| e.0).collect::<Vec<_>>(), vec![100], "{:?}", w.events);
+    }
+
+    /// Jumperly patch J57: of a soft I2C transaction only its START and its STOP end the slice.
+    #[test]
+    fn a_soft_i2c_transaction_ends_the_slice_at_start_and_stop() {
+        use esp_soc::SocBus as _;
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        b.pin_watch = Some(PinWatch::new(&b.periph, (1 << PINS) - 1));
+        assert!(b.set_soft_i2c(4, 5, true));
+        b.set_soft_i2c_host(Some(Box::new(|_, op, _| u32::from(op < 2))));
+        let mut line = |pin: u32, high: bool| {
+            b.write32(GPIO + if high { 0x14 } else { 0x10 }, 1 << pin).unwrap();   // ENABLE_W1TC, W1TS
+            b.take_slice_yield()
+        };
+        let (sda, scl) = (4, 5);
+        assert!(line(sda, false), "START");
+        assert!(!line(scl, false));
+        for i in (0..8).rev() {
+            assert!(!line(sda, 0xecu8 >> i & 1 != 0) && !line(scl, true) && !line(scl, false));
+        }
+        assert!(!line(sda, true) && !line(scl, true) && !line(scl, false), "the ACK clock");
+        assert!(!line(sda, false) && !line(scl, true));
+        assert!(line(sda, true), "STOP");
     }
 
     /// Jumperly patch J35: FRC1 times the PWM detector's edges only while DPORT 0x00 bit 0 routes

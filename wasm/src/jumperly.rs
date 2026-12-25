@@ -489,14 +489,22 @@ pub unsafe extern "C" fn esp32sim_uart_baud(e: *mut Emu, port: u32) -> u32 {
     e.m.chip_mut().and_then(|c| c.uart_baud(port)).unwrap_or(0)
 }
 
-/// Jumperly patch J29: the ESP8266 has no I2C controller; `Wire` bit-bangs GPIO pins. Decode a
-/// software I2C master on `sda` / `scl` (GPIO0..15; a pair of pins on the nets of the circuit's
-/// I2C targets) when `on` is nonzero, or stop. While the I2C bridge is on (`esp32sim_bus_host`),
-/// the emulator plays the targets during the run: it calls `host_i2c(bus, op, arg)` with `bus` =
-/// `sda | scl << 8` at the START (address), each byte and the STOP, as the hardware bridge does,
-/// and drives SDA low for their ACKs and read bits until the next SCL falling edge, without
-/// ending the slice per edge. No clock stretching. Survives a chip reset. Returns 0, or 1 (another
-/// chip, a pin above 15, `sda == scl`, a pin of another pair).
+/// Decode a software I2C master on `sda` / `scl`, a pair of pins on the nets of the circuit's I2C
+/// targets, when `on` is nonzero, or stop: Jumperly patch J29 on the ESP8266, whose `Wire` bit-bangs
+/// GPIO0..15 for want of a controller, J57 on the other chips (MicroPython's `SoftI2C`, software
+/// buses of libraries). While the I2C bridge is on (`esp32sim_bus_host`), the emulator plays the
+/// targets during the run: it calls `host_i2c(bus, op, arg)` with `bus` = `sda | scl << 8`, plus
+/// `1 << 16` (`esp_soc::soft_i2c::SOFT_BUS`) on a chip that has controllers, at the address of a
+/// START, each byte and the STOP, as the hardware bridge does, and drives SDA low for their ACKs and
+/// read bits until the next SCL falling edge. On the ESP8266 the pin events of a pair end no slice
+/// (the host keeps them off its nets), START and STOP do. On the other chips op 4 marks each START,
+/// before the nets hear of it; when the host answers it with 1 (nobody but I2C targets hears the
+/// lines), the pads show both lines released until STOP, otherwise from the acknowledge of an address
+/// (`esp_soc::soft_i2c::SoftPads`); the slice ends where they go off the nets and where they come
+/// back. The pairs may be every combination of the chip's pins on the two nets: one whose clock the
+/// chip only listens to plays no master. No clock stretching. Survives a chip reset. Returns 0, or 1
+/// (a pin without an output driver, `sda == scl`, a pin that is the other line of another pair).
+///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access.
 #[no_mangle]
@@ -507,7 +515,7 @@ pub unsafe extern "C" fn esp32sim_soft_i2c(e: *mut Emu, sda: u32, scl: u32, on: 
         log(&format!("[emu] soft i2c: pins {sda}/{scl} out of range"));
         return 1;
     };
-    let Some(c) = e.m.chip_mut() else { log("[emu] soft i2c: ESP8266 only"); return 1 };
+    let Some(c) = e.m.chip_mut() else { return 1 };
     if !c.soft_i2c(sda, scl, on != 0) {
         log(&format!("[emu] soft i2c: pins SDA {sda} / SCL {scl} refused"));
         return 1;

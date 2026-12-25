@@ -26,6 +26,7 @@ pub mod pins;
 pub mod png;
 pub mod rom;
 pub mod soc;
+pub mod soft_i2c;   // Jumperly patch J29, J57
 pub mod uart;
 pub mod uart_tcp;
 pub mod usb_host;

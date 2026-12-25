@@ -10,8 +10,9 @@
 //!
 //! Register facts: ESP-IDF 5.5.5 as the Arduino-ESP32 3.3.12 core ships it
 //! (`tools/esp32c6-libs/3.3.12/include/soc/esp32c6/`).
-use crate::chip::{host_transfer, read_flash, write_efuse_mac, HostI2c, JumperlyChip, PwmEvent};
+use crate::chip::{host_transfer, read_flash, soft_i2c_host, write_efuse_mac, HostI2c, JumperlyChip, PwmEvent};
 use esp_periph::Dispatch;
+use esp_soc::soft_i2c::SoftI2cBus;
 use esp_soc::SocBus;
 use esp32c6::jumperly::{pin_state, PinWatch, PINS};
 
@@ -72,7 +73,14 @@ impl JumperlyChip for esp32c6::Machine {
     }
 
     /// A floating net reads low, as on the C3 (the export's contract).
-    fn gpio_set_input(&mut self, pin: u8, level: Option<bool>) { self.bus.gpio_set_input(pin, level.unwrap_or(false)); }
+    fn gpio_set_input(&mut self, pin: u8, level: Option<bool>) {
+        let level = level.unwrap_or(false);
+        let level = self.bus.soft_i2c_input(pin, level).unwrap_or(level);   // Jumperly patch J57
+        self.bus.gpio_set_input(pin, level);
+    }
+
+    /// Jumperly patch J57.
+    fn soft_i2c(&mut self, sda: u8, scl: u8, on: bool) -> bool { self.bus.set_soft_i2c(sda, scl, on) }
 
     /// The pad a matrix input reads; 255 for a bypassed signal (SIG_IN_SEL clear) and for an IN_SEL
     /// past GPIO30, which takes the constant inputs 0x38 and 0x3C.
@@ -146,6 +154,7 @@ impl JumperlyChip for esp32c6::Machine {
     /// purpose SPI (SOC_SPI_PERIPH_NUM 2 with SPI1 for the flash, soc_caps.h:400), as on the C3.
     fn bus_host(&mut self, i2c: bool, spi: bool) {
         self.bus.i2c_host = i2c;
+        self.bus.set_soft_i2c_host(i2c.then(soft_i2c_host));   // Jumperly patch J57
         let mut finished = self.bus.periph.i2c.set_defer(i2c);
         if finished { self.bus.periph.refresh_optional(I2C0_BLOCK); }
         self.bus.spi_host = spi;

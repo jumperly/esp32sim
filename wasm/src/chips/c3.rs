@@ -1,7 +1,8 @@
 //! Jumperly patch J28: the ESP32-C3 behind the Jumperly ABI (the bodies of the C3 branches of the
 //! J9 exports): two UARTs and USB-Serial/JTAG, PWM from LEDC, one I2C controller and the SPI2
 //! bridge; no host I2S, no octal flash (the trait's defaults).
-use crate::chip::{host_transfer, read_flash, write_efuse_mac, HostI2c, JumperlyChip, PwmEvent};
+use crate::chip::{host_transfer, read_flash, soft_i2c_host, write_efuse_mac, HostI2c, JumperlyChip, PwmEvent};
+use esp_soc::soft_i2c::SoftI2cBus;
 use esp_soc::SocBus;
 use esp32c3::jumperly::{pin_state, PinWatch, PINS};
 
@@ -37,7 +38,14 @@ impl JumperlyChip for esp32c3::Machine {
         self.bus.pin_watch.as_mut().map(|w| std::mem::take(&mut w.events)).unwrap_or_default()
     }
 
-    fn gpio_set_input(&mut self, pin: u8, level: Option<bool>) { self.bus.gpio_set_input(pin, level.unwrap_or(false)); }
+    fn gpio_set_input(&mut self, pin: u8, level: Option<bool>) {
+        let level = level.unwrap_or(false);
+        let level = self.bus.soft_i2c_input(pin, level).unwrap_or(level);   // Jumperly patch J57
+        self.bus.gpio_set_input(pin, level);
+    }
+
+    /// Jumperly patch J57.
+    fn soft_i2c(&mut self, sda: u8, scl: u8, on: bool) -> bool { self.bus.set_soft_i2c(sda, scl, on) }
 
     /// Jumperly patch J19: the C3 has SIG_IN_SEL at bit 6 and the pad in bits 0..4 (the S3: 7, 0..5).
     fn gpio_in_pin(&self, signal: u32) -> u32 {
@@ -84,6 +92,7 @@ impl JumperlyChip for esp32c3::Machine {
     /// One I2C controller and SPI2.
     fn bus_host(&mut self, i2c: bool, spi: bool) {
         self.bus.i2c_host = i2c;
+        self.bus.set_soft_i2c_host(i2c.then(soft_i2c_host));   // Jumperly patch J57
         let mut finished = self.bus.periph.i2c.set_defer(i2c);
         self.bus.spi_host = spi;
         if !spi { finished |= self.bus.finish_spi_host(&[]); }

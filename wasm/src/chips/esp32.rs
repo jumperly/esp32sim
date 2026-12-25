@@ -2,8 +2,9 @@
 //! and no USB-Serial/JTAG, PWM from LEDC, two I2C controllers, the HSPI (host 2) and VSPI (host 3)
 //! bridges, the host I2S receive side, the ADC pads on ADC1 and ADC2, the two DAC outputs and
 //! the ten touch pads; no octal flash (the trait's default).
-use crate::chip::{host_transfer, read_flash, HostI2c, JumperlyChip, PwmEvent};
+use crate::chip::{host_transfer, read_flash, soft_i2c_host, HostI2c, JumperlyChip, PwmEvent};
 use ::esp32::jumperly::{pin_state, PinWatch, PINS};
+use esp_soc::soft_i2c::SoftI2cBus;
 use esp_soc::SocBus;
 
 /// UART0..2; console port 3 (USB-Serial/JTAG on the S3 and C3) does not exist here.
@@ -43,8 +44,11 @@ impl JumperlyChip for ::esp32::Machine {
 
     /// A floating pad leaves the driven pads, so the strap at a reset takes its reset pull; before
     /// the first instruction an input also re-latches the power-on strap.
+    /// Jumperly patch J57.
+    fn soft_i2c(&mut self, sda: u8, scl: u8, on: bool) -> bool { self.bus.set_soft_i2c(sda, scl, on) }
+
     fn gpio_set_input(&mut self, pin: u8, level: Option<bool>) {
-        match level {
+        match self.bus.soft_i2c_input(pin, level == Some(true)).or(level) {   // Jumperly patch J57
             Some(level) => self.bus.gpio_set_input(pin, level),
             None => self.bus.gpio_float_input(pin),
         }
@@ -114,6 +118,7 @@ impl JumperlyChip for ::esp32::Machine {
     /// Two I2C controllers, HSPI and VSPI. A transfer the host still has finishes with 0xFF.
     fn bus_host(&mut self, i2c: bool, spi: bool) {
         self.bus.i2c_host = i2c;
+        self.bus.set_soft_i2c_host(i2c.then(soft_i2c_host));   // Jumperly patch J57
         let mut finished = false;
         for c in &mut self.bus.periph.i2c { finished |= c.set_defer(i2c); }
         self.bus.spi_host = spi;

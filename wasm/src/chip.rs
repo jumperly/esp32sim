@@ -87,10 +87,10 @@ pub(crate) trait JumperlyChip {
     /// Jumperly patch J29: the chip stopped and stays stopped until a reset (the ESP8266's
     /// modelled ROM stopped it): `esp32sim_run` returns stop code 8 instead of 0.
     fn halted(&self) -> bool { false }
-    /// Jumperly patch J29: decode a software I2C master on GPIO `sda` / `scl` (`on`) or stop; the
-    /// chip plays the circuit's targets through `host_i2c` itself. False for a chip with I2C
-    /// controllers (their bridge is `bus_host`) or pins it cannot take.
-    fn soft_i2c(&mut self, sda: u8, scl: u8, on: bool) -> bool { let _ = (sda, scl, on); false }
+    /// Jumperly patch J29, J57: decode a software I2C master on GPIO `sda` / `scl` (`on`) or stop; the
+    /// chip plays the circuit's targets through `host_i2c` itself while `bus_host` has I2C on. False
+    /// for pins it cannot take.
+    fn soft_i2c(&mut self, sda: u8, scl: u8, on: bool) -> bool;
     /// Jumperly patch J30: the die temperature the internal temperature sensor reports, in
     /// hundredths of a degree Celsius (25.00 until set), turning the sensor model on as Jumperly
     /// mode does; false, and nothing changed, outside -40.00..=125.00 or for a chip without the
@@ -190,6 +190,10 @@ impl esp_periph::i2c::I2cHost for HostI2c {
     fn stop(&mut self) { unsafe { host_i2c(self.bus, 3, 0); } }
 }
 
+/// The soft I2C decoders' targets (Jumperly patch J29, J57): `host_i2c` with the pair as the bus
+/// (`esp_soc::soft_i2c::Pair::bus`).
+pub(crate) fn soft_i2c_host() -> esp_soc::soft_i2c::HostFn { Box::new(|bus, op, arg| unsafe { host_i2c(bus, op, arg) }) }
+
 #[cfg(test)]
 mod tests {
     use crate::{esp32sim_delete, esp32sim_new, Emu};
@@ -272,7 +276,8 @@ mod tests {
         }
         let s3 = new("none");
         // SAFETY: the test owns the live emulator until it deletes it.
-        assert!(!unsafe { &mut *s3 }.m.chip_mut().unwrap().soft_i2c(4, 5, true), "the S3 has I2C controllers");
+        let c = unsafe { &mut *s3 }.m.chip_mut().unwrap();
+        assert!(c.soft_i2c(4, 5, true) && !c.soft_i2c(23, 5, true) && !c.soft_i2c(60, 5, false), "J57: beside its controllers");
         unsafe { esp32sim_delete(s3) };
 
         let c6 = new("esp32c6");
@@ -316,6 +321,139 @@ mod tests {
         assert!(c.set_pin_watch(u64::MAX));
         assert!(c.adc_set(0, 1000) && c.adc_set(6, 1000) && !c.adc_set(7, 1000), "ADC1 CH0..6 = GPIO0..6");
         unsafe { esp32sim_delete(c6) };
+    }
+
+    /// Jumperly patch J57: MicroPython's `SoftI2C.readfrom_mem(0x76, 0xd0, 1)` by the registers it
+    /// writes (ports/esp32/mphalport.h: `gpio_set_direction(pin, GPIO_MODE_INPUT_OUTPUT_OD)`, then
+    /// `gpio_set_level`), on every chip with I2C controllers: the host answers as on their bridge, the
+    /// pads read the target's bits, and only the address shows on the nets.
+    #[test]
+    fn software_i2c_on_the_pads_reaches_the_host() {
+        use crate::jumperly::{esp32sim_bus_host, esp32sim_gpio_set_input, esp32sim_jumperly_mode, esp32sim_soft_i2c};
+        use crate::machine::MachineKind;
+        use xtensa_lx7::Bus;
+        use std::{cell::{Cell, RefCell}, rc::Rc};
+        const OUT_W1TS: u32 = 0x8;
+        const OUT_W1TC: u32 = 0xc;
+        const ENABLE_W1TS: u32 = 0x24;
+        const IN: u32 = 0x3c;
+        fn bus(e: *mut Emu) -> &'static mut dyn Bus {
+            // SAFETY: the test owns the live emulator and drops the reference before it deletes it.
+            match &mut unsafe { &mut *e }.m {
+                MachineKind::S3(m) => &mut m.bus,
+                MachineKind::C3(m) => &mut m.bus,
+                MachineKind::C6(m) => &mut m.bus,
+                MachineKind::Esp32(m) => &mut m.bus,
+                _ => unreachable!(),
+            }
+        }
+        fn yields(e: *mut Emu) -> bool {
+            use esp_soc::SocBus;
+            // SAFETY: as above.
+            match &mut unsafe { &mut *e }.m {
+                MachineKind::S3(m) => m.bus.take_slice_yield(),
+                MachineKind::C3(m) => m.bus.take_slice_yield(),
+                MachineKind::C6(m) => m.bus.take_slice_yield(),
+                MachineKind::Esp32(m) => m.bus.take_slice_yield(),
+                _ => unreachable!(),
+            }
+        }
+        /// IDF v5.5.4 soc/<chip>: the board, GPIO, GPIO_PINn_REG, the pads' IO_MUX registers,
+        /// PIN_FUNC_GPIO, SDA and SCL.
+        type Chip = (&'static str, u32, u32, [u32; 2], u32, [u32; 2]);
+        let chips: [Chip; 4] = [
+            ("none", 0x6000_4000, 0x74, [0x6000_9004 + 4 * 8, 0x6000_9004 + 4 * 9], 1, [8, 9]),
+            ("esp32c3", 0x6000_4000, 0x74, [0x6000_9004 + 4 * 8, 0x6000_9004 + 4 * 9], 1, [8, 9]),
+            ("esp32c6", 0x6009_1000, 0x74, [0x6009_0004 + 4 * 22, 0x6009_0004 + 4 * 23], 1, [22, 23]),
+            ("esp32", 0x3ff4_4000, 0x88, [0x3ff4_907c, 0x3ff4_9080], 2, [21, 22]),
+        ];
+        for (board, gpio, pin_reg, mux, function, [sda, scl]) in chips {
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let alone = Rc::new(Cell::new(false));
+            let (l, a) = (log.clone(), alone.clone());
+            crate::set_native_bus_host(move |bus, op, arg| {
+                l.borrow_mut().push((bus, op, arg));
+                match op { 0 => u32::from(arg >> 1 == 0x76), 1 => 1, 2 => 0x58, 4 => u32::from(a.get()), _ => 0 }
+            }, |_, _, _| {});
+            let e = new(board);
+            // SAFETY: the test owns the live emulator until it deletes it.
+            unsafe {
+                assert_eq!(esp32sim_jumperly_mode(e), 0);
+                assert_eq!(esp32sim_soft_i2c(e, sda, scl, 1), 0, "{board}");
+                assert_eq!(esp32sim_soft_i2c(e, scl, 0, 1), 1, "{board}: SCL is SCL");
+                assert_eq!(esp32sim_bus_host(e, 1, 0), 0);
+                for pin in [sda, scl] { assert_eq!(esp32sim_gpio_set_input(e, pin, 1), 0); }
+            }
+            let b = bus(e);
+            for (i, pin) in [sda, scl].into_iter().enumerate() {
+                b.write32(mux[i], function << 12 | 1 << 9).unwrap();
+                b.write32(gpio + OUT_W1TS, 1 << pin).unwrap();
+                b.write32(gpio + pin_reg + 4 * pin, 1 << 2).unwrap();       // PAD_DRIVER: open drain
+                b.write32(gpio + ENABLE_W1TS, 1 << pin).unwrap();
+            }
+            let events = || {
+                // SAFETY: as above.
+                let c = unsafe { &mut *e }.m.chip_mut().unwrap();
+                c.take_pin_events().into_iter().map(|(_, pin, s)| (u32::from(pin), s & 3 == 3 || s & 2 == 0)).collect::<Vec<_>>()
+            };
+            events();
+            let line = |pin: u32, high: bool| bus(e).write32(gpio + if high { OUT_W1TS } else { OUT_W1TC }, 1 << pin).unwrap();
+            let reads = || bus(e).read32(gpio + IN).unwrap() >> sda & 1 != 0;
+            let start = || { line(sda, true); line(scl, true); line(sda, false); line(scl, false); };
+            let write = |byte: u32| {
+                for i in (0..8).rev() { line(sda, byte >> i & 1 != 0); line(scl, true); line(scl, false); }
+                line(sda, true);
+                line(scl, true);
+                let ack = !reads();
+                line(scl, false);
+                ack
+            };
+            start();
+            assert_eq!(events(), [(sda, false), (scl, false)], "{board}: START on the nets");
+            assert!(write(0xec), "{board}: acknowledged");
+            // 1, 1, 1, 0, 1, 1, 0, 0: SDA moves four times, seven clocks and the last rise
+            let seen = events();
+            assert_eq!(seen.iter().filter(|e| e.0 == sda).map(|e| e.1).collect::<Vec<_>>(), [true, false, true, false, true], "{board}");
+            assert_eq!(seen.iter().filter(|e| e.0 == scl).count(), 15, "{board}: {seen:?}");
+            assert!(write(0xd0));
+            start();
+            assert!(write(0xed));
+            let mut byte = 0;
+            for _ in 0..8 { line(scl, true); byte = byte << 1 | u32::from(reads()); line(scl, false); }
+            assert_eq!(byte, 0x58, "{board}: the target's bits on SDA");
+            line(sda, true);
+            line(scl, true);
+            line(scl, false);
+            line(sda, false);
+            line(scl, true);
+            line(sda, true);
+            assert!(events().is_empty(), "{board}: between the target and the chip");
+            let bus = sda | scl << 8 | 1 << 16;
+            let want = [(4, 0), (0, 0xec), (1, 0xd0), (4, 0), (0, 0xed), (2, 0), (3, 0)];
+            assert_eq!(*log.borrow(), want.map(|(op, arg)| (bus, op, arg)), "{board}");
+            // An address nobody has: every edge on the nets, as before the patch.
+            start();
+            assert!(!write(0x3c << 1), "{board}");
+            assert_eq!(events().iter().filter(|e| e.0 == scl).count(), 1 + 18, "{board}");
+            let stop = || { line(sda, false); line(scl, true); line(sda, true); };
+            stop();
+            events();
+            // Only I2C targets hear the lines: no edge at all, the slice ends at START and at STOP.
+            alone.set(true);
+            for (addr, ack) in [(0xec, true), (0x3c << 1, false)] {
+                line(sda, true);
+                line(scl, true);
+                yields(e);
+                line(sda, false);
+                assert!(yields(e), "{board}: START");
+                line(scl, false);
+                assert_eq!(write(addr), ack, "{board}");
+                assert!(!yields(e), "{board}: on the way");
+                stop();
+                assert!(yields(e) && events().is_empty(), "{board}: STOP");
+            }
+            unsafe { esp32sim_delete(e) };
+        }
     }
 
     /// Jumperly patch J44: the flash read gives the original bytes where a BLE controller hook
