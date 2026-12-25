@@ -18,10 +18,39 @@ macro_rules! fill_spi_w {
     }};
 }
 
+/// Jumperly patch J56: what the MOSI bytes of a transfer do not tell about its phases, which run
+/// command, address, dummy, MOSI data, MISO data: the bytes of the command and address phases, the
+/// whole bytes of the dummy phase, and whether MISO runs beside the MOSI data (USER.DOUTDIN). Dummy
+/// clocks beyond whole bytes do not count: ESP-IDF's master adds one or two of its own in half duplex
+/// to make up for the delay of the MISO path at high clock rates, which there is none of here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpiPhases { pub header: usize, pub dummy: usize, pub full_duplex: bool }
+
+/// Jumperly patch J56: a transfer as it goes over the wire, for a host that clocks it through a part:
+/// a MOSI byte for each byte of time (ones where the controller sends nothing) and the bytes of it
+/// the controller receives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpiWire { pub mosi: Vec<u8>, pub miso: std::ops::Range<usize> }
+
+impl SpiPhases {
+    /// The transfer that sends `tx` (command, address, data) and receives `rx_len` bytes.
+    pub fn wire(&self, tx: &[u8], rx_len: usize) -> SpiWire {
+        let (header, data) = tx.split_at(self.header.min(tx.len()));
+        let mut mosi = header.to_vec();
+        mosi.resize(header.len() + self.dummy, 0xff);
+        let start = mosi.len() + if self.full_duplex { 0 } else { data.len() };
+        mosi.extend_from_slice(data);
+        mosi.resize(mosi.len().max(start + rx_len), 0xff);
+        SpiWire { mosi, miso: start..start + rx_len }
+    }
+}
+
 /// One complete transfer waiting for the board attached to a GP-SPI host.
 pub struct GpSpiTransfer {
     pub tx: Vec<u8>,
     pub rx_len: usize,
+    /// Jumperly patch J56
+    pub phases: SpiPhases,
     data_len: usize,
     rx_word_base: usize,
 }
@@ -37,20 +66,42 @@ pub struct GpSpi { pub regs: RegRam, pub w: [u32; 16], pub int_raw: u32, pub int
                    pub dma_tx_pending: Option<u32>, pending: Option<GpSpiTransfer>,
                    /// Jumperly patch J7: a transfer waiting for the host (USR stays busy)
                    pub host_wait: Option<GpSpiTransfer>,
-                   /// MISO bytes of a finished transfer with DMA_RX_ENA: the bus scatters them through GDMA.
+                   /// MISO bytes of a finished transfer with DMA_RX_ENA, `rx_len` of them (absent input
+                   /// reads as ones, as in W0..W15): the bus scatters them through GDMA.
                    pub dma_rx: Option<Vec<u8>>,
-                   /// The chip's bus collects `dma_rx` and scatters it through its GDMA (the S31). Off,
-                   /// MISO always lands in W0..W15 as before, whatever DMA_RX_ENA says.
-                   pub dma_rx_divert: bool }
+                   /// The chip's bus collects `dma_rx` and scatters it through its GDMA (the S3, C3, C6
+                   /// and S31). Off (the P4), MISO always lands in W0..W15, whatever DMA_RX_ENA says.
+                   pub dma_rx_divert: bool,
+                   /// INT_RAW (0x3c) takes software writes (the C3, which has no INT_SET).
+                   pub int_raw_writable: bool,
+                   /// Jumperly patch J56: the last transfer ended with MISC.CS_KEEP_ACTIVE set
+                   cs_kept: bool }
 impl Default for GpSpi { fn default() -> Self { Self::new() } }
 
 impl GpSpi {
-    pub fn new() -> Self { GpSpi { regs: RegRam::new(), w: [0; 16], int_raw: 0, int_ena: 0, transfers: 0, log: false, host: 2, dma_tx_pending: None, pending: None, host_wait: None, dma_rx: None, dma_rx_divert: false } }
+    pub fn new() -> Self { GpSpi { regs: RegRam::new(), w: [0; 16], int_raw: 0, int_ena: 0, transfers: 0, log: false, host: 2, dma_tx_pending: None, pending: None, host_wait: None, dma_rx: None, dma_rx_divert: false, int_raw_writable: false, cs_kept: false } }
     /// The same block as GP-SPI `host` (2 or 3), for its log lines.
     pub fn with_host(host: u8) -> Self { GpSpi { host, ..Self::new() } }
     /// The bus collects DMA-received MISO (`dma_rx`) instead of W0..W15 (see `dma_rx_divert`).
     pub fn diverting_dma_rx(self) -> Self { GpSpi { dma_rx_divert: true, ..self } }
+    /// The C3's INT_RAW: SPI_TRANS_DONE_INT_RAW is R/W/WTC/SS there (soc/esp32c3 spi_reg.h:953 in
+    /// IDF v5.5.5 and v4.4.8; R/WTC/SS on the S3 and C6), and the C3 has no SPI_DMA_INT_SET_REG.
+    /// Its `spi_ll_set_int_stat` raises TRANS_DONE with `hw->dma_int_raw.trans_done = 1`
+    /// (hal/esp32c3/include/hal/spi_ll.h:1170-1173 in v5.5.5, :1056-1059 in v4.4.8), the kick the
+    /// queued-transfer ISR needs (see 0x44 below). Bits 21-31 are reserved and read 0
+    /// (SPI_APP1_INT_RAW, bit 20, is the highest: spi_reg.h:899-900 in v5.5.5 and v4.4.8).
+    pub fn with_writable_int_raw(self) -> Self { GpSpi { int_raw_writable: true, ..self } }
     pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
+    /// Jumperly patch J56: the level of chip select `n` (0..5) on its pad. MISC (0x20): CSn_DIS bit n,
+    /// MASTER_CS_POL bit 7 + n (1 = active high), CS_KEEP_ACTIVE bit 30 (soc/esp32c6 spi_reg.h:497-559
+    /// in IDF v5.5.4). Active from USR to the end of the transfer, and after it when the transfer
+    /// ended with CS_KEEP_ACTIVE (`SPI_TRANS_CS_KEEP_ACTIVE`: the next transfer goes on under it).
+    pub fn cs_level(&self, n: usize) -> bool {
+        let misc = self.regs.read(0x20);
+        let busy = self.pending.is_some() || self.host_wait.is_some();
+        let active = misc & (1 << n) == 0 && (busy || self.cs_kept);
+        active == (misc & (1 << (7 + n)) != 0)
+    }
     pub fn read(&self, off: u32) -> u32 {
         match off {
             0x00 => (self.regs.read(0) & !((1 << 23) | (1 << 24)))
@@ -65,6 +116,7 @@ impl GpSpi {
         match off {
             0x00 => { self.regs.write(0, v & !((1 << 23) | (1 << 24))); if v & (1 << 24) != 0 && self.pending.is_none() && self.host_wait.is_none() { self.transfer(); } }   // Jumperly patch J7
             0x34 => self.int_ena = v, 0x38 => self.int_raw &= !v,
+            0x3c if self.int_raw_writable => self.int_raw = v & 0x1f_ffff, // bits 0-20 only
             // SPI_DMA_INT_SET_REG (0x44, bit 12 SPI_TRANS_DONE_INT_SET: "the software set bit for
             // SPI_TRANS_DONE_INT"; components/soc/esp32s3/register/soc/spi_reg.h, IDF v5.5.2) raises
             // raw status. The IDF driver depends on it: spi_hal_init forces TRANS_DONE through
@@ -93,6 +145,11 @@ impl GpSpi {
             let bits = (user1 >> 27) + 1; let n = bits.div_ceil(8); let a = self.regs.read(0x04);
             for i in 0..n { tx.push((a >> (24 - 8 * i)) as u8); }
         }
+        let phases = SpiPhases {                                          // Jumperly patch J56
+            header: tx.len(),
+            dummy: if user & (1 << 29) != 0 { ((user1 & 0xff) + 1) as usize / 8 } else { 0 },
+            full_duplex: user & 1 != 0,
+        };
         let mut data_len = 0;
         if user & (1 << 27) != 0 {                                        // MOSI data phase from W0.. (or W8.. with HIGHPART)
             let n = data_bits.div_ceil(8) as usize;
@@ -107,7 +164,7 @@ impl GpSpi {
         }
         let rx_len = if user & (1 << 28) != 0 { data_bits.div_ceil(8) as usize } else { 0 };
         let rx_word_base = if user & (1 << 24) != 0 { 8 } else { 0 };
-        self.pending = Some(GpSpiTransfer { tx, rx_len, data_len, rx_word_base });
+        self.pending = Some(GpSpiTransfer { tx, rx_len, phases, data_len, rx_word_base });
     }
 
     pub fn has_pending_transfer(&self) -> bool { self.pending.is_some() }
@@ -165,6 +222,20 @@ impl GpSpi {
         self.int_raw |= 1 << 12;
     }
 
+    /// Jumperly patch J56: the MOSI phase of a waiting transfer when no GDMA OUT channel runs for the
+    /// controller. One that also receives goes on, sending zeros: true. ESP-IDF's master starts no OUT
+    /// channel for a transfer that only receives, but in full duplex it leaves USR_MOSI on
+    /// (`spi_hal_setup_trans`), and DMA_TX_ENA stays set from the last one that sent
+    /// (`s_spi_dma_prepare_data`, spi_master.c:748-773 in IDF v5.5.5). The controller clocks the bus
+    /// all the same and raises SPI_MST_TX_AFIFO_REMPTY_ERR (spi_reg.h, bit 18).
+    pub fn underflow_dma_tx(&mut self) -> bool {
+        let Some(transfer) = self.pending.as_mut().filter(|t| self.dma_tx_pending.is_some() && t.rx_len != 0) else { return false };
+        transfer.tx.resize(transfer.tx.len() + transfer.data_len, 0);
+        self.dma_tx_pending = None;
+        self.int_raw |= 1 << 18;
+        true
+    }
+
     /// The bus delivered the DMA data phase.
     pub fn complete_dma_tx(&mut self, data: &[u8]) {
         self.dma_tx_pending = None;
@@ -178,11 +249,16 @@ impl GpSpi {
     pub fn finish_transfer(&mut self, transfer: GpSpiTransfer, rx: &[u8]) {
         if transfer.rx_len != 0 {
             // DMA_CONF (0x30) bit 27 DMA_RX_ENA: MISO goes to the GDMA IN channel, not W0..W15.
-            if self.dma_rx_divert && self.regs.read(0x30) & (1 << 27) != 0 { self.dma_rx = Some(rx[..transfer.rx_len.min(rx.len())].to_vec()); }
+            if self.dma_rx_divert && self.regs.read(0x30) & (1 << 27) != 0 {
+                let mut data = rx[..transfer.rx_len.min(rx.len())].to_vec();
+                data.resize(transfer.rx_len, 0xff);
+                self.dma_rx = Some(data);
+            }
             else { fill_spi_w!(self.w, transfer.rx_word_base, transfer.rx_len, rx); }
         }
         if self.log { eprintln!("[spi{}] transfer tx={} rx={}: {:02x?} (dma_conf {:#x}, user {:#x})", self.host, transfer.tx.len(), transfer.rx_len, &transfer.tx[..transfer.tx.len().min(16)], self.regs.read(0x30), self.regs.read(0x10)); }
         self.transfers += 1;
+        self.cs_kept = self.regs.read(0x20) & (1 << 30) != 0;             // Jumperly patch J56
         self.int_raw |= 1 << 12;                                          // TRANS_DONE
     }
 }
@@ -307,6 +383,19 @@ mod tests {
         assert_eq!(spi.read(0x3c), 0, "INT_CLR clears it again");
         assert!(!spi.irq());
     }
+    /// The C3's INT_RAW takes the driver's read-modify-write; elsewhere a write leaves it alone.
+    #[test]
+    fn int_raw_write_raises_trans_done_only_where_it_is_writable() {
+        for writable in [false, true] {
+            let mut spi = if writable { GpSpi::new().with_writable_int_raw() } else { GpSpi::new() };
+            spi.write(0x34, 1 << 12);
+            spi.write(0x3c, spi.read(0x3c) | (1 << 12));
+            assert_eq!(spi.irq(), writable);
+            assert_eq!(spi.read(0x3c), if writable { 1 << 12 } else { 0 });
+            spi.write(0x3c, u32::MAX);
+            assert_eq!(spi.read(0x3c), if writable { 0x1f_ffff } else { 0 }, "reserved bits read 0");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -341,14 +430,24 @@ mod octal_timing_tests {
     }
     #[test]
     fn dma_rx_ena_keeps_miso_in_the_buffer_unless_the_bus_diverts_it() {
-        // S3/C3/C6/P4 buses do not collect `dma_rx`: their MISO must stay in W0..W15.
+        // The P4's bus does not collect `dma_rx`: its MISO must stay in W0..W15.
         for divert in [false, true] {
             let mut spi = GpSpi { dma_rx_divert: divert, ..GpSpi::new() };
             spi.write(0x30, 1 << 27);                                     // DMA_RX_ENA
-            let t = GpSpiTransfer { tx: vec![0x9f], rx_len: 2, data_len: 0, rx_word_base: 0 };
+            let t = GpSpiTransfer { tx: vec![0x9f], rx_len: 2, phases: SpiPhases::default(), data_len: 0, rx_word_base: 0 };
             spi.finish_transfer(t, &[0x12, 0x34]);
             if divert { assert_eq!(spi.dma_rx.as_deref(), Some(&[0x12, 0x34][..])); }
             else { assert_eq!(spi.dma_rx, None); assert_eq!(spi.read(0x98) & 0xffff, 0x3412); }
+        }
+    }
+    #[test]
+    fn dma_rx_is_the_transfer_length_with_absent_input_as_ones() {
+        for (rx, expected) in [(&[0x12][..], &[0x12, 0xff, 0xff][..]), (&[1, 2, 3, 4][..], &[1, 2, 3][..])] {
+            let mut spi = GpSpi::new().diverting_dma_rx();
+            spi.write(0x30, 1 << 27);
+            spi.finish_transfer(GpSpiTransfer { tx: vec![], rx_len: 3, phases: SpiPhases::default(), data_len: 0, rx_word_base: 0 }, rx);
+            assert_eq!(spi.dma_rx.as_deref(), Some(expected));
+            assert_eq!(spi.w, [0; 16], "W0..W15 keep their contents");
         }
     }
 

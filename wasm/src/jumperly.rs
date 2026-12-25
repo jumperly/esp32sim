@@ -460,6 +460,21 @@ pub unsafe extern "C" fn esp32sim_uart_pins(e: *mut Emu, port: u32) -> u32 {
     u32::from(tx.unwrap_or(255)) | u32::from(rx.unwrap_or(255)) << 8
 }
 
+/// Jumperly patch J56: the pads of GP-SPI `host` (as `host_spi_bus` numbers it: 2 and 3, 1 for the
+/// ESP8266's HSPI), through the GPIO matrix or on its IO_MUX pads, as `clk | mosi << 8 | miso << 16`
+/// with 255 for none (another controller too). They do not depend on the phases of a transfer.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_spi_pins(e: *mut Emu, host: u32) -> u32 {
+    // SAFETY: the caller provides exclusive access to a live emulator.
+    let e = unsafe { &mut *e };
+    let host = host.min(255) as u8;
+    let pads = e.m.chip_mut().map_or([None; 3], |c| c.spi_pads(host));
+    pads.iter().rev().fold(0, |word, pad| word << 8 | u32::from(pad.unwrap_or(255)))
+}
+
 /// Jumperly patch J21: the baud UART `port` is set to (its clock source and dividers), 0 when it is
 /// not configured or there is no such port (S3 and classic ESP32: 0..2; C3 and, Jumperly patch J37,
 /// C6: 0, 1).
@@ -762,5 +777,280 @@ mod bus_host_tests {
         assert_eq!(unsafe { esp32sim_bus_service(e) }, 0);
         assert_eq!(seen.borrow().len(), 2);
         unsafe { esp32sim_delete(e) };
+    }
+
+    /// A bare machine of `board`, ours until `esp32sim_delete`.
+    fn emulator(board: &str) -> *mut Emu {
+        // SAFETY: the board name is readable for the call.
+        let e = unsafe { esp32sim_new(board.as_ptr(), board.len(), 4, 0) };
+        assert!(!e.is_null(), "{board}");
+        e
+    }
+    /// Run `$body` with the bus of whatever chip `$e` has.
+    macro_rules! on_bus {
+        ($e:expr, $bus:ident => $body:expr) => {{
+            use crate::machine::MachineKind;
+            // SAFETY: the test owns the live emulator.
+            match &mut unsafe { &mut *$e }.m {
+                MachineKind::S3(m) => { let $bus = &mut m.bus; $body }
+                MachineKind::C3(m) => { let $bus = &mut m.bus; $body }
+                MachineKind::C6(m) => { let $bus = &mut m.bus; $body }
+                MachineKind::Esp32(m) => { let $bus = &mut m.bus; $body }
+                MachineKind::Esp8266(m) => { let $bus = &mut m.bus; $body }
+                _ => panic!("no such chip here"),
+            }
+        }};
+    }
+    fn poke(e: *mut Emu, writes: &[(u32, u32)]) {
+        use xtensa_lx7::bus::Bus;
+        for &(addr, value) in writes { on_bus!(e, bus => bus.write32(addr, value).unwrap()); }
+    }
+    fn peek(e: *mut Emu, addr: u32) -> u32 {
+        use xtensa_lx7::bus::Bus;
+        on_bus!(e, bus => bus.read32(addr).unwrap())
+    }
+
+    /// Jumperly patch J56: `esp32sim_spi_pins` names the CLK, MOSI and MISO pads of a GP-SPI on every
+    /// chip before a transfer runs: the pads the GPIO matrix routes, and the IO_MUX pads, where
+    /// ESP-IDF's `spi_bus_initialize` (MicroPython's `SPI`) puts a bus on the controller's own pins
+    /// and leaves the matrix alone.
+    #[test]
+    fn spi_pins_are_the_pads_of_the_matrix_or_of_the_io_mux() {
+        const NONE: u32 = 0xff_ffff;
+        const MATRIX: [u32; 3] = [4, 5, 8];
+        let word = |[clk, mosi, miso]: [u32; 3]| clk | mosi << 8 | miso << 16;
+        // SAFETY: every emulator is live until its delete.
+        let pins = |e, host| unsafe { esp32sim_spi_pins(e, host) };
+        // IO_MUX register of GPIO0, GPIO block, SIG_IN_SEL; signals and native pads as CLK, MOSI, MISO; the pads' function.
+        for (board, host, mux, gpio, sig_in_sel, signals, native, function) in [
+            ("none", 2, 0x6000_9004, 0x6000_4000, 1 << 7, [101, 103, 102], Some([12, 11, 13]), 4),
+            ("none", 2, 0x6000_9004, 0x6000_4000, 1 << 7, [101, 103, 102], Some([36, 35, 37]), 2),
+            ("none", 3, 0x6000_9004, 0x6000_4000, 1 << 7, [66, 68, 67], None, 0),
+            ("esp32c3", 2, 0x6000_9004, 0x6000_4000, 1 << 6, [63, 65, 64], Some([6, 7, 2]), 2),
+            ("esp32c6", 2, 0x6009_0004, 0x6009_1000, 1 << 7, [63, 65, 64], Some([6, 7, 2]), 2),
+        ] {
+            let e = emulator(board);
+            assert_eq!(pins(e, host), NONE, "{board}: no SPI on any pad after the reset");
+            if let Some(native) = native {
+                poke(e, &native.map(|pin| (mux + 4 * pin, function << 12 | 1 << 9)));
+                assert_eq!(pins(e, host), word(native), "{board}: the IO_MUX pads of SPI{host}");
+                poke(e, &native.map(|pin| (mux + 4 * pin, 1 << 12 | 1 << 9)));
+                assert_eq!(pins(e, host), NONE, "{board}: GPIO again");
+            }
+            poke(e, &MATRIX.map(|pin| (mux + 4 * pin, 1 << 12 | 1 << 9)));
+            poke(e, &[(gpio + 0x554 + 4 * MATRIX[0], signals[0]), (gpio + 0x554 + 4 * MATRIX[1], signals[1])]);
+            assert_eq!(pins(e, host), word([MATRIX[0], MATRIX[1], 255]), "{board}: a bus without MISO");
+            poke(e, &[(gpio + 0x154 + 4 * signals[2], sig_in_sel | MATRIX[2])]);
+            assert_eq!(pins(e, host), word(MATRIX), "{board}: the matrix pads of SPI{host}");
+            assert_eq!((pins(e, 5 - host), pins(e, 1), pins(e, 256)), (NONE, NONE, NONE), "{board}: the others");
+            // SAFETY: nothing uses the emulator any more.
+            unsafe { esp32sim_delete(e) };
+        }
+
+        // The classic ESP32: IO_MUX registers by name (io_mux_reg.h), VSPI on 18 / 23 / 19 and HSPI on
+        // 14 / 13 / 12 with function 1; HSPICLK 8, HSPID 10, HSPIQ 9 through the matrix.
+        let e = emulator("esp32");
+        assert_eq!((pins(e, 2), pins(e, 3)), (NONE, NONE));
+        poke(e, &[0x70, 0x8c, 0x74].map(|pad| (0x3ff4_9000 + pad, 1 << 12 | 1 << 9)));
+        assert_eq!((pins(e, 2), pins(e, 3)), (NONE, word([18, 23, 19])));
+        poke(e, &[0x30, 0x38, 0x34].map(|pad| (0x3ff4_9000 + pad, 1 << 12 | 1 << 9)));
+        assert_eq!((pins(e, 2), pins(e, 3)), (word([14, 13, 12]), word([18, 23, 19])));
+        poke(e, &[0x30, 0x38, 0x34, 0x24, 0x28, 0x2c].map(|pad| (0x3ff4_9000 + pad, 2 << 12 | 1 << 9)));
+        poke(e, &[(0x3ff4_4530 + 4 * 25, 8), (0x3ff4_4530 + 4 * 26, 10), (0x3ff4_4130 + 4 * 9, 1 << 7 | 27)]);
+        assert_eq!((pins(e, 2), pins(e, 3)), (word([25, 26, 27]), word([18, 23, 19])));
+        assert_eq!(pins(e, 1), NONE);
+        // SAFETY: nothing uses the emulator any more.
+        unsafe { esp32sim_delete(e) };
+
+        // The ESP8266: HSPI is host 1, its pads GPIO14 / 13 / 12 with function 2 and no other.
+        let e = emulator("esp8266");
+        assert_eq!(pins(e, 1), NONE);
+        poke(e, &[0x0c, 0x08, 0x04].map(|pad| (0x6000_0800 + pad, 2 << 4)));
+        assert_eq!((pins(e, 1), pins(e, 2)), (word([14, 13, 12]), NONE));
+        poke(e, &[(0x6000_0804, 3 << 4)]);
+        assert_eq!(pins(e, 1), word([14, 13, 255]), "GPIO12 is a plain pin");
+        // SAFETY: nothing uses the emulator any more.
+        unsafe { esp32sim_delete(e) };
+    }
+
+    /// Jumperly patch J56: a chip select the controller drives itself (`spics_io_num` of ESP-IDF's
+    /// `spi_bus_add_device`, `SPI.setHwCs(true)` of Arduino) is on its pad, through the matrix and as the
+    /// IO_MUX function: idle until USR, active until the host has answered, and after that while the
+    /// transfer ended with CS_KEEP_ACTIVE; its polarity and its disable bit count. The host gets both
+    /// edges as pin events, the first before the transfer.
+    #[test]
+    fn a_hardware_chip_select_frames_the_transfer_on_its_pad() {
+        const OUT: u32 = 1;
+        const ENABLE: u32 = 2;
+        set_native_bus_host(|_, _, _| 0, |_, _, _| {});
+        // The registers of a controller: base, USER, its MOSI and enable bits, the CS register, bit of CS_POL 0, CMD.USR.
+        let gp = |base: u32| (base, base + 0x10, 1 << 27, base + 0x20, 7, 24);
+        let classic = |base: u32| (base, base + 0x1c, 1 << 27, base + 0x34, 6, 18);
+        const S3_MUX: u32 = 0x6000_9004;
+        const S3_OUT_SEL: u32 = 0x6000_4554;
+        for (board, (cmd, user, mosi, cs, polarity, usr), pad, signal, wiring) in [
+            ("none", gp(0x6002_4000), 21, 110, vec![(S3_MUX + 4 * 21, 1 << 12), (S3_OUT_SEL + 4 * 21, 110)]),
+            ("none", gp(0x6002_4000), 10, 110, vec![(S3_MUX + 4 * 10, 4 << 12)]),
+            ("none", gp(0x6002_4000), 34, 110, vec![(S3_MUX + 4 * 34, 2 << 12)]),
+            ("none", gp(0x6002_5000), 7, 71, vec![(S3_MUX + 4 * 7, 1 << 12), (S3_OUT_SEL + 4 * 7, 71)]),
+            ("esp32c3", gp(0x6002_4000), 3, 68, vec![(S3_MUX + 4 * 3, 1 << 12), (S3_OUT_SEL + 4 * 3, 68)]),
+            ("esp32c3", gp(0x6002_4000), 10, 68, vec![(S3_MUX + 4 * 10, 2 << 12)]),
+            ("esp32c6", gp(0x6008_1000), 21, 68, vec![(0x6009_0004 + 4 * 21, 1 << 12), (0x6009_1554 + 4 * 21, 68)]),
+            ("esp32c6", gp(0x6008_1000), 16, 68, vec![(0x6009_0004 + 4 * 16, 2 << 12)]),
+            ("esp32", classic(0x3ff6_4000), 15, 11, vec![(0x3ff4_903c, 1 << 12)]),
+            ("esp32", classic(0x3ff6_5000), 5, 68, vec![(0x3ff4_906c, 1 << 12)]),
+            ("esp32", classic(0x3ff6_5000), 25, 68, vec![(0x3ff4_9024, 2 << 12), (0x3ff4_4530 + 4 * 25, 68)]),
+        ] {
+            let e = emulator(board);
+            // SAFETY: the emulator is live until its delete.
+            unsafe { &mut *e }.m.chip_mut().unwrap().jumperly_mode();
+            // SAFETY: as above.
+            assert_eq!(unsafe { esp32sim_bus_host(e, 0, 1) }, 0);
+            // SAFETY: as above.
+            let state = || unsafe { esp32sim_pin_state(e, pad) };
+            // SAFETY: as above.
+            let events = || unsafe { &mut *e }.m.chip_mut().unwrap().take_pin_events().iter().map(|&(_, pin, s)| (u32::from(pin), s & (OUT | ENABLE))).collect::<Vec<_>>();
+            let start = || poke(e, &[(user, mosi), (cmd, 1 << usr)]);
+            // SAFETY: as above.
+            let answer = || assert_eq!(unsafe { esp32sim_bus_service(e) }, 1);
+            let of = format!("{board} GPIO{pad}");
+            poke(e, &[(cs, 0x3e)]);                                                // CS0 alone
+            poke(e, &wiring);
+            assert_eq!((state() & (OUT | ENABLE), state() >> 16), (OUT | ENABLE, signal), "{of}: idle high");
+            events();
+            start();
+            assert_eq!(events(), [(pad, ENABLE)], "{of}: low before the host has the transfer");
+            answer();
+            assert_eq!(events(), [(pad, OUT | ENABLE)], "{of}: high after it");
+            poke(e, &[(cs, 0x3e | 1 << 30)]);                                      // SPI_TRANS_CS_KEEP_ACTIVE
+            start();
+            answer();
+            poke(e, &[(cs, 0x3e)]);
+            assert_eq!(state() & (OUT | ENABLE), ENABLE, "{of}: held for the next transfer");
+            start();
+            answer();
+            assert_eq!(events(), [(pad, ENABLE), (pad, OUT | ENABLE)], "{of}: one frame of two transfers");
+            poke(e, &[(cs, 0x3e | 1 << polarity)]);                                // active high
+            assert_eq!(events(), [(pad, ENABLE)], "{of}: idle low at once");
+            start();
+            assert_eq!(state() & (OUT | ENABLE), OUT | ENABLE, "{of}: active high");
+            answer();
+            poke(e, &[(cs, 0x3f)]);                                                // CS0_DIS
+            events();
+            start();
+            answer();
+            assert_eq!((events(), state() & (OUT | ENABLE)), (vec![], OUT | ENABLE), "{of}: a disabled select");
+            // SAFETY: nothing uses the emulator any more.
+            unsafe { esp32sim_delete(e) };
+        }
+    }
+
+    /// Jumperly patch J56: the host clocks the whole transfer, the command, address and dummy phases
+    /// included (a part takes its register from them), and the chip keeps its own MISO phase of the
+    /// answer: beside the MOSI data in full duplex, after it in half duplex. A dummy phase counts in
+    /// whole bytes.
+    #[test]
+    fn the_host_sees_the_whole_wire_and_the_chip_takes_its_miso_phase() {
+        use std::{cell::RefCell, rc::Rc};
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let s = seen.clone();
+        set_native_bus_host(|_, _, _| 0, move |_, tx, rx| {
+            s.borrow_mut().push(tx.to_vec());
+            for (i, r) in rx.iter_mut().enumerate() { *r = 0x50 + i as u8; }
+        });
+        const COMMAND: u32 = 1 << 31;
+        const ADDR: u32 = 1 << 30;
+        const DUMMY: u32 = 1 << 29;
+        const MISO: u32 = 1 << 28;
+        const MOSI: u32 = 1 << 27;
+        const FULL: u32 = 1;
+        // The registers of a controller and the bits of its lengths: USER, USER1 and the shift of the
+        // address length in it, USER2, W0, CMD.USR; the writes that set `n` bytes of data.
+        struct Regs { user: u32, user1: u32, addr_shift: u32, user2: u32, w0: u32, usr: u32, len: fn(u32) -> Vec<(u32, u32)> }
+        let gp = || Regs { user: 0x10, user1: 0x14, addr_shift: 27, user2: 0x18, w0: 0x98, usr: 24, len: |n| vec![(0x1c, 8 * n - 1)] };
+        let classic = || Regs { user: 0x1c, user1: 0x20, addr_shift: 26, user2: 0x24, w0: 0x80, usr: 18, len: |n| vec![(0x28, 8 * n - 1), (0x2c, 8 * n - 1)] };
+        let hspi = || Regs { user: 0x1c, user1: 0x20, addr_shift: 26, user2: 0x24, w0: 0x40, usr: 18, len: |_| vec![] };
+        for (board, base, r) in [
+            ("none", 0x6002_4000, gp()), ("none", 0x6002_5000, gp()), ("esp32c3", 0x6002_4000, gp()),
+            ("esp32c6", 0x6008_1000, gp()), ("esp32", 0x3ff6_4000, classic()), ("esp32", 0x3ff6_5000, classic()),
+            ("esp8266", 0x6000_0100, hspi()),
+        ] {
+            let e = emulator(board);
+            // SAFETY: the emulator is live until its delete.
+            assert_eq!(unsafe { esp32sim_bus_host(e, 0, 1) }, 0);
+            for (what, phases, dummy, bytes, wire, got) in [
+                ("command, one byte both ways", COMMAND | MOSI | MISO | FULL, 0, 1, vec![0xd0, 0x3a], 0x51),
+                ("address, 9 dummy clocks, two bytes read", ADDR | DUMMY | MISO, 9, 2, vec![0x88, 0xff, 0xff, 0xff], 0x5352),
+                ("a byte written, then one read", MOSI | MISO, 0, 1, vec![0x3a, 0xff], 0x51),
+                ("address and data written", ADDR | MOSI, 0, 2, vec![0x88, 0x3a, 0x3b], 0x3b3a),
+                ("no phase but the data", MOSI | MISO | FULL, 0, 2, vec![0x3a, 0x3b], 0x5150),
+            ] {
+                let mut user1 = (7 << r.addr_shift) | (u32::max(dummy, 1) - 1);
+                if board == "esp8266" { user1 |= (8 * bytes - 1) << 17 | (8 * bytes - 1) << 8; }
+                let mut writes = vec![(r.user, phases), (r.user1, user1), (r.user2, 7 << 28 | 0xd0), (0x04, 0x88 << 24), (r.w0, 0x3b3a)];
+                writes.extend((r.len)(bytes));
+                writes.push((0, 1 << r.usr));
+                poke(e, &writes.iter().map(|&(reg, v)| (base + reg, v)).collect::<Vec<_>>());
+                // SAFETY: as above.
+                assert_eq!(unsafe { esp32sim_bus_service(e) }, 1, "{board} {base:#x}: {what}");
+                assert_eq!(seen.borrow_mut().pop().unwrap(), wire, "{board} {base:#x}: {what}");
+                assert_eq!(peek(e, base + r.w0) & ((1 << (8 * bytes)) - 1), got, "{board} {base:#x}: {what}");
+            }
+            // SAFETY: nothing uses the emulator any more.
+            unsafe { esp32sim_delete(e) };
+        }
+    }
+
+    /// Jumperly patch J56: the host's MISO bytes of a transfer that receives by DMA (DMA_CONF bit 27,
+    /// DMA_RX_ENA, as every transfer of ESP-IDF's master on a DMA bus) fill the GDMA IN chain, as the
+    /// board's bytes do, and W0..W15 keep their contents; turning the bridge off ends a waiting one
+    /// with 0xFF in the same buffer. A transfer that only receives runs without a GDMA OUT channel too:
+    /// in full duplex ESP-IDF's master leaves USR_MOSI on for it, and DMA_TX_ENA of the last one that sent.
+    #[test]
+    fn the_hosts_miso_reaches_the_dma_buffer() {
+        use std::{cell::RefCell, rc::Rc};
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let s = seen.clone();
+        set_native_bus_host(|_, _, _| 0, move |_, tx, rx| {
+            s.borrow_mut().push(tx.to_vec());
+            for (i, r) in rx.iter_mut().enumerate() { *r = 0x50 + i as u8; }
+        });
+        // SPI2, IN_PERI_SEL_CH0, IN_LINK_CH0, internal RAM
+        for (board, spi, select, link, ram) in [
+            ("none", 0x6002_4000, 0x6003_f048, 0x6003_f020, 0x3fc9_0000),
+            ("esp32c3", 0x6002_4000, 0x6003_f0a0, 0x6003_f080, 0x3fc9_0000),
+            ("esp32c6", 0x6008_1000, 0x6008_00a0, 0x6008_0080, 0x4081_0000),
+        ] {
+            let e = emulator(board);
+            // SAFETY: the emulator is live until its delete.
+            assert_eq!(unsafe { esp32sim_bus_host(e, 0, 1) }, 0);
+            let receive_with = |user, dma_conf| poke(e, &[
+                (ram, 1 << 31 | 4), (ram + 4, ram + 0x100), (ram + 8, 0),            // one descriptor of 4 bytes
+                (select, 0), (link, 1 << 22 | (ram & 0xf_ffff)),                       // SPI2's trigger, INLINK_START
+                (spi + 0x98, 0x1234_5678), (spi + 0x10, user), (spi + 0x1c, 31),       // W0; USER; 32 bits
+                (spi + 0x38, u32::MAX), (spi + 0x30, dma_conf), (spi, 1 << 24),        // INT_CLR, DMA_CONF, USR
+            ]);
+            let receive = || receive_with(1 << 28, 1 << 27);                           // USR_MISO, DMA_RX_ENA
+            receive();
+            assert_eq!((peek(e, ram + 0x100), peek(e, spi) & 1 << 24), (0, 1 << 24), "{board}: it waits for the host");
+            // SAFETY: as above.
+            assert_eq!(unsafe { esp32sim_bus_service(e) }, 1);
+            assert_eq!((peek(e, ram + 0x100), peek(e, ram)), (0x5352_5150, 1 << 30 | 4 << 12 | 4), "{board}: length 4, SUC_EOF");
+            assert_eq!((peek(e, spi + 0x98), peek(e, spi) & 1 << 24), (0x1234_5678, 0), "{board}: W0 untouched, done");
+            assert_eq!(seen.borrow_mut().pop().unwrap(), [0xff; 4], "{board}: nothing sent");
+            poke(e, &[(ram + 0x100, 0)]);
+            receive_with(1 << 28 | 1 << 27 | 1, 1 << 28 | 1 << 27);                    // USR_MOSI, DOUTDIN; DMA_TX_ENA
+            // SAFETY: as above.
+            assert_eq!(unsafe { esp32sim_bus_service(e) }, 1, "{board}: no OUT channel to wait for");
+            assert_eq!((peek(e, ram + 0x100), peek(e, spi) & 1 << 24), (0x5352_5150, 0), "{board}: received without it");
+            assert_eq!(seen.borrow_mut().pop().unwrap(), [0; 4], "{board}: zeros sent");
+            assert_eq!(peek(e, spi + 0x3c) & (1 << 12 | 1 << 18), 1 << 12 | 1 << 18, "{board}: TRANS_DONE, TX_AFIFO_REMPTY_ERR");
+            receive();
+            // SAFETY: as above.
+            assert_eq!(unsafe { esp32sim_bus_host(e, 0, 0) }, 0);
+            assert_eq!((peek(e, ram + 0x100), peek(e, spi) & 1 << 24), (0xffff_ffff, 0), "{board}: finished without the host");
+            // SAFETY: nothing uses the emulator any more.
+            unsafe { esp32sim_delete(e) };
+        }
     }
 }

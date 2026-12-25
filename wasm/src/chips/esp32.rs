@@ -65,6 +65,8 @@ impl JumperlyChip for ::esp32::Machine {
         ((r.tx_pins != 0).then(|| r.tx_pins.trailing_zeros() as u8), r.rx_pin)
     }
 
+    fn spi_pads(&self, host: u8) -> [Option<u8>; 3] { self.bus.spi_pads(host) }
+
     fn uart_baud(&self, port: u8) -> Option<u32> {
         if u32::from(port) >= UARTS { return None; }
         self.bus.periph.uart_route(port as usize).baud
@@ -132,8 +134,8 @@ impl JumperlyChip for ::esp32::Machine {
             let mut host = HostI2c { bus: bus as u32 };
             if i2c.service(&mut host) { n += 1; }
         }
-        while let Some((host, tx, rx_len)) = self.bus.pending_spi_host() {
-            let rx = host_transfer(u32::from(host), &tx, rx_len);
+        while let Some((host, wire)) = self.bus.pending_spi_host() {
+            let rx = host_transfer(u32::from(host), &wire);
             self.bus.finish_spi_host(&rx);
             n += 1;
         }
@@ -325,7 +327,7 @@ mod tests {
         let crate::machine::MachineKind::Esp32(machine) = &mut m.m else { panic!("the classic") };
         let b = &mut machine.bus;
         b.write32(VSPI + 0x80, 0x5a).unwrap();
-        b.write32(VSPI + 0x1c, (1 << 28) | (1 << 27)).unwrap();
+        b.write32(VSPI + 0x1c, (1 << 28) | (1 << 27) | 1).unwrap(); // full duplex (DOUTDIN)
         b.write32(VSPI + 0x28, 7).unwrap();
         b.write32(VSPI + 0x2c, 7).unwrap();
         b.write32(VSPI, 1 << 18).unwrap();

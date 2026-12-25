@@ -387,6 +387,13 @@ impl SocBus {
         }
     }
 
+    /// Jumperly patch J56: the (CLK, MOSI, MISO) pads of HSPI, GPIO14, 13 and 12, each while its
+    /// IO_MUX function is the controller's.
+    pub fn spi_pads(&self) -> [Option<u8>; 3] {
+        [(14, state::SIG_HSPI_CLK), (13, state::SIG_HSPI_MOSI), (12, state::SIG_HSPI_MISO)]
+            .map(|(pin, sig)| (signal(&self.periph, usize::from(pin)) == sig).then_some(pin))
+    }
+
     /// The PWM changes since the last call, after the silences up to now.
     pub fn take_pwm(&mut self) -> Vec<(u64, PwmOut)> {
         let Some(d) = &mut self.pwm_tap else { return Vec::new() };

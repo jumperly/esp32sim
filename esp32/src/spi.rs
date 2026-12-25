@@ -1,7 +1,7 @@
 //! Classic ESP32 SPI2/HSPI and SPI3/VSPI masters and a loopback fixture.
 //! ESP-IDF v5.5.4 components/soc/esp32/register/soc/spi_reg.h:361-372 (MISO/MOSI bits 28/27), 1285-1334 (DMA links), 1414-1468 (DMA interrupt bits).
 //! Transaction completion and timing behavior are inferred, not hardware-validated.
-use esp_periph::{Device, RegRam, WriteEffect};
+use esp_periph::{Device, RegRam, SpiPhases, WriteEffect};
 use esp_soc::{Board, BoardModel};
 
 const USR: u32 = 1 << 18;
@@ -13,6 +13,8 @@ const USER_MOSI: u32 = 1 << 27;
 pub(crate) struct Transfer {
     pub tx: Vec<u8>,
     pub rx_len: usize,
+    /// Jumperly patch J56
+    pub phases: SpiPhases,
     pub dma_tx_len: usize,
     pub dma_rx: bool,
     pub cs: Option<(usize, bool)>,
@@ -34,6 +36,8 @@ pub struct ClassicGpSpi {
     /// Jumperly patch J28: the bus handed the taken transfer to the host and waits for its answer
     /// (`SocBus::finish_spi_host`); USR stays set and a new USR starts nothing until `finish`.
     pub(crate) host_busy: bool,
+    /// Jumperly patch J56: the last transfer ended with PIN.CS_KEEP_ACTIVE set
+    cs_kept: bool,
 }
 
 impl Default for ClassicGpSpi {
@@ -55,6 +59,7 @@ impl ClassicGpSpi {
             transfers: 0,
             log: false,
             host_busy: false,   // Jumperly patch J28
+            cs_kept: false,   // Jumperly patch J56
         }
     }
 
@@ -103,6 +108,15 @@ impl ClassicGpSpi {
         }
     }
 
+    /// Jumperly patch J56: the level of chip select `n` (0..2) on its pad. PIN (0x34): CSn_DIS bit n,
+    /// MASTER_CS_POL bit 6 + n (1 = active high), CS_KEEP_ACTIVE bit 30 (soc/esp32 spi_reg.h). Active
+    /// from USR to the end of the transfer, and after it when that ended with CS_KEEP_ACTIVE.
+    pub(crate) fn cs_level(&self, n: usize) -> bool {
+        let pin = self.regs.read(0x34);
+        let active = pin & (1 << n) == 0 && (self.pending.is_some() || self.host_busy || self.cs_kept);
+        active == (pin & (1 << (6 + n)) != 0)
+    }
+
     fn start(&mut self) {
         let user = self.regs.read(0x1c);
         let mut tx = Vec::new();
@@ -122,6 +136,11 @@ impl ClassicGpSpi {
             }
         }
 
+        let phases = SpiPhases {   // Jumperly patch J56: USR_DUMMY bit 29, its clocks - 1 in USER1 bits 0-7
+            header: tx.len(),
+            dummy: if user & (1 << 29) != 0 { ((self.regs.read(0x20) & 0xff) + 1) as usize / 8 } else { 0 },
+            full_duplex: user & 1 != 0,
+        };
         let mosi_len = if user & USER_MOSI != 0 {
             ((self.regs.read(0x28) & 0x00ff_ffff) + 1).div_ceil(8) as usize
         } else {
@@ -146,6 +165,7 @@ impl ClassicGpSpi {
         self.pending = Some(Transfer {
             tx,
             rx_len,
+            phases,
             dma_tx_len,
             dma_rx: self.in_active && rx_len != 0,
             cs,
@@ -216,6 +236,7 @@ impl ClassicGpSpi {
         self.out_active = false;
         self.in_active = false;
         self.host_busy = false;   // Jumperly patch J28
+        self.cs_kept = transfer.keep_cs;   // Jumperly patch J56
         self.regs.write(0x38, self.regs.read(0x38) | (1 << 4));
         self.transfers += 1;
         if self.log {

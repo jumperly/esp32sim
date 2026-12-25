@@ -84,6 +84,7 @@ impl JumperlyChip for esp32c6::Machine {
     }
 
     fn uart_pins(&self, port: u8) -> (Option<u8>, Option<u8>) { self.bus.periph.uart_pins(port) }
+    fn spi_pads(&self, host: u8) -> [Option<u8>; 3] { if host == 2 { self.bus.periph.spi_pads() } else { [None; 3] } }
     fn uart_baud(&self, port: u8) -> Option<u32> { self.bus.periph.uart_baud(port) }
 
     fn uart_in(&mut self, port: u32, data: &[u8]) -> Option<u32> {
@@ -148,9 +149,7 @@ impl JumperlyChip for esp32c6::Machine {
         let mut finished = self.bus.periph.i2c.set_defer(i2c);
         if finished { self.bus.periph.refresh_optional(I2C0_BLOCK); }
         self.bus.spi_host = spi;
-        if !spi {
-            if let Some(t) = self.bus.periph.spi2.host_wait.take() { self.bus.periph.spi2.finish_transfer(t, &[]); finished = true; }
-        }
+        if !spi { finished |= self.bus.finish_spi_host(&[]); }
         if finished { self.bus.irq_dirty = true; }
     }
 
@@ -165,9 +164,9 @@ impl JumperlyChip for esp32c6::Machine {
             self.bus.periph.refresh_optional(I2C0_BLOCK);
             n += 1;
         }
-        if let Some(t) = self.bus.periph.spi2.host_wait.take() {
-            let rx = host_transfer(2, &t.tx, t.rx_len);
-            self.bus.periph.spi2.finish_transfer(t, &rx);
+        if let Some(t) = &self.bus.periph.spi2.host_wait {
+            let rx = host_transfer(2, &t.phases.wire(&t.tx, t.rx_len));
+            self.bus.finish_spi_host(&rx);
             n += 1;
         }
         if n > 0 { self.bus.irq_dirty = true; }

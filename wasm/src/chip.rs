@@ -34,6 +34,8 @@ pub(crate) trait JumperlyChip {
     fn gpio_in_pin(&self, signal: u32) -> u32;
     /// UART `port`'s pads (tx, rx).
     fn uart_pins(&self, port: u8) -> (Option<u8>, Option<u8>);
+    /// Jumperly patch J56: the (CLK, MOSI, MISO) pads of GP-SPI `host` as `host_spi_bus` numbers it.
+    fn spi_pads(&self, host: u8) -> [Option<u8>; 3];
     /// UART `port`'s baud, None when not configured or no such port.
     fn uart_baud(&self, port: u8) -> Option<u32>;
     /// Bytes from the host into console `port`'s receive side: the number taken, None for a port
@@ -138,7 +140,8 @@ extern "C" {
     fn host_i2c(bus: u32, op: u32, arg: u32) -> u32;
     /// Jumperly patch J7 / J18: one full-duplex transfer of GP-SPI controller `host` (2 = SPI2 / FSPI,
     /// 3 = SPI3 / HSPI); the host writes `rx_len` MISO bytes to `rx`. Replaces J7's `host_spi`
-    /// (the same call without `host`, SPI2 only).
+    /// (the same call without `host`, SPI2 only). Jumperly patch J56: `tx` is the whole wire, every
+    /// phase of the transfer, and `rx_len` is `tx_len`, or 0 when the controller receives nothing.
     fn host_spi_bus(host: u32, tx: *const u8, tx_len: usize, rx: *mut u8, rx_len: usize);
 }
 
@@ -169,13 +172,13 @@ unsafe fn host_spi_bus(host: u32, tx: *const u8, tx_len: usize, rx: *mut u8, rx_
     NATIVE_SPI.with(|h| if let Some(f) = h.borrow_mut().as_mut() { f(host, tx, rx) });
 }
 
-/// Hand one waiting GP-SPI transfer of controller `host` (MOSI bytes `tx`, `rx_len` MISO bytes) to
-/// the host and return the MISO bytes.
-pub(crate) fn host_transfer(host: u32, tx: &[u8], rx_len: usize) -> Vec<u8> {
-    let mut rx = vec![0xffu8; rx_len];
-    // SAFETY: both buffers live for the call; the host only writes `rx_len` bytes to `rx`.
-    unsafe { host_spi_bus(host, tx.as_ptr(), tx.len(), rx.as_mut_ptr(), rx.len()) };
-    rx
+/// Hand one waiting GP-SPI transfer of controller `host` to the host and return the bytes of its MISO
+/// phase (Jumperly patch J56: the host answers for the whole wire).
+pub(crate) fn host_transfer(host: u32, wire: &esp_periph::SpiWire) -> Vec<u8> {
+    let mut rx = vec![0xffu8; if wire.miso.is_empty() { 0 } else { wire.mosi.len() }];
+    // SAFETY: both buffers live for the call; the host only writes `rx.len()` bytes to `rx`.
+    unsafe { host_spi_bus(host, wire.mosi.as_ptr(), wire.mosi.len(), rx.as_mut_ptr(), rx.len()) };
+    rx.get(wire.miso.clone()).map_or_else(Vec::new, <[u8]>::to_vec)
 }
 
 /// I2C controller `bus`'s transactions for addresses no attached device answers, through `host_i2c`.

@@ -41,6 +41,7 @@ impl JumperlyChip for esp32s3::Machine {
     }
 
     fn uart_pins(&self, port: u8) -> (Option<u8>, Option<u8>) { self.bus.periph.uart_pins(port) }
+    fn spi_pads(&self, host: u8) -> [Option<u8>; 3] { self.bus.periph.spi_pads(host) }
     fn uart_baud(&self, port: u8) -> Option<u32> { self.bus.periph.uart_baud(port) }
 
     fn uart_in(&mut self, port: u32, data: &[u8]) -> Option<u32> {
@@ -83,11 +84,7 @@ impl JumperlyChip for esp32s3::Machine {
         let mut finished = false;
         for c in &mut self.bus.periph.i2c { finished |= c.set_defer(i2c); }
         self.bus.spi_host = spi;
-        if !spi {
-            for c in [&mut self.bus.periph.spi2, &mut self.bus.periph.spi3] {
-                if let Some(t) = c.host_wait.take() { c.finish_transfer(t, &[]); finished = true; }
-            }
-        }
+        if !spi { for host in [2, 3] { finished |= self.bus.finish_spi_host(host, &[]); } }
         if finished { self.bus.periph.refresh_i2c_sources(); self.bus.irq_dirty = true; self.bus.refresh_tick_budget(); }
     }
 
@@ -103,10 +100,9 @@ impl JumperlyChip for esp32s3::Machine {
             if i2c.service(&mut host) { n += 1; }
         }
         for host in [2u8, 3] {                                              // Jumperly patch J18: SPI3 too
-            let c = self.bus.periph.gpspi_mut(host);
-            if let Some(t) = c.host_wait.take() {
-                let rx = host_transfer(u32::from(host), &t.tx, t.rx_len);
-                c.finish_transfer(t, &rx);
+            if let Some(t) = &self.bus.periph.gpspi(host).host_wait {
+                let rx = host_transfer(u32::from(host), &t.phases.wire(&t.tx, t.rx_len));
+                self.bus.finish_spi_host(host, &rx);
                 n += 1;
             }
         }

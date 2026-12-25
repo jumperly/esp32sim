@@ -14,7 +14,7 @@
 //! CPU2X doubles only the core's clock (`SocBus::tick`).
 use crate::rom::boot::{RST_SW, RST_WDT};
 use esp_periph::uart::{Uart, UartLayout};
-use esp_periph::Misc;
+use esp_periph::{Misc, SpiPhases};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -545,17 +545,18 @@ impl Wdt {
     }
 }
 
-/// One complete SPI1 transaction for the host: the bytes on MOSI (command, address, data), and how
-/// many bytes it reads back.
+/// One complete SPI1 transaction for the host: the bytes on MOSI (command, address, data), how
+/// many bytes it reads back and (Jumperly patch J56) the phases those bytes do not tell.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpiTransfer { pub tx: Vec<u8>, pub rx_len: usize }
+pub struct SpiTransfer { pub tx: Vec<u8>, pub rx_len: usize, pub phases: SpiPhases }
 
 /// esp8266_peri.h:336-373 (SPI1 0x100..0x17C) and the bits at :396-506: CMD 0x00 bit 18 USR
 /// starts a user transaction and reads 1 until it is done; CTRL 0x08 bits 26/25 send/receive each
-/// byte LSB first; USER 0x1C bits 31 command, 30 address, 28 MISO, 27 MOSI, 25/24 the MOSI/MISO
-/// data in W8.. instead of W0.., 0 full duplex (MISO during MOSI); USER1 0x20 bits 26..31 the
-/// address bits - 1, 17..25 the MOSI bits - 1, 8..16 the MISO bits - 1; USER2 0x24 bits 28..31
-/// the command bits - 1 and its value in bits 0..15; W0..W15 0x40..0x7C, low byte first.
+/// byte LSB first; USER 0x1C bits 31 command, 30 address, 29 dummy, 28 MISO, 27 MOSI, 25/24 the
+/// MOSI/MISO data in W8.. instead of W0.., 11/10 the MOSI/MISO data from the high byte of each word
+/// (Jumperly patch J56), 0 full duplex (MISO during MOSI); USER1 0x20 bits 26..31 the address bits - 1,
+/// 17..25 the MOSI bits - 1, 8..16 the MISO bits - 1, 0..7 the dummy clocks - 1; USER2 0x24 bits 28..31 the command bits - 1
+/// and its value in bits 0..15; W0..W15 0x40..0x7C, low byte first unless bits 11/10 say so.
 pub struct Hspi {
     regs: [u32; 64],
     /// a transaction USR started that the bus has not handed on
@@ -571,11 +572,20 @@ const SPI_WR_BIT_ORDER: u32 = 1 << 26;
 const SPI_RD_BIT_ORDER: u32 = 1 << 25;
 const SPI_USR_COMMAND: u32 = 1 << 31;
 const SPI_USR_ADDR: u32 = 1 << 30;
+const SPI_USR_DUMMY: u32 = 1 << 29;
 const SPI_USR_MISO: u32 = 1 << 28;
 const SPI_USR_MOSI: u32 = 1 << 27;
 const SPI_MOSI_HIGHPART: u32 = 1 << 25;
 const SPI_MISO_HIGHPART: u32 = 1 << 24;
+/// SPIUWRBYO / SPIURDBYO (esp8266_peri.h): the data phases start at the high byte of each word. An 8-bit
+/// transfer is then bits 31..24 of W0, where MicroPython's driver puts and takes its byte
+/// (ports/esp8266/hspi.c, `spi_init` sets both bits). The command and address phases do not change:
+/// that driver swaps the bytes of the command itself with the bits set.
+const SPI_WR_BYTE_ORDER: u32 = 1 << 11;
+const SPI_RD_BYTE_ORDER: u32 = 1 << 10;
 const SPI_DOUTDIN: u32 = 1;
+/// The bit position of byte `i` of a data phase in its word.
+fn data_shift(i: usize, high_first: bool) -> usize { 8 * if high_first { 3 - i % 4 } else { i % 4 } }
 
 impl Hspi {
     /// A transaction runs: USR started it and the bus or the host has not finished it.
@@ -608,16 +618,21 @@ impl Hspi {
             let a = self.reg(0x04);
             for i in 0..bits.div_ceil(8) { tx.push(order((a >> (24 - 8 * i)) as u8)); }
         }
+        let phases = SpiPhases {   // Jumperly patch J56
+            header: tx.len(),
+            dummy: if user & SPI_USR_DUMMY != 0 { ((user1 & 0xff) + 1) as usize / 8 } else { 0 },
+            full_duplex: user & SPI_DOUTDIN != 0,
+        };
         let mosi_bytes = ((((user1 >> 17) & 0x1ff) + 1).div_ceil(8)) as usize;
         if user & SPI_USR_MOSI != 0 {
             let base = if user & SPI_MOSI_HIGHPART != 0 { 0x60 } else { 0x40 };
             for i in 0..mosi_bytes.min(if base == 0x40 { 64 } else { 32 }) {
-                tx.push(order((self.reg(base + 4 * (i as u32 / 4)) >> (8 * (i % 4))) as u8));
+                tx.push(order((self.reg(base + 4 * (i as u32 / 4)) >> data_shift(i, user & SPI_WR_BYTE_ORDER != 0)) as u8));
             }
         }
         let rx_len = if user & SPI_USR_MISO != 0 { ((((user1 >> 8) & 0x1ff) + 1).div_ceil(8)) as usize }
                      else if user & SPI_DOUTDIN != 0 && user & SPI_USR_MOSI != 0 { mosi_bytes } else { 0 };
-        SpiTransfer { tx, rx_len }
+        SpiTransfer { tx, rx_len, phases }
     }
     /// The transaction USR started, for the bus to hand to the host or the board.
     pub fn take_transfer(&mut self) -> Option<SpiTransfer> { self.pending.take() }
@@ -630,7 +645,7 @@ impl Hspi {
             let b = rx.get(i).copied().unwrap_or(0xff);
             let b = if ctrl & SPI_RD_BIT_ORDER != 0 { b.reverse_bits() } else { b };
             let w = ((base + 4 * (i as u32 / 4)) / 4) as usize;
-            let shift = 8 * (i % 4);
+            let shift = data_shift(i, user & SPI_RD_BYTE_ORDER != 0);
             self.regs[w] = (self.regs[w] & !(0xff << shift)) | u32::from(b) << shift;
         }
         self.transfers += 1;
@@ -1369,6 +1384,41 @@ mod tests {
         p.write32(RTC + 0xA0, 1 | 1 << 3);
         assert_eq!(p.read32(RTC + 0x8C) & 1, 0);
         assert_eq!(p.read32(GPIO + 0x18) >> 16, 3, "GPIO_IN bits 16.. are the strapping, not GPIO16");
+    }
+
+    /// Jumperly patch J56: SPIUWRBYO (USER bit 11) and SPIURDBYO (bit 10) put the MOSI and MISO data at
+    /// the high byte of each word. MicroPython's driver sets both and moves a byte as `W0 = byte << 24`
+    /// and `W0 >> 24` (ports/esp8266/hspi.c, v1.29.0); without the bits it stays in the low byte.
+    #[test]
+    fn hspi_byte_order_bits_put_the_data_at_the_high_byte_of_a_word() {
+        let mut p = Peripherals::new([0; 6]);
+        let run = |p: &mut Peripherals, user: u32, bytes: u32, words: [u32; 2], rx: &[u8]| {
+            p.write32(SPI1 + 0x1C, 1 << 27 | 1 | user);        // USER: MOSI, DOUTDIN
+            p.write32(SPI1 + 0x20, (8 * bytes - 1) << 17 | (8 * bytes - 1) << 8);
+            for (i, w) in words.into_iter().enumerate() { p.write32(SPI1 + 0x40 + 4 * i as u32, w); }
+            p.write32(SPI1, 1 << 18);
+            let t = p.spi1.take_transfer().unwrap();
+            let tx = t.tx.clone();
+            assert_eq!(t.rx_len, rx.len());
+            p.spi1.finish_transfer(t, rx);
+            (tx, [p.read32(SPI1 + 0x40), p.read32(SPI1 + 0x44)])
+        };
+        let both = 1 << 11 | 1 << 10;
+        assert_eq!(run(&mut p, both, 1, [0xd0 << 24, 0], &[0x58]), (vec![0xd0], [0x5800_0000, 0]));
+        assert_eq!(run(&mut p, both, 6, [0x0102_0304, 0x0506_0000], &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16]),
+                   (vec![1, 2, 3, 4, 5, 6], [0x1112_1314, 0x1516_0000]));
+        // each bit is its own phase's
+        assert_eq!(run(&mut p, 1 << 11, 1, [0xd0 << 24, 0], &[0x58]), (vec![0xd0], [0xd000_0058, 0]));
+        assert_eq!(run(&mut p, 1 << 10, 1, [0xd0, 0], &[0x58]), (vec![0xd0], [0x5800_00d0, 0]));
+        // the command phase keeps its order: 0x9f, then MISO from the high byte
+        p.write32(SPI1 + 0x1C, 1 << 31 | 1 << 28 | both);
+        p.write32(SPI1 + 0x20, 23 << 8);
+        p.write32(SPI1 + 0x24, 7 << 28 | 0x9f);
+        p.write32(SPI1, 1 << 18);
+        let t = p.spi1.take_transfer().unwrap();
+        assert_eq!((t.tx.as_slice(), t.rx_len), (&[0x9f][..], 3));
+        p.spi1.finish_transfer(t, &[0xef, 0x40, 0x16]);
+        assert_eq!(p.read32(SPI1 + 0x40) >> 8, 0x00ef_4016);
     }
 
     #[test]

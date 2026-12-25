@@ -652,6 +652,7 @@ impl SocBus {
             if self.uart_pins { self.board.uart_tx(self.cycles, self.periph.uart_route(port), v as u8); }
         }
         if matches!(a >> 12, 0x60004 | 0x60009) { self.note_pin_write(); }   // Jumperly patch J2: GPIO, IO_MUX
+        if matches!(a, 0x6002_4020 | 0x6002_5020) { self.note_select(); }    // Jumperly patch J56: SPI2, SPI3 MISC
         if twai_sync { self.note_pin_write(); self.slice_yield = true; }
         if self.pwm_tap.is_some() && pwm_commit(a, v) { self.note_pwm(); }   // Jumperly patch J4
         if self.periph.i2c.iter().any(|c| c.deferred) { self.slice_yield = true; }   // Jumperly patch J6
@@ -970,6 +971,13 @@ impl SocBus {
     pub(crate) fn note_pin_write(&mut self) {
         if let Some(w) = &mut self.pin_watch {
             if w.check(&self.periph, self.cycles) { self.slice_yield = true; }
+        }
+    }
+
+    /// Jumperly patch J56: a transfer of the host started or ended: its chip select may have moved.
+    fn note_select(&mut self) {
+        if let Some(w) = &mut self.pin_watch {
+            if w.check_selects(&self.periph, self.cycles) { self.slice_yield = true; }
         }
     }
 
