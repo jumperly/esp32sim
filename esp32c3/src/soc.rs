@@ -29,6 +29,9 @@ impl Soc for C3 {
         c.x[2] = 0x3FCD_E000;                 // a stack the bootloader would have left us
     }
     fn irqs(bus: &SocBus, out: &mut [Option<u32>]) { out[0] = bus.periph.intc.lines.pending(); }
+    /// Jumperly patch J58: a round has begun.
+    #[inline(always)]
+    fn select_core(bus: &mut SocBus, _core: usize) { bus.pin_cut.enter(); }
 }
 
 impl esp_soc::SocBus for SocBus {
@@ -96,6 +99,8 @@ impl esp_soc::SocBus for SocBus {
     }
     fn irq_dirty(&mut self) -> &mut bool { &mut self.irq_dirty }
     fn take_slice_yield(&mut self) -> bool { std::mem::take(&mut self.slice_yield) }   // Jumperly patch J1/J9
+    fn round_cut(&self) -> bool { self.pin_cut.due() }   // Jumperly patch J58
+    fn round_cut_taken(&mut self) { self.pin_cut.taken(); }
     fn refresh_irq(&mut self) -> bool { self.periph.refresh_lines(); true }
     fn misc(&mut self) -> &mut Misc { &mut self.periph.misc }
     fn load_bytes(&mut self, addr: u32, data: &[u8]) -> Result<(), String> { SocBus::load_bytes(self, addr, data) }

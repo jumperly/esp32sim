@@ -22,6 +22,7 @@ pub mod netcap;
 pub mod observe;
 pub mod observers;
 pub mod picture;
+pub mod pin_cut;     // Jumperly patch J58
 pub mod pins;
 pub mod png;
 pub mod rom;

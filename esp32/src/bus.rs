@@ -80,6 +80,8 @@ pub struct SocBus {
     pub i2c_host: bool,
     pub spi_host: bool,
     pub(crate) slice_yield: bool,
+    /// Jumperly patch J58: the round of a watched pin change ends at its instruction.
+    pub(crate) pin_cut: esp_soc::pin_cut::PinCut,
     /// Jumperly patch J57: the pads of the circuit's I2C targets, for a program that does I2C on them
     /// itself (`crate::jumperly`).
     pub soft_i2c: Option<esp_soc::soft_i2c::SoftPads>,
@@ -127,7 +129,7 @@ impl SocBus {
             ble: Default::default(),
             deep_sleep: false,
             psram: Vec::new(),
-            pin_watch: None, rmt_tap: None, pwm_tap: None, i2c_host: false, spi_host: false, slice_yield: false, soft_i2c: None, spi_wait: None, deep_sleep_told: false,   // Jumperly patch J28
+            pin_watch: None, rmt_tap: None, pwm_tap: None, i2c_host: false, spi_host: false, slice_yield: false, pin_cut: Default::default(), soft_i2c: None, spi_wait: None, deep_sleep_told: false,   // Jumperly patch J28
         }
     }
     /// Jumperly patch J28: hand LEDC output changes to the host.
@@ -198,13 +200,15 @@ impl SocBus {
     pub(crate) fn note_pin_write(&mut self) {
         esp_soc::soft_i2c::SoftI2cBus::note_soft_i2c(self);   // Jumperly patch J57: before the pins are looked at
         if let Some(w) = &mut self.pin_watch {
-            if w.check(&self.periph, self.cycles) { self.slice_yield = true; }
+            let first = w.events.len();
+            if w.check(&self.periph, self.cycles) { self.slice_yield = true; self.pin_cut.note(first); }
         }
     }
     /// Jumperly patch J56: a transfer of the host started or ended: its chip select may have moved.
     fn note_select(&mut self) {
         if let Some(w) = &mut self.pin_watch {
-            if w.check_selects(&self.periph, self.cycles) { self.slice_yield = true; }
+            let first = w.events.len();
+            if w.check_selects(&self.periph, self.cycles) { self.slice_yield = true; self.pin_cut.note(first); }
         }
     }
     fn load<const N: usize>(&mut self, a: u32) -> Result<[u8; N], Fault> {
@@ -788,13 +792,14 @@ impl Bus for SocBus {
         self.periph.misc.cur_pc = pc;
     }
     fn block_break(&self) -> bool {
-        self.irq_dirty
+        self.irq_dirty || self.pin_cut.due()   // Jumperly patch J58
     }
     fn tick(&mut self, cycles: u32) -> u32 {
         let half = u64::from(cycles) * self.periph.cpu_scale_half() + self.clock_half;
         self.clock_half = half & 1;
         let elapsed = half >> 1;
         self.cycles += elapsed;
+        self.pin_cut.close(self.cycles, self.pin_watch.as_mut().map(|w| &mut w.events));   // Jumperly patch J58
         if self.pins_active {
             self.deliver_board_inputs();
             for input in self.board.uart_rx(self.cycles) { self.periph.uart_pin_input(&input); self.irq_dirty = true; }

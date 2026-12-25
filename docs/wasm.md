@@ -618,6 +618,36 @@ the `serial12` fixture (Serial1 RX 16 / TX 17, Serial2 RX 4 / TX 5) and `c3-seri
 TX 4): the bytes come out of console ports 1 and 2, the pads are found, and lines fed to the ports
 come back on UART0.
 
+## Pin changes inside a round
+
+Jumperly patch J58, on the S3, the C3, the C6 and the classic ESP32 (the ESP8266 has its own, J35 and
+J42). A change of a watched pin (`esp32sim_pin_watch`) that an instruction makes ends the slice right
+after that instruction, so the host answers with the circuit before the program's next one. A
+program that moves pins itself reads what it caused: a jumper from an output to an input, a part
+that puts a bit on MISO at each edge of a clock made with `digitalWrite()` or a register
+(`SoftSPI`, `shiftIn()`), a keyboard matrix. Before, the slice ended with the scheduling round, up
+to 256 instructions later, and such a read saw the circuit of before the change.
+
+- The event carries the cycle right after the instruction that made the change, not the start of the
+  round, so two edges are apart by exactly the cycles of the instructions between them. A change
+  between two rounds (a peripheral's output, the chip select around a transfer) keeps its own cycle.
+- On a chip with two cores the round ends for both at that instruction. The core that ran before in
+  the round has then run past it; it is ahead of device time by less than a round and runs that much
+  less in the next ones, so neither core gains or loses time. When both cores change watched pins in
+  one round, the slice ends at the later core's change if that came first in time, and the edge of
+  the core that ran first carries the same cycle: it is early by less than a round.
+- Not seen: the S3's dedicated GPIO outputs (`ee.wr_mask_gpio_out` and the like), whose user register is
+  not tied to pins.
+
+A batch of rounds with both cores busy (EX177, `ESP32SIM_BB`) now also ends with the round in which a
+device asks for the host, an I2C or SPI transfer that waits for its answer included; it used to run
+on for up to 32768 instructions of one core, 136 us at 240 MHz.
+
+Checked by `tests/pin_answer.rs`, which every chip's own `tests/pin_answer.rs` includes (each way the
+machine runs its cores, both quanta, each core, a sleeping and a busy one next to it), by
+`esp32s3/tests/virtual_stops.rs` (`a_request_to_the_host_ends_a_batch_with_its_round`) and, in the
+monorepo, by `packages/sim-runtime/src/soft-spi.test.ts` (Arduino sketches on five chips).
+
 ## SPI pads and chip selects
 
 Jumperly patch J56. The host plays the devices of a GP-SPI from whole transfers (`host_spi_bus`), so
@@ -1086,14 +1116,6 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   a host learns of it from its own reset call. The sketch boots and advertises again.
 - Not yet: host I2S, octal flash, DAC, touch; the MCPWM is not tapped.
 - Known limits, kept as they are:
-  - No round cut on a pin change. A pin write the watch notices (`note_pin_write`) only sets
-    `slice_yield`, which ends the slice after the round; `round_cut()`, which ends the round after
-    the instruction, is the ESP8266's alone (J35). So the host learns of a change up to one round
-    later (`QUANTUM`, 256 instructions on wasm32; 64 on the product's timing path at its default
-    40 MHz, which gives `esp32sim_set_approximate_jit_timing` a quantum of 256 / CPI), and two
-    writes in one round share a cycle stamp. A pin read right after a write to a pin the circuit
-    wires back reads the previous level: on `c6-pins` consecutive `digitalRead()` calls are 64
-    instructions apart, `pinMode()` to `digitalRead()` 761 and 952. The C3 and S3 do the same.
   - The strapping pins do not follow the circuit: BOOT (GPIO9) held low through a reset boots
     normally, and there is no download mode. `reboot` keeps the strap value (board wiring in
     `esp32c6/src/soc.rs`), and no ABI call sets it (`set_strap`).

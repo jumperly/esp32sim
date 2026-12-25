@@ -66,6 +66,9 @@ impl Soc for Esp32 {
             }
         }
     }
+    /// Jumperly patch J58: a round has begun.
+    #[inline(always)]
+    fn select_core(bus: &mut SocBus, _core: usize) { bus.pin_cut.enter(); }
     fn core_state(bus: &SocBus, core: usize) -> CoreState {
         if core == 0 {
             CoreState::Running
@@ -132,6 +135,8 @@ impl esp_soc::SocBus for SocBus {
         &mut self.irq_dirty
     }
     fn take_slice_yield(&mut self) -> bool { std::mem::take(&mut self.slice_yield) }   // Jumperly patch J28
+    fn round_cut(&self) -> bool { self.pin_cut.due() }   // Jumperly patch J58
+    fn round_cut_taken(&mut self) { self.pin_cut.taken(); }
     fn refresh_irq(&mut self) -> bool {
         true
     }
