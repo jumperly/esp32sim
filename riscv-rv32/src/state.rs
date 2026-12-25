@@ -116,8 +116,16 @@ pub struct Cpu {
     /// Architecturally retired instructions. Traps accepted between instructions and trapping
     /// instructions do not increment this counter.
     pub retired_count: u64,
-    /// Architectural cycles, including timing-only advancement while no instruction retires.
+    /// Cycles counted one per instruction, including timing-only advancement while no instruction
+    /// retires. The guest reads `cycles`, which prices the instructions.
     pub cycle_count: u64,
+    /// The part of `insn_count` that is skipped idle time (`Core::idle_advance`): cycles already.
+    pub idle_count: u64,
+    /// Cycles of one instruction under the approximate scheduler (`Core::set_approximate_cpi`),
+    /// 1 without it; a reset keeps it.
+    pub approximate_cpi: u32,
+    /// Instructions executed before `approximate_cpi` took its value.
+    pub priced_from: u64,
     /// Counter bases at the last reset. Guest counters restart at zero while the host-facing
     /// monotonic counters do not.
     pub cycle_base: u64,
@@ -200,7 +208,7 @@ impl Cpu {
             pc: RESET_VECTOR, x: [0; 32],
             mstatus: 0x1800,          // MPP = machine
             mtvec: 0, mepc: 0, mcause: 0, mtval: 0, mie: 0, mscratch: 0,
-            insn_count: 0, retired_count: 0, cycle_count: 0, cycle_base: 0, instret_base: 0, waiting: false, irq: None, misa: MISA_RV32IMC, isa_ext: 0,
+            insn_count: 0, retired_count: 0, cycle_count: 0, idle_count: 0, approximate_cpi: 1, priced_from: 0, cycle_base: 0, instret_base: 0, waiting: false, irq: None, misa: MISA_RV32IMC, isa_ext: 0,
             has_ext_ill: false, f: [0; 32], fcsr: 0, ext_ill: 0, ext_ill_all_fp: false, user_counters: false, clic: false, clic_std: false, mintthresh: 0, mtvt: 0, hartid: 0, mil: 0, clint_levels: Vec::new(), reservation: None, boundary_bloom: 0, csr_other: HashMap::new(),
             q: [0; 8], pie_sar: 0, pie_sar_byte: 0, pie_cfg: 0, pie_state: 0,
             hwlp_start: [0; 2], hwlp_end: [0; 2], hwlp_count: [0; 2], hwlp_state: 0, blocks: crate::block::Blocks::default(),
@@ -237,14 +245,22 @@ impl Cpu {
         // report a negative instruction rate). The architectural cycle counter is separately
         // monotonic and firmware reads its reset-relative value.
         let (insns, retired, cycles, misa, ext_ill, counters, clic, clic_std, hart, bloom) = (self.insn_count, self.retired_count, self.cycle_count, self.misa, self.has_ext_ill, self.user_counters, self.clic, self.clic_std, self.hartid, self.boundary_bloom);
-        let (all_fp, isa_ext) = (self.ext_ill_all_fp, self.isa_ext);
+        let (all_fp, isa_ext, idle, cpi, priced) = (self.ext_ill_all_fp, self.isa_ext, self.idle_count, self.approximate_cpi, self.priced_from);
         let mut blocks = std::mem::take(&mut self.blocks);
         blocks.flush();
         *self = Cpu::new();
         self.blocks = blocks;
         self.insn_count = insns; self.retired_count = retired; self.cycle_count = cycles;
-        self.cycle_base = cycles; self.instret_base = retired;
+        self.idle_count = idle; self.approximate_cpi = cpi; self.priced_from = priced;
+        self.cycle_base = self.cycles(); self.instret_base = retired;
         self.misa = misa; self.has_ext_ill = ext_ill; self.user_counters = counters; self.clic = clic; self.clic_std = clic_std; self.hartid = hart; self.boundary_bloom = bloom; self.ext_ill_all_fp = all_fp; self.isa_ext = isa_ext;
+    }
+
+    /// Architectural cycles since power-on. Every way of running code (steps, blocks, compiled
+    /// regions) counts one per instruction; the rest of the approximate CPI is added here, so a
+    /// poll of the counter inside a block reads the time of that instruction (Jumperly patch J55).
+    pub fn cycles(&self) -> u64 {
+        self.cycle_count + (self.insn_count - self.idle_count - self.priced_from) * u64::from(self.approximate_cpi - 1)
     }
 
     /// The ISA word the decoder takes: `misa` and `isa_ext`.
@@ -308,12 +324,12 @@ impl Cpu {
             MINTSTATUS if self.clic_std => self.mil << 24,
             MINTTHRESH if self.clic_std => self.mintthresh,
             MIP => 0,                               // the SoC's INTC holds pending state, not `mip`
-            MCYCLE | MPCCR | PCCR_U => self.cycle_count.wrapping_sub(self.cycle_base) as u32,
-            MCYCLEH => (self.cycle_count.wrapping_sub(self.cycle_base) >> 32) as u32,
+            MCYCLE | MPCCR | PCCR_U => self.cycles().wrapping_sub(self.cycle_base) as u32,
+            MCYCLEH => (self.cycles().wrapping_sub(self.cycle_base) >> 32) as u32,
             MINSTRET => self.retired_count.wrapping_sub(self.instret_base) as u32,
             MINSTRETH => (self.retired_count.wrapping_sub(self.instret_base) >> 32) as u32,
-            CYCLE if self.user_counters => self.cycle_count.wrapping_sub(self.cycle_base) as u32,
-            CYCLEH if self.user_counters => (self.cycle_count.wrapping_sub(self.cycle_base) >> 32) as u32,
+            CYCLE if self.user_counters => self.cycles().wrapping_sub(self.cycle_base) as u32,
+            CYCLEH if self.user_counters => (self.cycles().wrapping_sub(self.cycle_base) >> 32) as u32,
             INSTRET if self.user_counters => self.retired_count.wrapping_sub(self.instret_base) as u32,
             INSTRETH if self.user_counters => (self.retired_count.wrapping_sub(self.instret_base) >> 32) as u32,
             MVENDORID => 0, MARCHID => 0, MIMPID => 0, MHARTID => self.hartid,
@@ -373,8 +389,8 @@ impl Cpu {
             MINTSTATUS if self.clic_std => {}
             MINTTHRESH if self.clic_std => self.mintthresh = v & 0xff,
             // a write moves the guest-visible counter; the emulator's own count stays monotonic
-            MCYCLE | MPCCR | PCCR_U => { let c = self.cycle_count.wrapping_sub(self.cycle_base) & !0xffff_ffff | v as u64; self.cycle_base = self.cycle_count.wrapping_sub(c); }
-            MCYCLEH => { let c = self.cycle_count.wrapping_sub(self.cycle_base) & 0xffff_ffff | ((v as u64) << 32); self.cycle_base = self.cycle_count.wrapping_sub(c); }
+            MCYCLE | MPCCR | PCCR_U => { let c = self.cycles().wrapping_sub(self.cycle_base) & !0xffff_ffff | v as u64; self.cycle_base = self.cycles().wrapping_sub(c); }
+            MCYCLEH => { let c = self.cycles().wrapping_sub(self.cycle_base) & 0xffff_ffff | ((v as u64) << 32); self.cycle_base = self.cycles().wrapping_sub(c); }
             MINSTRET => { let c = self.retired_count.wrapping_sub(self.instret_base) & !0xffff_ffff | v as u64; self.instret_base = self.retired_count.wrapping_sub(c); }
             MINSTRETH => { let c = self.retired_count.wrapping_sub(self.instret_base) & 0xffff_ffff | ((v as u64) << 32); self.instret_base = self.retired_count.wrapping_sub(c); }
             MISA | MIP | MVENDORID | MARCHID | MIMPID | MHARTID => {}   // read-only

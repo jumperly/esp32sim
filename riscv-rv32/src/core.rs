@@ -23,7 +23,14 @@ impl emu_core::Core for Cpu {
     fn irq_pending(&self) -> bool { self.irq.is_some() }   // CLINT mode on a CLIC core delivers too (exec.rs)
     fn irq_bits(irq: &Option<u32>) -> u32 { irq.map_or(0, |l| 1 << (l & 31)) }
     fn advance_cycles(&mut self, cycles: u32) { self.cycle_count += cycles as u64; }
-    fn idle_advance(&mut self, cycles: u32) { self.insn_count += cycles as u64; self.cycle_count += cycles as u64; }
+    fn idle_advance(&mut self, cycles: u32) { self.insn_count += cycles as u64; self.idle_count += cycles as u64; self.cycle_count += cycles as u64; }
+    /// The price goes into what the guest reads (`Cpu::cycles`); the count so far stays.
+    fn set_approximate_cpi(&mut self, cycles: u32) {
+        self.cycle_count = self.cycles();
+        self.priced_from = self.insn_count - self.idle_count;
+        self.approximate_cpi = cycles.max(1);
+    }
+    fn step_charges_cpi(&self) -> bool { true }
     fn step<B: Bus>(&mut self, bus: &mut B) -> StepOutcome { crate::exec::step_outcome(self, bus) }
     fn set_boundaries(&mut self, bloom: u64) { if bloom != self.boundary_bloom { self.blocks.flush(); } self.boundary_bloom = bloom; }
     fn flush_caches(&mut self) { self.blocks.flush(); }
@@ -130,6 +137,35 @@ mod tests {
         assert_eq!((cpu.insn_count, cpu.retired_count, cpu.cycle_count), (6, 1, 15));
         let instret = cpu.read_csr(csr::MINSTRET); let cycles = cpu.read_csr(csr::MCYCLE);
         assert_eq!((instret, cycles), (1, 15));
+    }
+
+    /// A loop that polls the cycle counter reads the time of its own instructions at the
+    /// approximate CPI, whether it is stepped or runs as a block, across idle time and a reset.
+    #[test]
+    fn approximate_cpi_prices_the_guest_cycle_counter() {
+        let base = 0x4038_0000;
+        // csrr a0, mpccr; addi a1, a1, 1; j .-8
+        let code: [u32; 3] = [0x7e20_2573, 0x0015_8593, 0xff9f_f06f];
+        for blocks in [false, true] {
+            let mut ram = FlatRam::new(base, 64);
+            for (k, w) in code.iter().enumerate() { ram.mem[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes()); }
+            let mut cpu = crate::Cpu::new(); cpu.pc = base;
+            cpu.set_jit(blocks);
+            let (used, trap) = cpu.run(&mut ram, 9);
+            assert_eq!((used, trap, cpu.x[10]), (9, None, 7), "one cycle an instruction, blocks={blocks}");
+            cpu.set_approximate_cpi(4);
+            assert_eq!(cpu.cycles(), 9, "the change of the price moves nothing");
+            let (used, _) = cpu.run(&mut ram, 9);
+            // the poll of the third pass is the seventh of these nine instructions
+            assert_eq!((used, cpu.x[10]), (9, 9 + 7 * 4), "blocks={blocks}");
+            assert_eq!((cpu.cycles(), cpu.insn_count), (9 + 36, 18));
+            cpu.idle_advance(100);
+            assert_eq!(cpu.cycles(), 145, "idle time is in cycles already");
+            cpu.reset(); cpu.pc = base;
+            assert_eq!(cpu.read_csr(csr::MCYCLE), 0);
+            cpu.run(&mut ram, 3);
+            assert_eq!(cpu.read_csr(csr::MCYCLE), 12, "a reset keeps the price");
+        }
     }
 
     #[test]
