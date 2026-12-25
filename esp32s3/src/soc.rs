@@ -48,6 +48,9 @@ impl Soc for S3 {
         c.set_ar(0, 0);
     }
     fn irqs(bus: &SocBus, out: &mut [u32]) { let (l0, l1) = bus.periph.cpu_lines_both(); out[0] = l0; out[1] = l1; }
+    /// Jumperly patch J58: a round has begun.
+    #[inline(always)]
+    fn select_core(bus: &mut SocBus, _core: usize) { bus.pin_cut.enter(); }
     /// Core 0 is always running. SYSTEM_CORE_1_CONTROL_0 controls core 1's clock gate, reset,
     /// and run-stall state.
     fn core_state(bus: &SocBus, core: usize) -> CoreState {
@@ -318,6 +321,9 @@ impl esp_soc::SocBus for SocBus {
         self.periph.misc.log_all = f.has("mmio");
     }
     fn take_slice_yield(&mut self) -> bool { std::mem::take(&mut self.slice_yield) }   // Jumperly patch J1/J2
+    fn slice_yield(&self) -> bool { self.slice_yield }   // Jumperly patch J58
+    fn round_cut(&self) -> bool { self.pin_cut.due() }
+    fn round_cut_taken(&mut self) { self.pin_cut.taken(); }
     fn observe_gpio(&mut self, on: bool) { self.gpio_events = if on { Some(Vec::new()) } else { None }; }
     fn take_gpio_events(&mut self) -> Vec<(u64, u8, bool)> { self.gpio_events.as_mut().map(std::mem::take).unwrap_or_default() }
     fn gpio_input(&self) -> u64 { self.periph.gpio.input }

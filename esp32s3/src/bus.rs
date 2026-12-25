@@ -80,6 +80,8 @@ pub struct SocBus {
     pub i2c_host: bool,
     pub spi_host: bool,
     pub(crate) slice_yield: bool,
+    /// Jumperly patch J58: the round of a watched pin change ends at its instruction.
+    pub(crate) pin_cut: esp_soc::pin_cut::PinCut,
     /// Jumperly patch J57: the pads of the circuit's I2C targets, for a program that does I2C on them
     /// itself (`crate::jumperly`).
     pub soft_i2c: Option<esp_soc::soft_i2c::SoftPads>,
@@ -221,7 +223,7 @@ impl SocBus {
             ble: Default::default(),
             sram: vec![0; SRAM_SIZE], irom: vec![0; (IROM_MASK_HIGH - IROM_MASK_LOW) as usize], drom: vec![0; (DROM_MASK_HIGH - DROM_MASK_LOW) as usize],
             rtc_fast: vec![0; 8192], rtc_slow: vec![0; 8192], flash: vec![0xff; flash_size], psram: vec![0; psram_size],
-            mmu: [MMU_INVALID; MMU_ENTRIES], periph: Peripherals::new(mac), board: Box::new(crate::board::Atech14::new()), uart_pins: false, cycles: 0, last_fault: None, spi2_dma_fault: None, irq_dirty: false, ena_latency: Default::default(), pin_watch: None, rmt_tap: None, pwm_tap: None, i2c_host: false, spi_host: false, slice_yield: false, soft_i2c: None, gpio_events: None, debug: Default::default(), board_edges: true,
+            mmu: [MMU_INVALID; MMU_ENTRIES], periph: Peripherals::new(mac), board: Box::new(crate::board::Atech14::new()), uart_pins: false, cycles: 0, last_fault: None, spi2_dma_fault: None, irq_dirty: false, ena_latency: Default::default(), pin_watch: None, rmt_tap: None, pwm_tap: None, i2c_host: false, spi_host: false, slice_yield: false, pin_cut: Default::default(), soft_i2c: None, gpio_events: None, debug: Default::default(), board_edges: true,
             spi2_timing: false, spi2_scheduled: None, spi2_pins: None, spi3_dma_fault: None, spi3_pins: None,
             tlb: vec![TlbEntry::EMPTY; TLB_SIZE], page_ver: Vec::new(), ver_base: [0; 7], flash_epoch: BUS_EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32, code_blk: Vec::new(), tick_pending: 0, tick_budget: 0, defer_mmio: false, mmio_deferred: false, vq_violations: 0,
             approximate_cache: None, approximate_cache_pending: 0, approximate_cache_fast_internal: false, approximate_cache_inline: false,
@@ -940,7 +942,7 @@ impl Bus for SocBus {
         self.cache_resource.cursor = now;
     }
     #[inline(always)]
-    fn block_break(&self) -> bool { self.irq_dirty || (self.approximate_cache_yield_miss && self.approximate_cache_pending != 0) }
+    fn block_break(&self) -> bool { self.irq_dirty || self.pin_cut.due() || (self.approximate_cache_yield_miss && self.approximate_cache_pending != 0) }
     #[inline(always)]
     fn defer_armed(&self) -> bool { self.defer_mmio }
     #[inline(always)]
@@ -960,6 +962,7 @@ impl Bus for SocBus {
     /// without requesting a full interrupt-source scan.
     fn tick(&mut self, cycles: u32) -> u32 {
         self.cycles += cycles as u64;
+        self.pin_cut.close(self.cycles, self.pin_watch.as_mut().map(|w| &mut w.events));   // Jumperly patch J58
         self.tick_pending += cycles;
         let due = self.ena_latency.tick(cycles as u64);
         if due { self.irq_dirty = true; }
@@ -974,14 +977,16 @@ impl SocBus {
     pub(crate) fn note_pin_write(&mut self) {
         esp_soc::soft_i2c::SoftI2cBus::note_soft_i2c(self);   // Jumperly patch J57: before the pins are looked at
         if let Some(w) = &mut self.pin_watch {
-            if w.check(&self.periph, self.cycles) { self.slice_yield = true; }
+            let first = w.events.len();
+            if w.check(&self.periph, self.cycles) { self.slice_yield = true; self.pin_cut.note(first); }
         }
     }
 
     /// Jumperly patch J56: a transfer of the host started or ended: its chip select may have moved.
     fn note_select(&mut self) {
         if let Some(w) = &mut self.pin_watch {
-            if w.check_selects(&self.periph, self.cycles) { self.slice_yield = true; }
+            let first = w.events.len();
+            if w.check_selects(&self.periph, self.cycles) { self.slice_yield = true; self.pin_cut.note(first); }
         }
     }
 

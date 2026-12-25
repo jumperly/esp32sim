@@ -126,6 +126,8 @@ pub struct SocBus {
     pub i2c_host: bool,
     pub spi_host: bool,
     pub(crate) slice_yield: bool,
+    /// Jumperly patch J58: the round of a watched pin change ends at its instruction.
+    pub(crate) pin_cut: esp_soc::pin_cut::PinCut,
     /// Jumperly patch J57: the pads of the circuit's I2C targets, for a program that does I2C on them
     /// itself (`crate::jumperly`).
     pub soft_i2c: Option<esp_soc::soft_i2c::SoftPads>,
@@ -144,7 +146,7 @@ impl SocBus {
             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
             periph: Peripherals::new(mac), board: Box::new(esp_soc::NoBoard), uart_pins: false, board_edges: false, pins_active: false,
             cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(),
-            pin_watch: None, rmt_tap: None, pwm_tap: None, i2c_host: false, spi_host: false, slice_yield: false, soft_i2c: None,
+            pin_watch: None, rmt_tap: None, pwm_tap: None, i2c_host: false, spi_host: false, slice_yield: false, pin_cut: Default::default(), soft_i2c: None,
         }
     }
 
@@ -159,14 +161,16 @@ impl SocBus {
     pub(crate) fn note_pin_write(&mut self) {
         esp_soc::soft_i2c::SoftI2cBus::note_soft_i2c(self);   // Jumperly patch J57: before the pins are looked at
         if let Some(w) = &mut self.pin_watch {
-            if w.check(&self.periph, self.cycles) { self.slice_yield = true; }
+            let first = w.events.len();
+            if w.check(&self.periph, self.cycles) { self.slice_yield = true; self.pin_cut.note(first); }
         }
     }
 
     /// Jumperly patch J56: a transfer of the host started or ended: its chip select may have moved.
     fn note_select(&mut self) {
         if let Some(w) = &mut self.pin_watch {
-            if w.check_selects(&self.periph, self.cycles) { self.slice_yield = true; }
+            let first = w.events.len();
+            if w.check_selects(&self.periph, self.cycles) { self.slice_yield = true; self.pin_cut.note(first); }
         }
     }
 
@@ -784,6 +788,7 @@ impl Bus for SocBus {
     }
     fn tick(&mut self, cycles: u32) -> u32 {
         self.cycles += cycles as u64;
+        self.pin_cut.close(self.cycles, self.pin_watch.as_mut().map(|w| &mut w.events));   // Jumperly patch J58
         if self.uart_busy && self.ena_latency.tick(cycles as u64) { self.irq_dirty = true; }
         if self.pins_active { return self.tick_with_pins(cycles); }
         self.devices(cycles);
@@ -793,7 +798,7 @@ impl Bus for SocBus {
     fn note_pc(&mut self, pc: u32) { self.periph.misc.cur_pc = pc; }
     /// a peripheral write may have moved a line: the core's run stops so the machine re-derives it
     #[inline(always)]
-    fn block_break(&self) -> bool { self.irq_dirty }
+    fn block_break(&self) -> bool { self.irq_dirty || self.pin_cut.due() }
 }
 
 #[cfg(test)]

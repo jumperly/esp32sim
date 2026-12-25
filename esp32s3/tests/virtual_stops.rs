@@ -364,3 +364,49 @@ fn peripheral_alarm_inside_both_busy_rounds_matches_single_round_scheduling() {
         }
     }
 }
+
+/// Jumperly patch J58: a device that asks for the host (`SocBus::take_slice_yield`) ends the slice with
+/// its round when both cores are busy too. A batch used to run on to its bound first, up to 128 rounds,
+/// 136 us at 240 MHz, with the I2C transaction waiting.
+#[test]
+fn a_request_to_the_host_ends_a_batch_with_its_round() {
+    const I2C0: u32 = 0x6001_3000;
+    const SPIN: [u8; 3] = [0x06, 0xff, 0xff];       // j .
+    for core in 0..2usize {
+        for at in [1usize, 40, 256, 700] {
+            let mut m = esp32s3::machine([0; 6]);
+            m.console.capture = true;
+            m.quantum = 64;
+            m.vq_max = 1;
+            for c in &mut m.cores { c.set_jit(false); }
+            m.bus.load_bytes(IRAM, &SPIN).unwrap();
+            m.bus.load_bytes(0x4000_0400, &SPIN).unwrap();
+            m.cores[0].pc = IRAM;
+            m.cores[0].ps = 0;
+            m.bus.write32(0x600c_0000, 2).unwrap();
+            assert!(matches!(m.run(64), Stop::MaxInsns));
+            // one byte to 0x50, for the host to run
+            m.bus.i2c_host = true;
+            for c in &mut m.bus.periph.i2c { c.defer = true; }
+            for (off, v) in [(0x58, 6 << 11), (0x5c, (1 << 11) | (1 << 8) | 1), (0x60, 2 << 11), (0x1c, 0x50 << 1)] { m.bus.write32(I2C0 + off, v).unwrap(); }
+            let mut code: Vec<u8> = [0x3d, 0xf0].repeat(at - 1);     // nop.n
+            code.extend([0x42, 0x62, 0x01]);                         // s32i a4, a2, 4: I2C_CTR TRANS_START
+            code.extend([0x1b, 0x55, 0x86, 0xfe, 0xff]);             // addi.n a5, a5, 1; j -2
+            m.bus.load_bytes(IRAM + 0x100, &code).unwrap();
+            let c = &mut m.cores[core];
+            (c.pc, c.ps, c.waiting) = (IRAM + 0x100, 0, false);
+            c.set_ar(2, I2C0);
+            c.set_ar(4, 1 << 5);
+            c.set_ar(5, 0);
+            m.quantum = 256;
+            m.bb_max = 128;
+            m.max_cycles = m.bus.cycles + 1_000_000;
+            assert!(matches!(m.run(u64::MAX), Stop::Halted));
+            assert!(m.bus.periph.i2c[0].deferred, "core {core}, {at}: the transaction waits for the host");
+            assert_eq!(m.cores[core].pc & !0xf, (IRAM + 0x100 + 2 * at as u32) & !0xf, "core {core}, {at}: in the loop after it");
+            let ran = 2 * m.cores[core].get_ar(5);
+            assert!(ran <= 256, "core {core}, {at}: {ran} instructions ran on after the transaction started");
+            if std::env::var_os("ESP32SIM_VQ_NATIVE").is_some() { assert!(m.bb_stats[2] > 0, "core {core}, {at}: no batch met the register"); }
+        }
+    }
+}

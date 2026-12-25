@@ -154,6 +154,10 @@ pub struct Machine<S: Soc> {
     /// at waiti, batches that ran the whole grant, granted rounds, batches the bound refused, reserved.
     pub bb_stats: [u64; 8],
     run_steps: u64,
+    /// Jumperly patch J58: the cycles each core's own clock is ahead of device time. A pin change by a
+    /// later core ends the round at its instruction (`SocBus::round_cut`), when the cores before it
+    /// have run the whole of it: they run that much less of the rounds that follow (`take_lead`).
+    ahead: [u64; 4],
 }
 
 /// Default scheduling quantum; `Machine::quantum` can change it (not bit-exact with the default). q256: 256 on wasm32,
@@ -177,7 +181,7 @@ impl<S: Soc> Machine<S> {
         Machine {
             web_restart: false, button_reset: false, mac, reboots: 0, stubs: HashMap::new(), stub_bloom: 0, probe_bloom: 0, stub_hits: 0, fn_probes: HashMap::new(),
             cores: (0..S::CORES).map(|i| S::new_core_with_bus(i, &bus)).collect(), core_held: (0..S::CORES).map(|i| i > 0).collect(), quantum: QUANTUM, run_steps: 0, vq_stats: [0; 4], vq_skip: 0, vq_penalty: 0, vq_max: std::env::var("ESP32SIM_VQ").ok().and_then(|v| v.parse().ok()).unwrap_or(VQ_DEFAULT),
-            bb_max: std::env::var("ESP32SIM_BB").ok().and_then(|v| v.parse().ok()).unwrap_or(BB_DEFAULT).min(4096), bb_stats: [0; 8],
+            bb_max: std::env::var("ESP32SIM_BB").ok().and_then(|v| v.parse().ok()).unwrap_or(BB_DEFAULT).min(4096), bb_stats: [0; 8], ahead: [0; 4],
             bus, symbols: BTreeMap::new(),
             dbg: Debug { stop_on_unimplemented: true, stop_after_exceptions: u64::MAX },
             observers: Vec::new(), probes: Wants::NONE, prev_irq: vec![0; S::CORES],
@@ -341,6 +345,7 @@ impl<S: Soc> Machine<S> {
         let cause = self.bus.reboot(self.mac);
         for (i, c) in self.cores.iter_mut().enumerate() { S::reset_core_with_bus(c, &mut self.bus, i); if i > 0 { self.core_held[i] = true; } }
         self.reboots += 1;
+        self.ahead = [0; 4];   // Jumperly patch J58
         self.model_ready_at.fill(self.bus.cycles());
         if let Some(model) = &mut self.cost {
             let facts = LifecycleFacts { kind: LifecycleKind::ChipReset, chip: S::NAME, cores: S::CORES, cpu_hz: S::CPU_HZ };
@@ -672,15 +677,20 @@ impl<S: Soc> Machine<S> {
                 };
             }
             if let Some(stop) = self.observe_idle_pcs(&on[..S::CORES]) { self.drain_console(); return stop; }
+            // Jumperly patch J58: a core that is ahead of device time gives that back in an ordinary round.
+            let leading = S::CORES > 1 && self.ahead != [0; 4];
             for (i, state) in idle.iter_mut().enumerate().take(S::CORES) { *state = !on[i] || (self.cores[i].waiting() && !self.cores[i].irq_pending()); }
             if idle[..S::CORES].iter().all(|&x| x) && !slow_path {
                 // Stop at every known source of new work, including core-local timers. Device
                 // deadlines alone do not include CCOMPARE or host-script actions.
                 let limit = S::IDLE_CHUNK.min(max_insns - n).min(self.bus.cpu_cycles_for_bus(self.max_cycles - self.bus.cycles()));
                 let chunk = self.idle_budget(limit, &on);
-                for (i, &enabled) in on.iter().enumerate().take(S::CORES) { if enabled { self.cores[i].idle_advance(chunk as u32); } }
-                n += chunk;
-                self.run_steps += chunk;
+                let mut steps = chunk;   // Jumperly patch J58: core 0's, as below
+                for (i, &enabled) in on.iter().enumerate().take(S::CORES) {
+                    if enabled { let lead = self.take_lead(i, chunk, 1); self.cores[i].idle_advance((chunk - lead) as u32); if i == 0 { steps -= lead; } }
+                }
+                n += steps;
+                self.run_steps += steps;
                 self.after_round(chunk);
                 if self.bus.sw_reset() { self.drain_console(); return Stop::SwReset; }
                 if self.slice_over() { self.drain_console(); return Stop::Halted; }
@@ -695,7 +705,7 @@ impl<S: Soc> Machine<S> {
             // The core that owns `resume_at`.
             let mut resume_core = 0usize;
             // Find the sole busy core only when virtual quanta are eligible.
-            let busy = if !APPROXIMATE && can_defer && blocks && !slow_path && self.probes.0 == 0 {
+            let busy = if !APPROXIMATE && can_defer && blocks && !slow_path && self.probes.0 == 0 && !leading {
                 if self.vq_skip > 0 { self.vq_skip -= 1; usize::MAX }
                 else {
                     let mut b = (0..S::CORES).filter(|&i| !idle[i]);
@@ -742,7 +752,7 @@ impl<S: Soc> Machine<S> {
             // EX177: every enabled core is busy, so the schedule of the next rounds is already
             // decided: each core runs one whole quantum in index order. Run K of those rounds in
             // one batch and close them in one fold, with the same per-core budgets and order.
-            if can_batch && busy == usize::MAX {
+            if can_batch && busy == usize::MAX && !leading {
                 let (mut enabled, mut all_busy) = (0u32, true);
                 for i in 0..S::CORES { if on[i] { enabled += 1; all_busy &= !idle[i]; } }
                 if all_busy && enabled > 1 {
@@ -765,7 +775,7 @@ impl<S: Soc> Machine<S> {
                 // partial virtual round has already advanced by resume_at. Its remaining
                 // timer delta cannot shorten that original round, which must match VQ-off.
                 let quantum = self.cores.iter().enumerate().filter(|(i, _)| on[*i] && idle[*i])
-                    .filter_map(|(_, core)| core.cycles_until_wake())
+                    .filter_map(|(i, core)| core.cycles_until_wake().map(|wake| wake + self.ahead[i]))
                     .fold(self.quantum, |limit, wake| limit.min(wake.max(1)));
                 if self.max_cycles != u64::MAX { quantum.min(self.bus.cpu_cycles_for_bus(self.max_cycles - self.bus.cycles())) } else { quantum }
             };
@@ -774,12 +784,15 @@ impl<S: Soc> Machine<S> {
             let mut round_elapsed = 0;
             for i in 0..S::CORES {
                 if !on[i] { continue; }
+                // Jumperly patch J58: what this core has already run of the round
+                let lead = self.take_lead(i, elapsed, cpi);
+                let led = lead / u64::from(cpi);
                 if idle[i] && !slow_path {
-                    self.cores[i].idle_advance(elapsed as u32);
-                    if i == 0 { self.run_steps += quantum; }
+                    self.cores[i].idle_advance((elapsed - lead) as u32);
+                    if i == 0 { self.run_steps += quantum - led; }
                 } else if blocks {
                     // Only the core that stopped inside the round carries its resume offset.
-                    let budget = (quantum - if i == resume_core { resume_at } else { 0 }) as u32;
+                    let budget = (quantum - led - if i == resume_core { resume_at } else { 0 }) as u32;
                     let mut left = budget;
                     while left > 0 {
                         let (used, stop) = self.step_blocks(i, left);
@@ -799,17 +812,19 @@ impl<S: Soc> Machine<S> {
                             if i == 0 { self.run_steps += u64::from(budget - left); }
                             return self.finish_reset(round_elapsed.max((quantum - u64::from(left)) * u64::from(cpi) + stalls[i]));
                         }
-                        // the round ends after the instruction that asked for it (single-core only)
-                        if S::CORES == 1 && self.bus.round_cut() {
+                        // the round ends after the instruction that asked for it
+                        if self.bus.round_cut() {
                             quantum -= u64::from(left);
                             elapsed = quantum * u64::from(cpi);
+                            self.cut_round(i, u64::from(left) * u64::from(cpi), &on, &mut stalls);
+                            round_elapsed = 0;
                             break;
                         }
                     }
                     if i == 0 { self.run_steps += u64::from(budget - left); }
                 } else {
                     let mut cut = None;
-                    for used in 1..=quantum {
+                    for used in 1..=quantum - led {
                         let stop = self.step_core(i);
                         if let Some(stop) = stop {
                             if i == 0 { self.run_steps += used; }
@@ -823,28 +838,53 @@ impl<S: Soc> Machine<S> {
                         }
                         if self.bus.sw_reset() {
                             if i == 0 { self.run_steps += used; }
-                            return self.finish_reset(round_elapsed.max(used * u64::from(cpi) + stalls[i]));
+                            return self.finish_reset(round_elapsed.max(lead + used * u64::from(cpi) + stalls[i]));
                         }
-                        if S::CORES == 1 && self.bus.round_cut() { cut = Some(used); break; }
+                        if self.bus.round_cut() { cut = Some(led + used); break; }
                     }
-                    if let Some(used) = cut { quantum = used; elapsed = quantum * u64::from(cpi); }
-                    if i == 0 { self.run_steps += quantum; }
+                    if let Some(at) = cut {
+                        self.cut_round(i, (quantum - at) * u64::from(cpi), &on, &mut stalls);
+                        quantum = at;
+                        elapsed = quantum * u64::from(cpi);
+                        round_elapsed = 0;
+                    }
+                    if i == 0 { self.run_steps += quantum - led; }
                 }
                 round_elapsed = round_elapsed.max(elapsed + stalls[i]);
-                if i == 0 { n += quantum; }
+                if i == 0 { n += quantum - led; }
             }
             let stall = if APPROXIMATE { *stalls[..S::CORES].iter().max().unwrap() } else { 0 };
             if APPROXIMATE {
                 // Coarse lockstep approximation: both cores meet again after the slower batch.
                 // This intentionally exposes memory costs before access-level scheduling exists.
                 for i in 0..S::CORES {
-                    if on[i] { self.cores[i].advance_cycles((stall - stalls[i]) as u32); }
+                    if on[i] { let gap = stall - stalls[i]; let lead = self.take_lead(i, gap, 1); self.cores[i].advance_cycles((gap - lead) as u32); }
                 }
             }
             self.after_round(elapsed + stall);
             if self.bus.sw_reset() { self.drain_console(); return Stop::SwReset; }
             if self.slice_over() { self.drain_console(); return Stop::Halted; }
             if n & 0xffff < quantum { self.drain_console(); }
+        }
+    }
+
+    /// Jumperly patch J58: of the next `cycles` of device time, those core `i` has already run (`ahead`), in
+    /// whole instructions of `cpi`.
+    #[inline(always)]
+    fn take_lead(&mut self, i: usize, cycles: u64, cpi: u32) -> u64 {
+        if S::CORES == 1 || self.ahead[i] == 0 { return 0; }
+        let lead = self.ahead[i].min(cycles) / u64::from(cpi) * u64::from(cpi);
+        self.ahead[i] -= lead;
+        lead
+    }
+
+    /// Jumperly patch J58: core `core`'s instruction ends the round `early` cycles before the end it was
+    /// given (`SocBus::round_cut`): the cores before it have run those too, and what their memory
+    /// stalled them (`stalls`), so they are ahead by as much.
+    fn cut_round(&mut self, core: usize, early: u64, on: &[bool], stalls: &mut [u64; 4]) {
+        self.bus.round_cut_taken();
+        for i in 0..core {
+            if on[i] { self.ahead[i] += early + std::mem::take(&mut stalls[i]); }
         }
     }
 
@@ -917,14 +957,18 @@ impl<S: Soc> Machine<S> {
         let (mut done, mut sleep, mut open) = (0u64, false, false);
         // (core, instructions of its quantum already run, a stop that ended the batch there)
         let mut cut: Option<(usize, u64, Stop)> = None;
+        // Jumperly patch J58: the length of the round that runs; a pin change in its open part (below) ends
+        // it, early unless the quantum's last instruction makes it
+        let mut round = q;
         self.bus.set_defer(true);
         'batch: while done < k {
+            let mut ended = false;
             // EX177: preserve the indexed form used by the measured artifact (see
             // docs/evidence/perf-x4-2026-09-22/codegen/default128-comparison.json).
             #[allow(clippy::needless_range_loop)]
             for i in 0..S::CORES {
                 if !on[i] { continue; }
-                let mut left = q as u32;
+                let mut left = round as u32;
                 while left > 0 {
                     // lane-s2b: a start the core prepared runs without step_blocks' stub/probe test (the
                     // memo never names a boundary PC and batches run without observers).
@@ -935,7 +979,7 @@ impl<S: Soc> Machine<S> {
                         None => self.step_blocks(i, left),
                     };
                     left -= used.min(left);
-                    if let Some(stop) = stop { cut = Some((i, q - u64::from(left), stop)); break 'batch; }
+                    if let Some(stop) = stop { cut = Some((i, round - u64::from(left), stop)); break 'batch; }
                     if self.bus.take_deferred() {
                         // batch-s1: fold the completed rounds, which puts device time where this round
                         // expects it, and finish the round with device access allowed, as the ordinary path does.
@@ -947,10 +991,24 @@ impl<S: Soc> Machine<S> {
                     }
                     // Defensive for future buses: a reset is a deferred device-register write today, but
                     // the ordinary path ends the round at that instruction, so end the batch too.
-                    if self.bus.sw_reset() { cut = Some((i, q - u64::from(left), Stop::SwReset)); break 'batch; }
+                    if self.bus.sw_reset() { cut = Some((i, round - u64::from(left), Stop::SwReset)); break 'batch; }
+                    if self.bus.round_cut() {
+                        round -= u64::from(left);
+                        ended = true;
+                        self.cut_round(i, u64::from(left), on, &mut [0; 4]);
+                        break;
+                    }
                 }
-                if i == 0 { *n += q; self.run_steps += q; }
+                if i == 0 { *n += round; self.run_steps += round; }
                 sleep |= self.cores[i].waiting();
+            }
+            if ended {
+                // Jumperly patch J58: the change was a device-register access, so the rounds before this
+                // one are closed (`done` is 0), and the slice ends with it.
+                self.after_round(round);
+                if self.bus.sw_reset() { self.drain_console(); return Err(Stop::SwReset); }
+                if self.slice_over() { self.drain_console(); return Err(Stop::Halted); }
+                return Ok(());
             }
             done += 1;
             if sleep { self.bb_stats[3] += 1; break; }
@@ -959,6 +1017,7 @@ impl<S: Soc> Machine<S> {
                 // from this round's start (core 0 already counted it in `n`); the loop top would re-plan.
                 open = false;
                 if (1..S::CORES).any(|i| on[i] != (S::core_state(&self.bus, i) == CoreState::Running)) { break; }
+                if self.bus.slice_yield() { break; }   // Jumperly patch J58: the host is asked for
                 k = self.bb_quanta(k * q, *n - q);
                 self.bus.set_defer(true);
             }
@@ -983,7 +1042,7 @@ impl<S: Soc> Machine<S> {
         if core == 0 { self.run_steps += at; }
         match stop {
             // the bus reset; charge the unfinished round's cycles as its own path would
-            Stop::SwReset => Err(self.finish_reset(if core > 0 { q } else { at })),
+            Stop::SwReset => Err(self.finish_reset(if core > 0 { round } else { at })),
             s => { self.drain_console(); Err(s) }
         }
     }
@@ -993,8 +1052,8 @@ impl<S: Soc> Machine<S> {
     fn idle_budget(&self, limit: u64, on: &[bool]) -> u64 {
         let mut budget = limit.min(u32::MAX as u64 >> 1);
         if let Some(delta) = self.bus.next_deadline() { budget = budget.min(delta.max(1)); }
-        for (core, &enabled) in self.cores.iter().zip(on) {
-            if enabled { if let Some(delta) = core.cycles_until_wake() { budget = budget.min(delta.max(1)); } }
+        for (i, (core, &enabled)) in self.cores.iter().zip(on).enumerate() {
+            if enabled { if let Some(delta) = core.cycles_until_wake() { budget = budget.min((delta + self.ahead[i]).max(1)); } }
         }
         if let Some((at, _)) = self.script.events.get(self.script.pos) {
             budget = budget.min(self.bus.cpu_cycles_for_bus(at.saturating_sub(self.bus.cycles())).max(1));
@@ -1055,7 +1114,7 @@ impl<S: Soc> Machine<S> {
                     if s.is_some() { stop = s; break; }
                     if self.bus.sw_reset() { return RunUntil::Stop(self.finish_reset(used_total)); }
                     if self.bus.take_host_event() { yielded = true; break; }
-                    if self.bus.round_cut() { break; }
+                    if self.bus.round_cut() { self.bus.round_cut_taken(); break; }
                 }
                 let script_stopped = self.after_round(used_total);
                 if let Some(s) = stop { self.drain_console(); return RunUntil::Stop(s); }
