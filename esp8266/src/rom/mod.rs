@@ -40,7 +40,7 @@ mod gpio;
 mod libc;
 mod libgcc;
 pub mod phy;
-mod print;
+pub mod print;
 pub mod sched;
 mod spi;
 pub mod table;

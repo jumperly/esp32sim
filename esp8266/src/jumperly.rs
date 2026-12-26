@@ -184,8 +184,8 @@ pub struct HostState {
     pub last_low: u64,
     /// the APB cycle FRC1 last ran out at (`SocBus::tick`)
     pub frc1_fired: u64,
-    /// the divider the guest wrote to UARTn's CLKDIV since the last reset
-    pub uart_div: [Option<u32>; 2],
+    /// UARTn's CLKDIV since the last reset, as the ROM or the guest set it (0: nobody has)
+    pub uart_div: [u32; 2],
     /// the level the circuit applies to each pin; None: floating
     pub circuit: [Option<bool>; PINS],
     /// the SAR words for the TOUT pad's voltage (`sar_word`)
@@ -225,7 +225,9 @@ pub fn sar_word(code: u32) -> u32 {
 pub fn adc_code(mv: u32) -> u32 { ((u64::from(mv) * 1023 + 500) / 1000).min(1023) as u32 }
 
 /// uart_register.h:60 UART_CLKDIV: the divider in bits 0..19.
-const UART_CLKDIV_MASK: u32 = 0xf_ffff;
+pub const UART_CLKDIV_MASK: u32 = 0xf_ffff;
+/// The APB clock before the PLL runs: twice the module's 26 MHz crystal.
+const CRYSTAL_APB_HZ: u32 = 52_000_000;
 /// The SAR result registers (`sar_word`).
 const SAR_DOUT: u32 = PERIPH_BASE + 0xD80;
 
@@ -241,8 +243,8 @@ impl SocBus {
             0x6000_0300..0x6000_0370 | 0x6000_0700..0x6000_0800 | 0x6000_0800..0x6000_0900 => self.pins_changed(),
             // DPORT IOSWAP: Serial.swap() moves UART0 to GPIO15/13, which changes the pins' functions
             IOSWAP => self.pins_changed(),
-            0x6000_0014 => self.jumperly.uart_div[0] = Some(v & UART_CLKDIV_MASK),
-            0x6000_0F14 => self.jumperly.uart_div[1] = Some(v & UART_CLKDIV_MASK),
+            0x6000_0014 => self.jumperly.uart_div[0] = v & UART_CLKDIV_MASK,
+            0x6000_0F14 => self.jumperly.uart_div[1] = v & UART_CLKDIV_MASK,
             WDEV_TX_START if v & 1 << 31 != 0 && !self.jumperly.wifi_noted => {
                 self.jumperly.wifi_noted = true;
                 self.jumperly.notes.push(WIFI_NOTE);
@@ -368,19 +370,20 @@ impl SocBus {
         for i in 0..8 { self.periph.other.write(SAR_DOUT + 4 * i, w); }
     }
 
-    /// UART `port`'s baud (0, 1): the 80 MHz APB clock over the CLKDIV the guest wrote
-    /// (`Serial.begin`: uart.cpp `uart_set_baudrate`, `USD(n) = ESP8266_CLOCK / baud`). Before
-    /// that, UART0 has the ROM's divider 694 once the ROM has booted, which is 74880 baud: the
-    /// ROM programs 115200 for a 40 MHz crystal and runs from the 26 MHz one before the SDK
-    /// starts the PLL (`rom::boot::UART0_BOOT_DIV`); the same 694 from `Serial.begin(115200)` is
-    /// 115200. None for a UART not set up.
+    /// UART `port`'s baud (0, 1): the APB clock over its CLKDIV. The clock is 80 MHz once the
+    /// program has started the PLL (`phy::pll_80mhz`: the SDK before it writes its first divisor;
+    /// `Serial.begin`: uart.cpp `uart_set_baudrate`, `USD(n) = ESP8266_CLOCK / baud`). Before that
+    /// it is twice the crystal's 26 MHz, and the ROM's divisor 694 (`print::UART_BOOT_DIV`) is the
+    /// boot log's 74880 baud, as everybody calls it; the same 694 with the PLL is 115200, for
+    /// `Serial.begin(115200)` and for a program that leaves the ROM's divisor (Jumperly patch J59).
+    /// None for a UART not set up.
     pub fn uart_baud(&self, port: u8) -> Option<u32> {
-        match (port, self.jumperly.uart_div.get(usize::from(port)).copied().flatten()) {
-            (_, Some(0)) | (2.., _) => None,
-            (_, Some(div)) => Some((crate::periph::CPU_HZ / u64::from(div)) as u32),
-            (0, None) => (!self.rom.boot_pending).then_some(74_880),
-            (_, None) => None,
-        }
+        let div = *self.jumperly.uart_div.get(usize::from(port)).filter(|&&d| d != 0)?;
+        Some(match crate::rom::phy::pll_80mhz(self) {
+            true => crate::periph::CPU_HZ as u32 / div,
+            false if div == crate::rom::print::UART_BOOT_DIV => 74_880,
+            false => CRYSTAL_APB_HZ / div,
+        })
     }
 
     /// UART `port`'s pads (tx, rx) from the IO_MUX functions: UART0 on GPIO1/3, TX on GPIO2 with
@@ -428,7 +431,7 @@ impl SocBus {
     pub(crate) fn jumperly_after_reboot(&mut self) {
         if let Some(d) = &mut self.pwm_tap { if d.reset(self.cycles) { self.slice_yield = true; } }
         self.jumperly.last_out = self.periph.gpio.output();
-        self.jumperly.uart_div = [None; 2];
+        self.jumperly.uart_div = [0; 2];
         self.jumperly.round_events = None;   // Jumperly patch J42
         let low = driven_low(&self.periph);
         let pins = self.soft_i2c.as_mut().map_or(0, |i2c| { i2c.reset(low); i2c.pins() });

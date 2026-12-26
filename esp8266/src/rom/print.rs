@@ -3,6 +3,7 @@
 //! 221-254 and cores/esp8266/esp8266_undocumented.h:36-78. Characters go into the UART model's
 //! transmit FIFO register, which is where the host console reads them.
 use super::{arg, fault, load32, load8, ret, Mem, SocBus};
+use crate::periph::PERIPH_BASE;
 use emu_core::Core;
 use xtensa_lx7::Lx106;
 
@@ -15,9 +16,18 @@ const ETS_PUTC: u32 = 0x4000_2be8;
 const UART_TX_ONE_CHAR: u32 = 0x4000_3b30;
 /// uart_register.h:60: UART_CLKDIV(i).
 const UART_CLKDIV: u32 = 0x14;
-/// uart_register.h:81-83: UART_CONF0(i), RXFIFO_RST.
+/// uart_register.h:81-83: UART_CONF0(i), TXFIFO_RST, RXFIFO_RST.
 const UART_CONF0: u32 = 0x20;
 const RXFIFO_RST: u32 = 1 << 17;
+const FIFO_RST: u32 = 1 << 18 | RXFIFO_RST;
+/// uart_register.h: UART_INT_ENA(i), UART_INT_CLR(i), UART_CONF1(i).
+const UART_INT_ENA: u32 = 0x0C;
+const UART_INT_CLR: u32 = 0x10;
+const UART_CONF1: u32 = 0x24;
+/// UART_CLKDIV as `Uart_Init` sets it: an 80 MHz clock over the 115200 baud of the ROM's
+/// `UartDev`. The ROM runs from the crystal, and 26 MHz ones make that 74880 baud on the line
+/// (`SocBus::uart_baud`).
+pub const UART_BOOT_DIV: u32 = 80_000_000 / 115_200;
 /// The longest format or `%s` string read before giving up on its terminator.
 const MAX_STR: u32 = 4096;
 /// The widest field a conversion pads to, and the most text one call formats: limits of this
@@ -183,15 +193,60 @@ pub fn ets_install_putc1(core: &mut Lx106, bus: &mut SocBus) { bus.rom.putc1 = a
 /// (esp8266_undocumented.h:55-59).
 pub fn ets_install_uart_printf(core: &mut Lx106, bus: &mut SocBus) { bus.rom.putc1 = ETS_UART_PUTC1; ret(core, bus, ETS_UART_PUTC1); }
 
-/// `rom_uart_div_modify(uart_no, div)` (esp8266_undocumented.h:41): the UART's CLKDIV.
+/// UART `n`'s divisor, then both of its FIFOs are reset (the ROM's code at 0x400039d8).
+fn set_divisor(bus: &mut SocBus, n: usize, div: u32) {
+    let u = &mut bus.periph.uart[n & 1];
+    u.write(UART_CLKDIV, div);
+    let conf0 = u.read(UART_CONF0);
+    u.write(UART_CONF0, conf0 | FIFO_RST);
+    u.write(UART_CONF0, conf0 & !FIFO_RST);
+    bus.jumperly.uart_div[n & 1] = div & crate::jumperly::UART_CLKDIV_MASK;
+}
+
+/// `rom_uart_div_modify(uart_no, div)` (esp8266_undocumented.h:41).
 pub fn rom_uart_div_modify(core: &mut Lx106, bus: &mut SocBus) {
     let (n, div) = (arg(core, bus, 0) as usize, arg(core, bus, 1));
-    bus.periph.uart[n & 1].write(UART_CLKDIV, div);
+    set_divisor(bus, n, div);
     ret(core, bus, 0);
 }
 
-/// `Uart_Init(uart_no)` (esp8266_undocumented.h:76): the line settings the ROM keeps already hold.
-pub fn uart_init(core: &mut Lx106, bus: &mut SocBus) { ret(core, bus, 0); }
+/// Jumperly patch J59: `Uart_Init(n)`, which the boot calls for UART0, so its settings are what an
+/// image starts with. The ROM's code at 0x40003a14 (T. Trebisky's annotated disassembly,
+/// github.com/trebisky/esp8266 reverse/bootrom/boot.txt), with the `UartDev` that `uartAttach`
+/// (0x4000383c) fills in: the pads - for UART0 U0TXD (IO_MUX 0x18) without its pull-up on function 0
+/// and GPIO2 (0x38) on function 4, a second U0TXD; for UART1 SD_DATA1 (0x24) with the function bits
+/// all set -, the divisor, CONF0 with 8 data bits and no parity (the stop bit field stays 0), the
+/// receive threshold 1, the interrupts cleared and RXFIFO_FULL enabled. An image that only unmasks
+/// interrupt 5 (`esp8266-hal`'s UART) gets its bytes by it.
+pub fn init_uart(bus: &mut SocBus, n: usize) {
+    const FUNCTION: u32 = 0x130;
+    const PULLUP: u32 = 1 << 7;
+    let mut pad = |off: u32, clear: u32, set: u32| {
+        let at = PERIPH_BASE + 0x800 + off;
+        let v = bus.periph.peek32(at);
+        bus.periph.write32(at, v & !clear | set);
+    };
+    if n == 0 {
+        pad(0x18, FUNCTION | PULLUP, 0);
+        pad(0x38, FUNCTION, 0x100);
+    } else {
+        pad(0x24, FUNCTION, FUNCTION);
+    }
+    set_divisor(bus, n, UART_BOOT_DIV);
+    let u = &mut bus.periph.uart[n & 1];
+    u.write(UART_CONF0, 3 << 2);
+    u.write(UART_CONF1, 1);
+    u.write(UART_INT_CLR, 0xffff);
+    let enabled = u.read(UART_INT_ENA);
+    u.write(UART_INT_ENA, enabled | 1);
+}
+
+/// `Uart_Init(uart_no)` (esp8266_undocumented.h:76).
+pub fn uart_init(core: &mut Lx106, bus: &mut SocBus) {
+    let n = arg(core, bus, 0) as usize;
+    init_uart(bus, n);
+    ret(core, bus, 0);
+}
 
 /// `uart_buff_switch(n)`: selects the UART of `ets_putc`/`ets_uart_putc1`; 0 also clears UART0's
 /// receive FIFO (esp8266_undocumented.h:43-53).

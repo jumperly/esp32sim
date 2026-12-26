@@ -9,7 +9,7 @@
 //! `tail` are derived from those logs: `room` is the distance from a segment's data to the next
 //! 16-byte boundary of the flash image (16 when it is on one), `tail` what is left of the segment
 //! past that boundary modulo 16.
-use super::print::rom_print;
+use super::print::{init_uart, rom_print};
 use super::{SocBus, ENTRY_RETURN};
 use emu_core::Core;
 use xtensa_lx7::{state::{ps, sr}, Lx106};
@@ -74,10 +74,6 @@ pub const STRAP_UART: u32 = 0b001;
 /// The stack the ROM leaves to the image it starts (eboot hands the same to the app,
 /// bootloaders/eboot/eboot.c:84-86).
 pub const BOOT_STACK: u32 = 0x3FFF_FFF0;
-
-/// UART0's divisor in the boot ROM: the one for 115200 baud from an 80 MHz clock, which a 26 MHz
-/// crystal (the ROM assumes 40 MHz) turns into 74880 baud on the line.
-pub const UART0_BOOT_DIV: u32 = 80_000_000 / 74_880 * 26 / 40;
 
 /// The ROM's data in DRAM that the guest uses (eagle.rom.addr.v6.ld): the per-cause exception
 /// handlers the SDK's user exception vector jumps through, the "C" handlers behind
@@ -160,7 +156,7 @@ pub fn reset_vector(core: &mut Lx106, bus: &mut SocBus) {
 /// The boot from the reset vector.
 pub fn boot(core: &mut Lx106, bus: &mut SocBus) {
     bus.rom.boot_pending = false;
-    bus.periph.uart[0].write(0x14, UART0_BOOT_DIV);       // uart_register.h:60 UART_CLKDIV(0)
+    init_uart(bus, 0);
     let mode = bus.latch_strap();
     rom_data_init(bus);
     rom_print(bus, &format!("\n ets Jan  8 2013,rst cause:{}, boot mode:({mode},6)\n\n", bus.reset_cause));
@@ -236,8 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn the_boot_divisor_and_the_reset_numbering() {
-        assert_eq!(UART0_BOOT_DIV, 694);
+    fn the_reset_numbering() {
         assert_eq!((RST_POWERON, RST_EXT, RST_SW, RST_WDT, RST_DEEPSLEEP), (1, 2, 3, 4, 5));
     }
 }
