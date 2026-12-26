@@ -291,7 +291,7 @@ impl Peripherals {
             adc: esp_periph::sar_adc::SarAdc::new(false, CPU_HZ),
             wifi: Box::new(crate::wifi::WifiMac::new(CPU_HZ)), fe_iq: Default::default(), i2c_mst: Default::default(),
             uart: [Uart::new(UartLayout::C3), Uart::new(UartLayout::C3)], usb: UsbSerialJtag::new(CPU_HZ), systimer: Systimer::new(),
-            timg: [TimerGroup::new(), TimerGroup::new()], gpio: { let mut g = Gpio::new(); g.func_out_sel.fill(128); g.input_select = esp_soc::pins::ChipPins::C3.input_select; g }, rtc: RtcCntl::new_c3(), ledc: Ledc::new(LedcLayout::C3),
+            timg: [TimerGroup::with_use_xtal_bit(), TimerGroup::with_use_xtal_bit()], gpio: { let mut g = Gpio::new(); g.func_out_sel.fill(128); g.input_select = esp_soc::pins::ChipPins::C3.input_select; g }, rtc: RtcCntl::new_c3(), ledc: Ledc::new(LedcLayout::C3),
             efuse: efuse_c3(mac, 0, 4, 3), system: {
                 let mut s = SystemRegs::new(0x28);
                 // IDF v5.5.5 soc/esp32c3/register/soc/system_reg.h:
@@ -437,6 +437,26 @@ impl Peripherals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Jumperly patch J64: TIMG_Tn_USE_XTAL, bit 9 of TnCONFIG, puts the timer of a group on the 40 MHz crystal, as
+    /// esp-hal does; at 0 it counts the 80 MHz APB clock, as ESP-IDF's gptimer (IDF v5.5.5
+    /// soc/esp32c3/register/soc/timer_group_reg.h:20-27).
+    #[test]
+    fn a_timer_counts_the_clock_its_use_xtal_bit_selects() {
+        // 100 us of the CPU's 160 MHz; the alarm at 200 us, whose deadline is short by a device tick at most.
+        for (use_xtal, per_us) in [(0, 80 / 4), (1 << 9, 40 / 4)] {
+            for timer in [0x6001_f000, 0x6002_0000] {
+                let mut p = Peripherals::new([0; 6]);
+                p.write32(timer + 0x10, 200 * per_us);
+                p.write32(timer, 1 << 31 | 1 << 30 | 4 << 13 | 1 << 10 | use_xtal);   // EN, INCREASE, DIVIDER 4, ALARM_EN
+                let deadline = p.cycles_until_timer();
+                assert!((200 * 160 - 8..=200 * 160).contains(&deadline), "{timer:#x} {use_xtal:#x}: {deadline}");
+                p.tick(100 * 160);
+                p.write32(timer + 0xc, 1);
+                assert_eq!(p.read32(timer + 4), 100 * per_us, "{timer:#x} {use_xtal:#x}");
+            }
+        }
+    }
 
     /// Jumperly patch J50: the C3 reads BLK2 as `Efuse::new` writes it (`efuse_c3` changes BLK1
     /// only): BLK_VERSION_MAJOR 1 at 0x6000886c [1:0] (ESP-IDF v5.5.5 efuse/esp32c3/
