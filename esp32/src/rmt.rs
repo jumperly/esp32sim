@@ -181,9 +181,12 @@ impl Device for ClassicRmt {
             0x60..=0x7c => {
                 let n = ((off - 0x60) / 4) as usize;
                 let c = &self.ch[n];
+                // Jumperly patch J71: MEM_RADDR_EX is the word after the code read last, the one that ended the
+                // transmission included; past the last word of the channel's blocks comes their first.
+                let read = (c.rd + usize::from(c.phase != 0)) % self.words(n).max(1);
                 c.errors
                     | (u32::from(c.running) << 24)
-                    | (((n * WORDS + c.rd) as u32 & 0x3ff) << 12)
+                    | (((n * WORDS + read) as u32 & 0x3ff) << 12)
                     | (n * WORDS) as u32
             }
             0x00..=0x1c | 0x80..=0x9c => 0,
@@ -367,6 +370,31 @@ mod tests {
             assert_eq!(r.read(0xa0) & (1 << (3 * n)), 0);
             r.tick(1);
             assert_eq!(r.read(0xa0), 1 << (3 * n));
+        }
+    }
+
+    /// Jumperly patch J71: MEM_RADDR_EX_CHn, bits 21:12 of CHnSTATUS. esp-hal calls a transmission complete only when it
+    /// stands one code past the code that ended it (esp-hal 1.3.0 src/rmt/writer.rs, `RmtWriter::finish`).
+    #[test]
+    fn the_read_address_stands_one_code_past_the_last_one_read() {
+        let read = |r: &mut ClassicRmt, n: u32| r.read(0x60 + 4 * n) >> 12 & 0x3ff;
+        for n in [0, 3] {
+            for (codes, end, expected) in [(5, 0, 6), (5, item(3, 0), 6), (0, 0, 1), (63, 0, 0)] {
+                let mut r = model();
+                configure(&mut r, n, 1, 1, true);
+                r.write(0xf0, 3);
+                assert_eq!(read(&mut r, n), 64 * n);
+                for i in 0..codes { r.write(ram(64 * n + i), item(1, 1)); }
+                r.write(ram(64 * n + codes), end);
+                start(&mut r, n);
+                if codes == 5 {
+                    r.tick(3);
+                    assert_eq!(read(&mut r, n), 64 * n + 2, "the second code is on its way");
+                }
+                r.tick(1000);
+                assert_eq!(r.read(0xa0), 1 << (3 * n));
+                assert_eq!(read(&mut r, n), 64 * n + expected, "channel {n}, {codes} codes, end {end:#x}");
+            }
         }
     }
 

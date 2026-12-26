@@ -20,7 +20,6 @@ impl RmtCompact {
         Some(match off {
             0x00..=0x0c => off,                 // CHnDATA
             0x10 | 0x14 => 0x20 + (off - 0x10), // CH0/1 CONF0 (TX)
-            0x28 | 0x2c => 0x50 + (off - 0x28), // CH0/1 STATUS
             0x38 => 0x70,
             0x3c => 0x74,
             0x40 => 0x78,
@@ -37,6 +36,12 @@ impl RmtCompact {
 }
 impl Device for RmtCompact {
     fn read(&mut self, off: u32) -> u32 {
+        // Jumperly patch J71: CH0/1 STATUS has the S3's fields in places of its own (IDF v5.5.5
+        // components/soc/esp32c6/register/soc/rmt_reg.h:545-600, esp32c3 the same).
+        if let 0x28 | 0x2c = off {
+            let s = self.rmt.tx_status(((off - 0x28) / 4) as usize);
+            return s.read | s.state << 9 | s.write << 12 | s.mem_empty << 22;
+        }
         match Self::map(off) {
             Some(o) => self.rmt.read(o),
             None => self.ram.read(off),
