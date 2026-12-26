@@ -102,6 +102,9 @@ pub trait Core {
     /// Halted by `waiti`/`wfi` until an interrupt arrives.
     fn waiting(&self) -> bool;
     fn insn_count(&self) -> u64;
+    /// Jumperly patch J69: the instructions the core has run, without the skipped idle time a core may count with
+    /// them (`idle_advance`).
+    fn executed(&self) -> u64 { self.insn_count() }
     /// Present the SoC's interrupt state. Called after the machine re-derives it; must be cheap.
     fn set_irq(&mut self, irq: Self::Irq);
     /// An interrupt could be taken now (the idle skip is only allowed when this is false).

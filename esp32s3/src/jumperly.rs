@@ -3,7 +3,7 @@
 //! the cycle it changed at, and asks `Machine::run` to end the slice so the host can answer before
 //! the guest reads the pin again.
 use crate::periph::Peripherals;
-use esp_soc::power::{Pad, Pads, LET_GO};
+use esp_soc::power::{system_cpu_mhz, Pad, Pads, LET_GO};
 
 pub const PINS: usize = 49;
 
@@ -56,6 +56,9 @@ pub fn pin_state(p: &Peripherals, pin: usize) -> u32 {
 /// Jumperly patch J56: a pin state that carries a chip select of SPI2 (FSPICS0..5) or SPI3
 /// (SPI3_CS0..2; soc/esp32s3/include/soc/gpio_sig_map.h).
 fn is_select(state: u32) -> bool { matches!(state >> state::SIGNAL_SHIFT, 110..=115 | 71 | 72 | 127) }
+
+/// Jumperly patch J69: the CPU's clock, MHz.
+pub fn cpu_mhz(p: &Peripherals) -> u32 { system_cpu_mhz(p.system.ram.read(0x60), p.system.ram.read(0x10)) }
 
 /// Jumperly patch J69: the pads whose hold latch is set (`gpio_hold_en`): RTC_CNTL_PAD_HOLD_REG (+0xd8) for
 /// GPIO0..21, RTC_CNTL_DIG_PAD_HOLD_REG (+0xdc) from GPIO21 at bit 0 (IDF v5.5.5

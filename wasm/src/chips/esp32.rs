@@ -115,7 +115,7 @@ impl JumperlyChip for ::esp32::Machine {
     }
 
     /// Jumperly patch J69.
-    fn power(&self) -> (u64, u64) { self.bus.power.so_far(self.bus.cycles) }
+    fn power(&self) -> [f64; 5] { crate::chip::power_of(self, &self.bus.power, esp32::jumperly::cpu_mhz(&self.bus.periph)) }
 
     /// Two I2C controllers, HSPI and VSPI. A transfer the host still has finishes with 0xFF.
     fn bus_host(&mut self, i2c: bool, spi: bool) {

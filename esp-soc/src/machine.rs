@@ -198,6 +198,13 @@ impl<S: Soc> Machine<S> {
     pub fn set_debug(&mut self, f: &crate::debug::DebugFlags) { self.rt.log = f.has("rt"); self.debug_rom = f.has("rom"); self.bus.set_debug(f); }
     pub fn seconds(&self) -> f64 { self.bus.cycles() as f64 / S::CPU_HZ as f64 }
     pub fn insns(&self) -> u64 { self.cores.iter().map(|c| c.insn_count()).sum() }
+    /// Jumperly patch J69: the cycles of its clock core `i` has worked, which is neither waiting for an interrupt nor
+    /// held in reset: every instruction at the price of `set_approximate_jit_timing`, without what the memory
+    /// adds. 0 for a core the chip lacks.
+    pub fn core_work(&self, i: usize) -> u64 {
+        let price = self.approximate_jit_timing.map_or(1, |(cpi, _)| u64::from(cpi));
+        self.cores.get(i).map_or(0, |core| core.executed() * price)
+    }
     /// Scheduling steps consumed by `run`, including idle skips, retained across reboots.
     /// This is the budget unit accepted by `run`, not the sum of retired core instructions.
     pub fn run_steps(&self) -> u64 { self.run_steps }

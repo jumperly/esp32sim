@@ -4296,6 +4296,34 @@ fn a_sleeping_chip_counts_its_sleep_and_lets_go_of_its_pads() {
     }
 }
 
+/// Where a sketch works: `loop()` runs on core 1 of the S3 and the classic, the other two have one core.
+/// `delay()` leaves the cores to wait, a loop without a pause keeps its own at work: at the full speed and
+/// under the host's speed limit, where an instruction costs 15 cycles. The clock is the Arduino core's default.
+#[test]
+fn a_loop_without_a_pause_keeps_one_core_at_work() {
+    for (chip, _, mhz, port) in POWER_CHIPS {
+        for (price, waiting) in [(1, 0.02), (15, 0.2)] {
+            let mut e = boot_chip(chip, &format!("{chip}-sleeper"), |e| {
+                // SAFETY: `e` is live, not booted yet and exclusively ours.
+                if price > 1 { assert_eq!(unsafe { esp32sim_set_approximate_jit_timing(e, price, 17) }, 0); }
+            });
+            let power = |e: &Emu, which: u32| unsafe { esp32sim_power(e.0, which) };
+            let shares = |e: &mut Emu, until: &str| {
+                let (from, at) = ([2, 3].map(|which| power(e, which)), e.cycles());
+                run_chip(e, mhz, port, 8_000_000, until);
+                [0, 1].map(|core| (power(e, 2 + core as u32) - from[core]) / (e.cycles() - at) as f64)
+            };
+            shares(&mut e, "idle");
+            let idle = shares(&mut e, "busy");
+            assert_eq!([power(&e, 4), power(&e, 5)], [mhz as f64, 0.0], "{chip}");       // before the sleep it goes to the crystal
+            let busy = shares(&mut e, "sleep");
+            let (its_own, other) = if chip == "s3" || chip == "esp32" { (1, 0) } else { (0, 1) };
+            assert!(idle.iter().all(|&s| s < waiting), "{chip} at {price}: {idle:?}");
+            assert!(busy[its_own] > 0.95 && busy[its_own] < 1.01 && busy[other] < waiting, "{chip} at {price}: {busy:?}");
+        }
+    }
+}
+
 /// A connected station that has nothing to say: ESP-IDF turns the PHY on for some of the beacons (modem sleep,
 /// the Arduino core's default) and off in between, so the radio's time is a small part of it.
 #[test]

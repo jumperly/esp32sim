@@ -15,12 +15,32 @@ mod chip {
     pub const DIGITAL_HOLDS_ASLEEP: bool = false;
     /// A wake source the model lacks, in the wake enables: RTC_EXT1_TRIG_EN.
     pub const OTHER_WAKE: u32 = 1 << 1;
+    pub const BUS_MHZ: f64 = 240.0;
+    pub const WAIT: u32 = 0x4038_0040;
+    /// SYSTEM_SYSCLK_CONF_REG, SYSTEM_CPU_PER_CONF_REG.
+    const SYSCLK: u32 = 0x600c_0060;
+    const PERIOD: u32 = 0x600c_0010;
+    /// The clock at reset is the crystal's by 2.
+    pub const CLOCKS: &[(&[(u32, u32)], u32)] = &[
+        (&[], 20), (&[(SYSCLK, 1 << 10), (PERIOD, 4)], 80), (&[(PERIOD, 5)], 160), (&[(PERIOD, 6)], 240),
+        (&[(SYSCLK, 0)], 40), (&[(SYSCLK, 3)], 10), (&[(SYSCLK, 2 << 10)], 17),
+    ];
+    /// The clock of `BUS_MHZ`. The model runs at it whatever the registers say.
+    pub const FULL_SPEED: &[(u32, u32)] = &[(SYSCLK, 1 << 10), (PERIOD, 6)];
+    pub fn cpu_mhz(m: &Machine) -> u32 { esp32s3::jumperly::cpu_mhz(&m.bus.periph) }
     pub fn notes(m: &mut Machine) -> Vec<String> { m.bus.sleep_notes.take() }
 
-    pub fn machine() -> Machine {
+    /// `j .` at the start, `waiti 0; j .-3` at `WAIT`.
+    pub fn loaded() -> Machine {
         let mut m = esp32s3::machine([0; 6]);
-        esp_soc::SocBus::load_bytes(&mut m.bus, 0x4038_0000, &[0x06, 0xff, 0xff]).unwrap();   // j .
+        esp_soc::SocBus::load_bytes(&mut m.bus, 0x4038_0000, &[0x06, 0xff, 0xff]).unwrap();
+        esp_soc::SocBus::load_bytes(&mut m.bus, WAIT, &[0x00, 0x70, 0x00, 0x46, 0xfe, 0xff]).unwrap();
         m.cores[0].pc = 0x4038_0000;
+        m
+    }
+    /// `loaded`, on its way.
+    pub fn machine() -> Machine {
+        let mut m = loaded();
         m.run(1000);
         m
     }

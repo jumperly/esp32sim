@@ -16,16 +16,36 @@ mod chip {
     pub const DIGITAL_HOLDS_ASLEEP: bool = false;
     /// A wake source the model lacks, in the wake enables: RTC_EXT1_TRIG_EN.
     pub const OTHER_WAKE: u32 = 1 << 1;
+    pub const BUS_MHZ: f64 = 240.0;
+    pub const WAIT: u32 = 0x4008_0040;
+    /// RTC_CNTL_CLK_CONF_REG, DPORT_CPU_PER_CONF_REG, SYSCON_SYSCLK_CONF_REG.
+    const CLK: u32 = 0x3ff4_8070;
+    const PERIOD: u32 = 0x3ff0_003c;
+    const SYSCLK: u32 = 0x3ff6_6000;
+    pub const CLOCKS: &[(&[(u32, u32)], u32)] = &[
+        (&[], 40), (&[(CLK, 1 << 27)], 80), (&[(PERIOD, 1)], 160), (&[(PERIOD, 2)], 240),
+        (&[(CLK, 0)], 40), (&[(SYSCLK, 1)], 20), (&[(SYSCLK, 3)], 10), (&[(CLK, 2 << 27), (SYSCLK, 0)], 8),
+    ];
+    /// The clock of `BUS_MHZ`.
+    pub const FULL_SPEED: &[(u32, u32)] = &[(CLK, 1 << 27), (PERIOD, 2)];
+    pub fn cpu_mhz(m: &Machine) -> u32 { esp32::jumperly::cpu_mhz(&m.bus.periph) }
     pub fn notes(m: &mut Machine) -> Vec<String> {
         let mut lines = m.bus.sleep_notes.take();
         if m.bus.take_unmodelled_wake() { lines.push("[emu] deep sleep: another source".into()); }   // the line is the host layer's
         lines
     }
 
-    pub fn machine() -> Machine {
+    /// `j .` at the start, `waiti 0; j .-3` at `WAIT`.
+    pub fn loaded() -> Machine {
         let mut m = esp32::machine([0; 6], 0);
-        esp_soc::SocBus::load_bytes(&mut m.bus, 0x4008_0000, &[0x06, 0xff, 0xff]).unwrap();   // j .
+        esp_soc::SocBus::load_bytes(&mut m.bus, 0x4008_0000, &[0x06, 0xff, 0xff]).unwrap();
+        esp_soc::SocBus::load_bytes(&mut m.bus, WAIT, &[0x00, 0x70, 0x00, 0x46, 0xfe, 0xff]).unwrap();
         m.cores[0].pc = 0x4008_0000;
+        m
+    }
+    /// `loaded`, on its way.
+    pub fn machine() -> Machine {
+        let mut m = loaded();
         m.run(1000);
         m
     }
