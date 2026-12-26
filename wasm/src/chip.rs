@@ -338,6 +338,39 @@ mod tests {
         unsafe { esp32sim_delete(c6) };
     }
 
+    /// The guest's bus of a chip with the host ABI.
+    fn bus(e: *mut Emu) -> &'static mut dyn xtensa_lx7::Bus {
+        use crate::machine::MachineKind;
+        // SAFETY: the test owns the live emulator and drops the reference before it deletes it.
+        match &mut unsafe { &mut *e }.m {
+            MachineKind::S3(m) => &mut m.bus,
+            MachineKind::C3(m) => &mut m.bus,
+            MachineKind::C6(m) => &mut m.bus,
+            MachineKind::Esp32(m) => &mut m.bus,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Jumperly patch J69: the lines about a sleep the model lacks are for the host in Jumperly mode; outside it
+    /// the log is upstream's.
+    #[test]
+    fn a_light_sleep_is_told_in_jumperly_mode_only() {
+        for (board, reg) in [("none", 0x6000_8018), ("esp32c3", 0x6000_8018), ("esp32c6", 0x600b_0120), ("esp32", 0x3ff4_8018)] {
+            for jumperly in [false, true] {
+                let e = new(board);
+                // SAFETY: the test owns the live emulator until it deletes it.
+                if jumperly { unsafe { &mut *e }.m.chip_mut().unwrap().jumperly_mode(); }
+                bus(e).write32(reg, 1 << 31).unwrap();
+                // SAFETY: as above.
+                let c = unsafe { &mut *e }.m.chip_mut().unwrap();
+                let told: &[&str] = if jumperly { &[esp_soc::power::SleepNotes::LIGHT] } else { &[] };
+                assert_eq!(c.take_notes(), told, "{board}");
+                assert!(c.take_notes().is_empty(), "{board}: once");
+                unsafe { esp32sim_delete(e) };
+            }
+        }
+    }
+
     /// Jumperly patch J57: MicroPython's `SoftI2C.readfrom_mem(0x76, 0xd0, 1)` by the registers it
     /// writes (ports/esp32/mphalport.h: `gpio_set_direction(pin, GPIO_MODE_INPUT_OUTPUT_OD)`, then
     /// `gpio_set_level`), on every chip with I2C controllers: the host answers as on their bridge, the
@@ -346,22 +379,11 @@ mod tests {
     fn software_i2c_on_the_pads_reaches_the_host() {
         use crate::jumperly::{esp32sim_bus_host, esp32sim_gpio_set_input, esp32sim_jumperly_mode, esp32sim_soft_i2c};
         use crate::machine::MachineKind;
-        use xtensa_lx7::Bus;
         use std::{cell::{Cell, RefCell}, rc::Rc};
         const OUT_W1TS: u32 = 0x8;
         const OUT_W1TC: u32 = 0xc;
         const ENABLE_W1TS: u32 = 0x24;
         const IN: u32 = 0x3c;
-        fn bus(e: *mut Emu) -> &'static mut dyn Bus {
-            // SAFETY: the test owns the live emulator and drops the reference before it deletes it.
-            match &mut unsafe { &mut *e }.m {
-                MachineKind::S3(m) => &mut m.bus,
-                MachineKind::C3(m) => &mut m.bus,
-                MachineKind::C6(m) => &mut m.bus,
-                MachineKind::Esp32(m) => &mut m.bus,
-                _ => unreachable!(),
-            }
-        }
         fn yields(e: *mut Emu) -> bool {
             use esp_soc::SocBus;
             // SAFETY: as above.

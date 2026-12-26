@@ -180,6 +180,7 @@ impl esp_soc::SocBus for SocBus {
         p.rtc.reset_cause = cause;
         p.rtc.ram.write(0x90, 0);   // watchdog disarmed by the reset; the ROM re-arms it (as on the S3)
         p.rtc.ram.write(0xa8, 0);   // and locked: WDTWPROTECT reads as the new model's lock state
+        p.rtc.after_reset(0x34);    // Jumperly patch J69
         // The flash chip is on the board, not in the chip: its JEDEC capacity survives a reset.
         // (Real silicon reported 4 MB on every boot; without this the emulator re-detected the
         // default 8 MB from the second boot onward.)
@@ -201,7 +202,8 @@ impl esp_soc::SocBus for SocBus {
         self.periph.misc.log_all = self.debug.has("mmio");
         esp_soc::soft_i2c::SoftI2cBus::reset_soft_i2c(self);   // Jumperly patch J57
         self.power.reset(self.cycles);   // Jumperly patch J69: awake, the radio off
-        self.note_pads();   // Jumperly patch J9: the reset released every pin; report it (J69: but the held ones)
+        self.note_pads();        // Jumperly patch J69: the held pads stay as they are
+        self.note_pin_write();   // Jumperly patch J9: the reset released every other pin; report it
         cause
     }
     fn sw_reset(&self) -> bool { self.periph.rtc.sw_reset }

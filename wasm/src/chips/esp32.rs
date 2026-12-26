@@ -179,9 +179,9 @@ impl JumperlyChip for ::esp32::Machine {
     }
 
     /// Only an EXT0 pin or the RTC timer ends deep sleep: once per sleep, a line when the guest enables
-    /// another wake source. Jumperly patch J69: and one for a light sleep.
+    /// another wake source. Jumperly patch J69: and in Jumperly mode one for a light sleep.
     fn take_notes(&mut self) -> Vec<String> {
-        let mut lines = self.bus.sleep_notes.take();
+        let mut lines = if self.bus.pin_watch.is_some() { self.bus.sleep_notes.take() } else { Vec::new() };
         if self.bus.take_unmodelled_wake() { lines.push(DEEP_SLEEP_NOTE.into()); }
         lines
     }
@@ -314,6 +314,23 @@ mod tests {
         assert!(machine.bus.periph.adc.chip_temp.on, "Jumperly patch J30");
         assert_eq!(machine.bus.pin_watch.as_ref().unwrap().mask, (1u64 << 40) - 1);
         assert!(machine.bus.rmt_tap.is_some() && machine.bus.pwm_tap.is_some() && machine.web.is_none());
+        unsafe { esp32sim_delete(e) };
+    }
+
+    /// A deep sleep with a wake source besides EXT0 and the timer (EXT1, bit 1 of the wake enables), as
+    /// `rtc_sleep_start` writes it: one line a sleep.
+    #[test]
+    fn a_wake_source_the_model_lacks_is_told() {
+        let e = classic();
+        // SAFETY: the test owns the live emulator until it deletes it.
+        let m = unsafe { &mut *e };
+        m.m.chip_mut().unwrap().jumperly_mode();
+        let crate::machine::MachineKind::Esp32(machine) = &mut m.m else { panic!("the classic") };
+        for (reg, v) in [(0x38, (1 << 3 | 1 << 1) << 11), (0x84, 1 << 31), (0x18, 1 << 31)] {
+            xtensa_lx7::Bus::write32(&mut machine.bus, 0x3ff4_8000 + reg, v).unwrap();
+        }
+        assert_eq!(m.m.chip_mut().unwrap().take_notes(), [super::DEEP_SLEEP_NOTE]);
+        assert!(m.m.chip_mut().unwrap().take_notes().is_empty(), "once");
         unsafe { esp32sim_delete(e) };
     }
 

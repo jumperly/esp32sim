@@ -101,6 +101,10 @@ impl Pads {
 /// the selector of a plain GPIO and no more.
 pub const LET_GO: u32 = 0x100 << 16;
 
+/// The state word of a pad whose latch closed over a PWM signal: `high`, the level of that moment, on a plain pad,
+/// for the signal goes on without it. The pulls, the open drain and the input stay as they were.
+pub fn latched(state: u32, high: bool) -> u32 { LET_GO | state & 0xfffc | 1 << 1 | u32::from(high) }
+
 /// What a sleep the guest asked for needs that the model lacks, for the host log: each line once a run.
 /// (No "reset" in them: the host's adapter takes a warning with that word for a chip reset.)
 #[derive(Clone, Default)]

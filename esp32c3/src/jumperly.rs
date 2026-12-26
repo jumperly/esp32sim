@@ -4,7 +4,8 @@
 //! at, and asks `Machine::run` to end the slice so the host can answer before the guest reads the
 //! pin again. The state word has the S3 layout, so the host reads both chips the same way.
 use crate::periph::Peripherals;
-use esp_soc::power::{system_cpu_mhz, Pad, Pads, LET_GO};
+use crate::pwm::PwmTap;
+use esp_soc::power::{system_cpu_mhz, latched, Pad, Pads, LET_GO};
 
 /// GPIO0..GPIO21 (GPIO12..17 are the flash pins and stay inside the module).
 pub const PINS: usize = 22;
@@ -105,12 +106,24 @@ impl PinWatch {
         self.selects != 0 && self.check_pads(p, cycle, self.selects)
     }
 
-    /// Jumperly patch J69: the hold latches changed, or the power of the digital domain. A pad that nobody
-    /// watches is looked at now: its latch keeps the state of this moment.
-    pub fn set_pads(&mut self, p: &Peripherals, pads: Pads) {
-        for pin in (0..PINS).filter(|&pin| !self.mask & pads.held & !self.pads.held & 1 << pin != 0) { self.last[pin] = pin_state(p, pin); }
+    /// Jumperly patch J69: the hold latches changed, or the power of the digital domain; true if a watched pad did
+    /// with them. A latch keeps the state of this moment, which for a pad that nobody watches is looked up now, and of
+    /// a PWM output (`tap`) its level.
+    pub fn set_pads(&mut self, p: &Peripherals, pads: Pads, tap: Option<&PwmTap>, cycle: u64) -> bool {
+        let mut changed = false;
+        for pin in (0..PINS).filter(|&pin| pads.held & !self.pads.held & 1 << pin != 0) {
+            let watched = self.mask & 1 << pin != 0;
+            let was = if watched { self.last[pin] } else { pin_state(p, pin) };
+            let s = tap.and_then(|tap| tap.level(was >> state::SIGNAL_SHIFT)).map_or(was, |high| latched(was, high));
+            if watched && s != was { self.events.push((cycle, pin as u8, s)); changed = true; }
+            self.last[pin] = s;
+        }
         self.pads = pads;
+        changed
     }
+
+    /// Jumperly patch J69: the hold latches and the power as they were given last.
+    pub fn pads(&self) -> Pads { self.pads }
 
     /// Jumperly patch J69: what `pin` shows the circuit, whatever its registers say.
     pub fn shown(&self, p: &Peripherals, pin: usize) -> u32 {

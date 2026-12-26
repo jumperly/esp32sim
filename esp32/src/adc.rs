@@ -125,6 +125,14 @@ impl ClassicAdc {
         })
     }
 
+    /// Jumperly patch J69: the domain of the RTC peripherals lost its power, and with it the two converters: their
+    /// XPD_DAC (bit 18) and DAC_XPD_FORCE (bit 10) of RTC_IO_PAD_DAC1_REG and RTC_IO_PAD_DAC2_REG; true if one was on.
+    pub fn dacs_off(&mut self) -> bool {
+        let on = !self.dac_outputs().is_empty();
+        for off in [0x84, 0x88] { self.rtc_io.write(off, self.rtc_io.read(off) & !(1 << 18 | 1 << 10)); }
+        on
+    }
+
     pub fn dac_outputs(&self) -> Vec<(u8, u32)> {
         (0..2)
             .filter_map(|channel| {

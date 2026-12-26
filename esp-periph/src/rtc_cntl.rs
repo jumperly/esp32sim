@@ -47,11 +47,19 @@ impl RtcCntl {
         (self.sens_adc, self.deep_sleep_regs) = (old.sens_adc, old.deep_sleep_regs);
         (self.analog, self.now_cycles, self.chip_temp) = (old.analog, old.now_cycles, old.chip_temp);
     }
+    /// Jumperly patch J69: what any reset ends in the registers it keeps, before the next program changes other
+    /// bits of theirs: the request to sleep (STATE0.SLEEP_EN) and the radio's power (`esp_soc::power::RTC_RF_POWER` of
+    /// ANA_CONF, at `ana_conf`: a crash leaves it on).
+    pub fn after_reset(&mut self, ana_conf: u32) {
+        self.ram.write(0x18, self.ram.read(0x18) & !(1 << 31));
+        self.ram.write(ana_conf, self.ram.read(ana_conf) & !(1 << 28 | 1 << 27));
+    }
     fn request_reset(&mut self, cause: u32) { if !self.sw_reset { self.sw_reset = true; self.reset_cause = cause; } }
-    /// Advance the watchdog by RTC slow-clock ticks.
+    /// Advance the watchdog by RTC slow-clock ticks. Deep sleep of the S3 and the C3 pauses it with
+    /// WDT_PAUSE_IN_SLP (bit 9, IDF v5.5.5 soc/<chip>/register/soc/rtc_cntl_reg.h; Jumperly patch J69).
     pub fn wdt_tick(&mut self, ticks: u64) {
         let conf0 = self.ram.read(self.wdt_base);
-        if conf0 & (1 << 31) == 0 { return; }
+        if conf0 & (1 << 31) == 0 || self.deep_sleep && conf0 & (1 << 9) != 0 { return; }
         self.wdt_count += ticks;
         while self.wdt_stage < 4 {
             let timeout = self.ram.read(self.wdt_base + 4 + 4 * self.wdt_stage as u32) as u64;
