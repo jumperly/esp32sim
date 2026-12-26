@@ -602,11 +602,12 @@ impl Peripherals {
             self.pcnt.matrix_edges(&mut self.gpio);
             irq_changed |= before != self.pcnt.irq();
         }
+        // Jumperly patch J72: taken before the sample, whose bit can end a received frame or raise a bus error.
+        let twai_irq_before = self.twai.irq();
         if self.twai.take_sample_pending() {
             let rx_level = self.twai_rx_level();
             self.twai.sample_bus(rx_level);
         }
-        let twai_irq_before = self.twai.irq();
         irq_changed |= Dispatch::tick(self, cycles);
         irq_changed |= twai_irq_before != self.twai.irq();
         self.sync_twai_gpio();
