@@ -114,10 +114,51 @@ impl esp_soc::soft_i2c::SoftI2cBus for crate::bus::SocBus {
     }
 }
 
+/// Jumperly patch J66: the computer at the board's USB socket (`cdc_host`). The internal PHY behind
+/// the socket belongs to USB-Serial/JTAG until a program gives it to the OTG core, as TinyUSB does.
+impl crate::bus::SocBus {
+    /// Between two slices: what the firmware has written to its serial port on the OTG core. The cable
+    /// is plugged in once that core has the PHY: a program that stays on USB-Serial/JTAG pays nothing.
+    pub fn poll_cdc_host(&mut self) -> Vec<u8> {
+        use esp_soc::SocBus as _;
+        let Some(mut host) = self.cdc_host.take() else { return Vec::new() };
+        if !self.usb_host && self.periph.usb_phy_to_otg() { self.attach_usb_host(Default::default()).expect("the S3 has an OTG port"); }
+        let read = if self.usb_host { self.usb_link().map(|link| host.poll(link)) } else { None };
+        self.cdc_host = Some(host);
+        read.unwrap_or_default()
+    }
+
+    /// Bytes typed at the computer, for the serial port of the OTG core; false while the PHY is
+    /// USB-Serial/JTAG's, which takes them then.
+    pub fn type_to_cdc(&mut self, data: &[u8]) -> bool {
+        let Some(host) = self.cdc_host.as_mut().filter(|_| self.periph.usb_phy_to_otg()) else { return false };
+        host.send(data);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::periph::Peripherals;
+
+    /// Jumperly patch J66.
+    #[test]
+    fn the_computer_at_the_socket_talks_to_the_core_that_has_the_phy() {
+        use emu_core::Bus as _;
+        use esp_soc::SocBus as _;
+        let mut b = crate::bus::SocBus::new(1 << 16, 0, [0; 6]);
+        assert!(b.poll_cdc_host().is_empty() && !b.type_to_cdc(b"a"), "no computer outside Jumperly mode");
+        b.cdc_host = Some(Default::default());
+        b.poll_cdc_host();
+        assert!(!b.type_to_cdc(b"a") && b.usb_link().is_none(), "USB-Serial/JTAG has the PHY at reset");
+        b.write32(0x6000_8120, 3 << 19).unwrap();                        // RTC_CNTL_USB_CONF: SW_HW_USB_PHY_SEL, SW_USB_PHY_SEL
+        assert!(b.type_to_cdc(b"b"));
+        for _ in 0..2 { b.poll_cdc_host(); b.tick(240_000); }
+        assert!(b.usb_link().is_some_and(|l| l.port().power && !l.port().connected), "the socket has its VBUS, the core no pull-up yet");
+        b.write32(0x6000_8120, 1 << 20).unwrap();
+        assert!(!b.type_to_cdc(b"c"), "back at USB-Serial/JTAG");
+    }
 
     fn periph() -> Peripherals { Peripherals::new([0; 6]) }
 

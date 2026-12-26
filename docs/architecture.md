@@ -30,7 +30,8 @@ esp-soc/      Machine<S: Soc>, written once for every chip: the scheduler (256-i
               a bit-banged SPI slave
   camera.rs   OV5640 and OV2640 sensors and host frames, independent of the capture block
   ble.rs      a packet-level BLE controller and virtual peer behind each chip's VHCI glue
-  usb_host.rs the host on the other end of the USB cable: enumeration, mass storage, FAT32
+  usb_host.rs the host on the other end of the USB cable: enumeration, mass storage, FAT32; cdc.rs
+              (Jumperly patch J66): a terminal on the device's serial port, polled between slices
   wifi.rs     the virtual 802.11 access point (beacons, probe/auth/assoc, WPA2 four-way
               handshake) and StationLink, the station's side of the air every chip's MAC shares
   net.rs      the emulated subnet 10.0.2.0/24: ARP, DHCP, ICMP, DNS, SNTP

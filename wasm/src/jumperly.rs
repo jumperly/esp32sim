@@ -11,7 +11,8 @@ use super::{bytes, log, Emu};
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::chip::set_native_bus_host;
 
-/// USB-Serial/JTAG as a fourth console "port" after UART0..2.
+/// USB-Serial/JTAG as a fourth console "port" after UART0..2. On the S3 (Jumperly patch J66) also the
+/// serial port a firmware brings up on the USB-OTG core: both sit behind the board's one socket.
 pub(crate) const USB_PORT: u32 = 3;
 
 /// Why a BLE export refuses: the chip has no virtual controller (J28), or no Bluetooth (J29).
@@ -115,7 +116,7 @@ pub unsafe extern "C" fn esp32sim_gpio_set_input(e: *mut Emu, pin: u32, level: u
 }
 
 /// Take the bytes the guest wrote to console `port` (0..2 UART, 3 USB-Serial/JTAG — not on the
-/// classic ESP32): length; bytes in the buffer.
+/// classic ESP32 — or the S3's OTG serial port, J66): length; bytes in the buffer.
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access.
@@ -138,7 +139,8 @@ pub unsafe extern "C" fn esp32sim_uart_take(e: *mut Emu, port: u32) -> u32 {
 /// Bytes from the host into console `port`'s receive side (0..2 UART FIFO, 3 USB-Serial/JTAG):
 /// the number of leading bytes accepted. A UART takes what fits in its 128-byte receive FIFO and
 /// never overflows it — the host keeps the rest and offers it again after the guest has read; the
-/// USB-Serial/JTAG port queues everything. An invalid port (the C3 and, Jumperly patch J37, the C6
+/// USB port queues everything (on the S3 the OTG serial port while the firmware gives that core the
+/// PHY, Jumperly patch J66: a computer opens it and sends what the program takes). An invalid port (the C3 and, Jumperly patch J37, the C6
 /// have UART0..1, the classic ESP32 no USB-Serial/JTAG) or a chip without the ABI takes 0.
 ///
 /// # Safety
