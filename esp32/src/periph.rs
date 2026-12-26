@@ -747,6 +747,7 @@ impl ClassicRtc {
             0x34 => 0x38,
             0x38 => 0x34, // keep WAKEUP_STATE separate from shared RESET_STATE
             0xb0..=0xbc => off + 0x10,
+            0xc0..=0xcc => off - 0x10, // Jumperly patch J69: EXT_WAKEUP1 is not STORE7
             _ => off,
         }
     }

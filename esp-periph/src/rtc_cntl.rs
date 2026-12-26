@@ -39,6 +39,14 @@ struct DeepSleepRegs { dig_pwc: u32, wakeup_cause: u32 }
 
 impl RtcCntl {
     pub fn preset_after_bootloader(&mut self) { self.ram.write(0xc0, 0xFFD7_0028); self.ram.write(0xc4, 0xFF0F_00F0); }
+    /// Jumperly patch J69: the RTC domain after a chip reset (EN, power): its registers and its timer start
+    /// again, with the cause POWERON; what the board feeds into the chip stays.
+    pub fn chip_reset(&mut self) {
+        let fresh = Self::with_wdt_base(self.wdt_base);
+        let old = std::mem::replace(self, fresh);
+        (self.sens_adc, self.deep_sleep_regs) = (old.sens_adc, old.deep_sleep_regs);
+        (self.analog, self.now_cycles, self.chip_temp) = (old.analog, old.now_cycles, old.chip_temp);
+    }
     fn request_reset(&mut self, cause: u32) { if !self.sw_reset { self.sw_reset = true; self.reset_cause = cause; } }
     /// Advance the watchdog by RTC slow-clock ticks.
     pub fn wdt_tick(&mut self, ticks: u64) {

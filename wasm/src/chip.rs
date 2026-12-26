@@ -50,8 +50,8 @@ pub(crate) trait JumperlyChip {
     fn take_pwm(&mut self) -> Vec<PwmEvent>;
     /// The pad voltage of ADC pin `gpio`; false for another pin or outside Jumperly mode.
     fn adc_set(&mut self, gpio: u32, mv: u32) -> bool;
-    /// Restart the chip from the host (RESET / EN), like a guest software reset; on the C6 a chip
-    /// reset with the power-on cause (Jumperly patch J37).
+    /// Restart the chip from the host (RESET / EN): a chip reset, with the power-on cause and the RTC
+    /// domain as at power-on (Jumperly patch J37 on the C6, J69 on the S3, C3 and classic).
     fn reset(&mut self);
     /// Jumperly patch J29: restart the chip from the host with the ROM's reset cause `cause`;
     /// false, and nothing done, for a cause the chip does not take (only `reset` by default).
@@ -64,6 +64,9 @@ pub(crate) trait JumperlyChip {
     fn bus_pending(&self) -> bool { false }
     /// I2S controller `port` for the host's receive side (J17), None when the chip has no host I2S.
     fn i2s(&mut self, port: u32) -> Option<&mut esp_periph::I2s> { let _ = port; None }
+    /// Jumperly patch J69: the cycles so far with the radio's power on and in deep sleep
+    /// (`esp_soc::power::PowerUse`); (0, 0) for a chip without the model (the ESP8266).
+    fn power(&self) -> (u64, u64) { (0, 0) }
     /// Elapsed cycles the device models have not seen yet.
     fn pending_cycles(&self) -> u64 { 0 }
     /// Deliver the bus's deferred device time; the cycle count after it.

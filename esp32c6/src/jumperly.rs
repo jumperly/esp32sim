@@ -8,6 +8,7 @@
 //! (`tools/esp32c6-libs/3.3.12/include/soc/esp32c6/`), files named below.
 use crate::periph::Peripherals;
 use esp_soc::pins::{ChipPins, NativeSpi};
+use esp_soc::power::{Pad, Pads, LET_GO};
 
 /// CLK, MISO, MOSI, CS0..5 of SPI2 in the GPIO matrix (IDF v5.5.4
 /// components/soc/esp32c6/include/soc/gpio_sig_map.h:115-126,197-209) and its IO_MUX set, function
@@ -78,6 +79,11 @@ pub fn pin_state(p: &Peripherals, pin: usize) -> u32 {
 /// Jumperly patch J56: a pin state that carries a chip select of SPI2, FSPICS0..5.
 fn is_select(state: u32) -> bool { SPI2_SIGNALS[3..].contains(&(state >> state::SIGNAL_SHIFT)) }
 
+/// Jumperly patch J69: the pads whose hold latch is set (`gpio_hold_en`), LP_AON_GPIO_HOLD0_REG at 0x600B_102C
+/// for all of them (IDF v5.5.5 soc/esp32c6/register/soc/lp_aon_reg.h; hal/esp32c6/include/hal/gpio_ll.h). They
+/// hold in deep sleep too (SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP).
+pub fn holds(p: &Peripherals, _asleep: bool) -> u64 { u64::from(p.lpsys.ram.read(crate::periph::LpSys::AON + 0x2c)) }
+
 /// Last reported state of every pin and the changes not yet taken by the host.
 pub struct PinWatch {
     pub mask: u64,
@@ -89,6 +95,8 @@ pub struct PinWatch {
     /// Jumperly patch J57: the pads of a software I2C transaction with a target of the circuit, and
     /// the state each shows meanwhile (`SoftPads::hidden`)
     pub hidden: Vec<(u8, u32)>,
+    /// Jumperly patch J69: the pads a hold latch keeps, and all of them in deep sleep (`set_pads`)
+    pads: Pads,
 }
 
 impl PinWatch {
@@ -96,7 +104,7 @@ impl PinWatch {
         let mut last = [0; PINS];
         for (pin, s) in last.iter_mut().enumerate() { *s = pin_state(p, pin); }
         let selects = (0..PINS).filter(|&pin| is_select(last[pin])).fold(0, |m, pin| m | 1 << pin);
-        PinWatch { mask, last, events: Vec::new(), selects, hidden: Vec::new() }
+        PinWatch { mask, last, events: Vec::new(), selects, hidden: Vec::new(), pads: Pads { held: holds(p, false), asleep: false } }
     }
 
     /// Record every watched pin whose state changed since the last check; true if any did.
@@ -108,12 +116,28 @@ impl PinWatch {
         self.selects != 0 && self.check_pads(p, cycle, self.selects)
     }
 
+    /// Jumperly patch J69: the hold latches changed, or the power of the digital domain. A pad that nobody
+    /// watches is looked at now: its latch keeps the state of this moment.
+    pub fn set_pads(&mut self, p: &Peripherals, pads: Pads) {
+        for pin in (0..PINS).filter(|&pin| !self.mask & pads.held & !self.pads.held & 1 << pin != 0) { self.last[pin] = pin_state(p, pin); }
+        self.pads = pads;
+    }
+
+    /// Jumperly patch J69: what `pin` shows the circuit, whatever its registers say.
+    pub fn shown(&self, p: &Peripherals, pin: usize) -> u32 {
+        match self.pads.of(pin) { Pad::Live => pin_state(p, pin), Pad::Held => self.last[pin], Pad::Off => LET_GO }
+    }
+
     fn check_pads(&mut self, p: &Peripherals, cycle: u64, pads: u64) -> bool {
         let mut changed = false;
         for pin in 0..PINS {
             if self.mask & pads & (1u64 << pin) == 0 { continue; }
             let hidden = self.hidden.iter().find(|h| usize::from(h.0) == pin);
-            let s = hidden.map_or_else(|| pin_state(p, pin), |h| h.1);
+            let s = match self.pads.of(pin) {   // Jumperly patch J69
+                Pad::Held => continue,
+                Pad::Off => LET_GO,
+                Pad::Live => hidden.map_or_else(|| pin_state(p, pin), |h| h.1),
+            };
             if s != self.last[pin] {
                 self.last[pin] = s;
                 self.selects = self.selects & !(1 << pin) | u64::from(is_select(s)) << pin;
@@ -125,11 +149,6 @@ impl PinWatch {
     }
 }
 
-/// Jumperly patch J37: the host log line when the guest asks the PMU to sleep. Light and deep sleep
-/// both end in `pmu_sleep_start`, which sets PMU_SLEEP_REQ (`pmu_ll_hp_set_sleep_enable`,
-/// hal/esp32c6/include/hal/pmu_ll.h:464-467) and waits for the PMU's wake-up or reject interrupt;
-/// upstream's PMU is register RAM, so the sketch stays in that loop.
-pub const SLEEP_NOTE: &str = "[emu] sleep: ESP32-C6 sleep is not modelled: the sketch stops in esp_light_sleep_start() / esp_deep_sleep_start()";
 /// Jumperly patch J37: the host log line when the guest first writes a TWAI controller, which
 /// upstream has only as register RAM (`Peripherals::block_name`).
 pub const TWAI_NOTE: &str = "[emu] twai: the ESP32-C6 TWAI controller is not modelled: no frame is sent or received";
@@ -141,10 +160,6 @@ pub const LP_UART_NOTE: &str = "[emu] lp-uart: the ESP32-C6 LP UART (Serial2) is
 /// mode lets its start finish (`periph::BleAes`), but it has no radio.
 pub const BLE_RADIO_NOTE: &str = "[emu] bluetooth: the ESP32-C6 Bluetooth controller has no radio without the application ELF: nothing is sent or received";
 
-/// PMU_SLP_WAKEUP_CNTL0_REG, DR_REG_PMU_BASE 0x600B0000 + 0x120, with PMU_SLEEP_REQ at bit 31
-/// (register/soc/pmu_reg.h:2257-2264; register/soc/reg_base.h:61).
-const PMU_SLP_WAKEUP_CNTL0: u32 = 0x600B_0120;
-const PMU_SLEEP_REQ: u32 = 1 << 31;
 /// The 4 KB blocks of TWAI0 and TWAI1: DR_REG_TWAI0_BASE 0x6000B000, DR_REG_TWAI1_BASE 0x6000D000
 /// (register/soc/reg_base.h:24, :26); SOC_TWAI_CONTROLLER_NUM 2 (include/soc/soc_caps.h:470).
 const TWAI0_BLOCK: u32 = 0x6000B;
@@ -184,16 +199,12 @@ impl esp_soc::ble::peer::AirPort for crate::ble::Ble {
 /// this, not the peripherals). They only watch the guest's register writes; what the guest reads
 /// and does is upstream's.
 #[derive(Default)]
-pub struct Notes { sleep: bool, twai: bool, lp_uart: bool, ble_radio: bool, lines: Vec<&'static str> }
+pub struct Notes { twai: bool, lp_uart: bool, ble_radio: bool, lines: Vec<&'static str> }
 
 impl Notes {
     /// The guest wrote `v` (the whole word) to the register at `addr`.
     #[inline]
     pub fn check(&mut self, addr: u32, v: u32) {
-        if addr == PMU_SLP_WAKEUP_CNTL0 && v & PMU_SLEEP_REQ != 0 && !self.sleep {
-            self.sleep = true;
-            self.lines.push(SLEEP_NOTE);
-        }
         if matches!(addr >> 12, TWAI0_BLOCK | TWAI1_BLOCK) && !self.twai {
             self.twai = true;
             self.lines.push(TWAI_NOTE);
@@ -310,38 +321,31 @@ mod tests {
         assert!(!w.check(&p, 40));
     }
 
-    /// The sleep note at a write of PMU_SLP_WAKEUP_CNTL0 (0x600B_0120) with PMU_SLEEP_REQ (bit 31),
-    /// the TWAI note at any write into TWAI0 (0x6000_B000) or TWAI1 (0x6000_D000), each once a run.
+    /// The TWAI note at any write into TWAI0 (0x6000_B000) or TWAI1 (0x6000_D000), once a run.
     #[test]
-    fn notes_come_once_from_a_sleep_request_and_a_twai_write() {
+    fn a_note_comes_once_from_a_twai_write() {
         let mut n = Notes::default();
-        n.check(0x600B_0120, 0x7fff_ffff);                               // the other bits: no request
-        n.check(0x600B_0124, 1 << 31);                                   // PMU_SLP_WAKEUP_CNTL1
         n.check(0x6000_C000, 1);                                         // I2S, between the TWAI blocks
         n.check(0x6000_E058, 1);                                         // APB_SARADC
         assert!(n.take().is_empty());
-        n.check(0x600B_0120, 1 << 31);
-        n.check(0x600B_0120, 1 << 31);
         n.check(0x6000_DFFC, 0);                                         // TWAI1's last word
         n.check(0x6000_B000, 1);                                         // TWAI0
-        assert_eq!(n.take(), vec![SLEEP_NOTE.to_string(), TWAI_NOTE.to_string()]);
-        n.check(0x600B_0120, 1 << 31);
+        assert_eq!(n.take(), vec![TWAI_NOTE.to_string()]);
         n.check(0x6000_B000, 1);
         assert!(n.take().is_empty(), "once a run");
     }
 
     /// The bus hands its register writes to the notes in Jumperly mode only, and the registers
-    /// (upstream's RAM behind the PMU and the TWAI blocks) read back what was written either way.
+    /// (upstream's RAM behind the TWAI blocks) read back what was written either way.
     #[test]
     fn the_note_hook_only_observes() {
         use riscv_rv32::bus::Bus;
         for on in [false, true] {
             let mut bus = crate::bus::SocBus::new(1024, [0; 6]);
             if on { bus.notes = Some(Notes::default()); }
-            bus.write32(0x600B_0120, 1 << 31).unwrap();
             bus.write32(0x6000_D008, 0x5a).unwrap();
-            assert_eq!((bus.read32(0x600B_0120).unwrap(), bus.read32(0x6000_D008).unwrap()), (1 << 31, 0x5a));
-            assert_eq!(bus.notes.as_mut().map(Notes::take).unwrap_or_default().len(), if on { 2 } else { 0 });
+            assert_eq!(bus.read32(0x6000_D008).unwrap(), 0x5a);
+            assert_eq!(bus.notes.as_mut().map(Notes::take).unwrap_or_default().len(), usize::from(on));
         }
     }
 

@@ -5,6 +5,7 @@
 //! answer before the guest reads the pin again. The state word has the S3 layout, so the host
 //! reads every chip the same way.
 use crate::periph::Peripherals;
+use esp_soc::power::{Pad, Pads, LET_GO};
 
 /// GPIO0..GPIO39 (GPIO20, 24 and 28..31 are not bonded and read as plain, idle pads).
 pub const PINS: usize = 40;
@@ -94,6 +95,38 @@ fn chip_select(p: &Peripherals, pin: usize) -> Option<(u32, bool)> {
 /// Jumperly patch J56: a pin state that carries a chip select of a GP-SPI.
 fn is_select(state: u32) -> bool { matches!(state >> state::SIGNAL_SHIFT, 11 | 61 | 62 | 68..=70) }
 
+/// The hold bits of the RTC pads in RTC_IO (rtc_io_reg.h, IDF v5.5.5: PDAC1_HOLD and PDAC2_HOLD bit 29,
+/// X32N_HOLD 29 and X32P_HOLD 24, TOUCH_PADn_HOLD 31): (GPIO, offset, bit).
+const RTC_HOLDS: [(usize, u32, u32); 12] = [
+    (25, 0x84, 29), (26, 0x88, 29), (33, 0x8c, 29), (32, 0x8c, 24),
+    (4, 0x94, 31), (0, 0x98, 31), (2, 0x9c, 31), (15, 0xa0, 31),
+    (13, 0xa4, 31), (12, 0xa8, 31), (14, 0xac, 31), (27, 0xb0, 31),
+];
+/// The digital pads in RTC_IO_DIG_PAD_HOLD_REG (+0x74; `GPIO_HOLD_MASK`, hal/esp32/include/hal/gpio_ll.h): (GPIO, bit).
+const DIGITAL_HOLDS: [(usize, u32); 16] = [
+    (3, 0), (1, 1), (6, 2), (7, 3), (8, 4), (9, 5), (10, 6), (11, 7), (5, 8),
+    (16, 9), (17, 10), (18, 11), (19, 12), (21, 14), (22, 15), (23, 16),
+];
+
+/// Jumperly patch J69: the pads whose hold latch is set (`gpio_hold_en`). In deep sleep the digital ones work only
+/// with the autohold of RTC_CNTL_DIG_ISO_REG (+0x88, `gpio_deep_sleep_hold_en`; driver/gpio.h).
+pub fn holds(p: &Peripherals, asleep: bool) -> u64 {
+    let mut held = RTC_HOLDS.iter().filter(|&&(_, off, bit)| p.adc.rtc_io.read(off) & 1 << bit != 0).fold(0, |m, &(pin, ..)| m | 1 << pin);
+    if !asleep || Pad::autohold(p.rtc.0.ram.read(0x88)) {
+        let digital = p.adc.rtc_io.read(0x74);
+        held |= DIGITAL_HOLDS.iter().filter(|&&(_, bit)| digital & 1 << bit != 0).fold(0, |m, &(pin, _)| m | 1 << pin);
+    }
+    held
+}
+
+/// Jumperly patch J69: what `pin` shows in deep sleep without a hold. The pulls of an RTC pad are in RTC_IO,
+/// where they work as long as the RTC peripherals have power, as they do for an EXT0 wake: a button to
+/// ground with `INPUT_PULLUP` still wakes the chip.
+fn asleep_state(p: &Peripherals, pin: usize) -> u32 {
+    let (up, down) = if p.rtc_peripherals_on() { rtc_pulls(p, pin) } else { (false, false) };
+    LET_GO | if up { state::PULL_UP } else { 0 } | if down { state::PULL_DOWN } else { 0 }
+}
+
 /// Last reported state of every pin and the changes not yet taken by the host.
 pub struct PinWatch {
     pub mask: u64,
@@ -105,6 +138,8 @@ pub struct PinWatch {
     /// Jumperly patch J57: the pads of a software I2C transaction with a target of the circuit, and
     /// the state each shows meanwhile (`SoftPads::hidden`)
     pub hidden: Vec<(u8, u32)>,
+    /// Jumperly patch J69: the pads a hold latch keeps, and all of them in deep sleep (`set_pads`)
+    pads: Pads,
 }
 
 impl PinWatch {
@@ -112,7 +147,7 @@ impl PinWatch {
         let mut last = [0; PINS];
         for (pin, s) in last.iter_mut().enumerate() { *s = pin_state(p, pin); }
         let selects = (0..PINS).filter(|&pin| is_select(last[pin])).fold(0, |m, pin| m | 1 << pin);
-        PinWatch { mask, last, events: Vec::new(), selects, hidden: Vec::new() }
+        PinWatch { mask, last, events: Vec::new(), selects, hidden: Vec::new(), pads: Pads { held: holds(p, false), asleep: false } }
     }
 
     /// Record every watched pin whose state changed since the last check; true if any did.
@@ -124,12 +159,28 @@ impl PinWatch {
         self.selects != 0 && self.check_pads(p, cycle, self.selects)
     }
 
+    /// Jumperly patch J69: the hold latches changed, or the power of the digital domain. A pad that nobody
+    /// watches is looked at now: its latch keeps the state of this moment.
+    pub fn set_pads(&mut self, p: &Peripherals, pads: Pads) {
+        for pin in (0..PINS).filter(|&pin| !self.mask & pads.held & !self.pads.held & 1 << pin != 0) { self.last[pin] = pin_state(p, pin); }
+        self.pads = pads;
+    }
+
+    /// Jumperly patch J69: what `pin` shows the circuit, whatever its registers say.
+    pub fn shown(&self, p: &Peripherals, pin: usize) -> u32 {
+        match self.pads.of(pin) { Pad::Live => pin_state(p, pin), Pad::Held => self.last[pin], Pad::Off => asleep_state(p, pin) }
+    }
+
     fn check_pads(&mut self, p: &Peripherals, cycle: u64, pads: u64) -> bool {
         let mut changed = false;
         for pin in 0..PINS {
             if self.mask & pads & (1u64 << pin) == 0 { continue; }
             let hidden = self.hidden.iter().find(|h| usize::from(h.0) == pin);
-            let s = hidden.map_or_else(|| pin_state(p, pin), |h| h.1);
+            let s = match self.pads.of(pin) {   // Jumperly patch J69
+                Pad::Held => continue,
+                Pad::Off => asleep_state(p, pin),
+                Pad::Live => hidden.map_or_else(|| pin_state(p, pin), |h| h.1),
+            };
             if s != self.last[pin] {
                 self.last[pin] = s;
                 self.selects = self.selects & !(1 << pin) | u64::from(is_select(s)) << pin;

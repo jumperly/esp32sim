@@ -204,11 +204,10 @@ pub unsafe extern "C" fn esp32sim_pwm_take(e: *mut Emu) -> u32 {
     outs.len() as u32
 }
 
-/// Jumperly patch J8: restart the chip from the host (the board's RESET button / EN pin) the way a
-/// guest software reset does - same reboot, same `chip reset` log line; the cycle count keeps
-/// going. The ESP32-C6 takes it as the chip reset EN low is (J37): the power-on cause 0x01 and the
-/// LP domain as at power-on (`JumperlyChip::reset` of `chips/c6.rs`). Returns 1 for other chips or
-/// before boot. Call it between runs.
+/// Jumperly patch J8: restart the chip from the host (the board's RESET button / EN pin): the same
+/// `chip reset` log line as a guest's own reset; the cycle count keeps going. It is the chip reset
+/// EN low is (J37 on the C6, J69 on the others): the power-on cause 0x01 and the RTC (LP) domain as
+/// at power-on (`JumperlyChip::reset`). Returns 1 for other chips or before boot. Call it between runs.
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access.
@@ -240,6 +239,21 @@ pub unsafe extern "C" fn esp32sim_reset_cause(e: *mut Emu, cause: u32) -> u32 {
     if c.reset_with_cause(cause) { return 0; }
     log(&format!("[emu] reset cause {cause}: not taken on the {chip} (the ESP8266 takes 1 power-on and 2 RST pad; esp32sim_reset is the chip's reset)"));
     1
+}
+
+/// Jumperly patch J69: what the chip's supply current depends on, in cycles since the machine was made
+/// (as `esp32sim_cycles`): `which` 0 the time with the radio's power on (ESP-IDF turns it on to
+/// receive and to transmit), 1 the time in deep sleep. 0 for the ESP8266, for another `which` and
+/// for a chip without the Jumperly ABI.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_power(e: *mut Emu, which: u32) -> f64 {
+    // SAFETY: the caller provides exclusive access to a live emulator.
+    let e = unsafe { &mut *e };
+    let (radio, asleep) = e.m.chip_mut().map_or((0, 0), |c| c.power());
+    match which { 0 => radio as f64, 1 => asleep as f64, _ => 0.0 }
 }
 
 /// Jumperly patch J16: the module's flash is octal SPI (ESP32-S3-WROOM-2: Macronix octal commands,

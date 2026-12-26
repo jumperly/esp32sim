@@ -1,0 +1,162 @@
+// Jumperly patch J69: the time with the radio's power on and in deep sleep (`esp_soc::power::PowerUse`),
+// and the pads of a chip that sleeps or holds them (`esp_soc::power::Pad`). Each chip's
+// `tests/power_use.rs` defines `chip` and includes this file.
+use emu_core::Bus;
+use esp_soc::{SocBus, Stop};
+
+/// The write-1 registers of the GPIO block, for the pads 0..31 and 32..63.
+const OUT_W1TS: [u32; 2] = [0x8, 0x14];
+const OUT_W1TC: [u32; 2] = [0xc, 0x18];
+const ENABLE_W1TS: [u32; 2] = [0x24, 0x30];
+/// The drive of a pad: high, low, let go of.
+const HIGH: u32 = chip::state::OUT | chip::state::ENABLE;
+const LOW: u32 = chip::state::ENABLE;
+const OFF: u32 = 0;
+const PADS: [u8; 2] = [chip::RTC_PAD, chip::DIGITAL_PAD];
+
+/// The cycles with the radio on and asleep so far.
+fn used(m: &chip::Machine) -> (u64, u64) { m.bus.power.so_far(m.bus.cycles()) }
+
+/// Run for `cycles` and a bit more: how many passed.
+fn run(m: &mut chip::Machine, cycles: u64) -> u64 {
+    let from = m.bus.cycles();
+    while m.bus.cycles() < from + cycles { assert!(matches!(m.run(1000), Stop::MaxInsns)); }
+    m.bus.cycles() - from
+}
+
+/// Sleep on, and boot after the wake.
+fn wake(m: &mut chip::Machine) {
+    for _ in 0..1000 {
+        if matches!(m.run(10_000), Stop::SwReset) { m.reboot(); return; }
+    }
+    panic!("the timer never woke the chip");
+}
+
+fn gpio(m: &mut chip::Machine, reg: [u32; 2], pad: u8) {
+    m.bus.write32(chip::GPIO + reg[usize::from(pad / 32)], 1 << (pad % 32)).unwrap();
+}
+
+/// A machine whose program drives both pads high, with the changes from here on watched.
+fn driving() -> chip::Machine {
+    let mut m = chip::machine();
+    for pad in PADS {
+        gpio(&mut m, OUT_W1TS, pad);
+        gpio(&mut m, ENABLE_W1TS, pad);
+    }
+    m.bus.pin_watch = Some(chip::PinWatch::new(&m.bus.periph, 1 << PADS[0] | 1 << PADS[1]));
+    m
+}
+
+/// The pads' changes since the last call: the pad, its drive.
+fn changes(m: &mut chip::Machine) -> Vec<(u8, u32)> {
+    std::mem::take(&mut m.bus.pin_watch.as_mut().unwrap().events).into_iter().map(|(_, pin, s)| (pin, s & HIGH)).collect()
+}
+
+#[test]
+fn the_radio_counts_while_its_power_is_on() {
+    let mut m = chip::machine();
+    let (reg, on, off) = chip::RADIO;
+    run(&mut m, 5000);
+    assert_eq!(used(&m), (0, 0));
+    m.bus.write32(reg, on).unwrap();
+    let first = run(&mut m, 5000);
+    assert_eq!(used(&m), (first, 0));
+    m.bus.write32(reg, off).unwrap();
+    run(&mut m, 5000);
+    assert_eq!(used(&m), (first, 0), "off between two beacons");
+    m.bus.write32(reg, on).unwrap();
+    let second = run(&mut m, 3000);
+    assert_eq!(used(&m), (first + second, 0));
+    // a software reset ends it
+    m.bus.request_reset(12);
+    m.reboot();
+    run(&mut m, 5000);
+    assert_eq!(used(&m), (first + second, 0));
+}
+
+#[test]
+fn deep_sleep_counts_until_the_wake_and_ends_the_radio() {
+    let mut m = chip::machine();
+    m.bus.write32(chip::RADIO.0, chip::RADIO.1).unwrap();
+    let radio = run(&mut m, 5000);
+    chip::sleep(&mut m, 50, 0);
+    let from = m.bus.cycles();
+    let slept = run(&mut m, 5000);
+    assert_eq!(used(&m), (radio, slept));
+    wake(&mut m);
+    let slept = m.bus.cycles() - from;
+    run(&mut m, 5000);
+    assert_eq!(used(&m), (radio, slept));
+}
+
+#[test]
+fn a_sleeping_chip_lets_go_of_its_pads() {
+    let mut m = driving();
+    chip::sleep(&mut m, 50, 0);
+    assert_eq!(changes(&mut m), [(PADS[0], OFF), (PADS[1], OFF)]);
+    wake(&mut m);
+    assert!(changes(&mut m).is_empty(), "the reset leaves them so");
+    gpio(&mut m, OUT_W1TS, PADS[0]);
+    gpio(&mut m, ENABLE_W1TS, PADS[0]);
+    assert_eq!(changes(&mut m).last(), Some(&(PADS[0], HIGH)), "the next program drives again");
+}
+
+/// `gpio_hold_en`: what the program writes later does not reach the pad until `gpio_hold_dis`.
+#[test]
+fn a_held_pad_keeps_its_state() {
+    for pad in PADS {
+        let mut m = driving();
+        chip::hold(&mut m, pad, true);
+        gpio(&mut m, OUT_W1TC, pad);
+        assert!(changes(&mut m).is_empty(), "GPIO{pad}");
+        chip::hold(&mut m, pad, false);
+        assert_eq!(changes(&mut m), [(pad, LOW)], "GPIO{pad}");
+    }
+}
+
+/// An RTC pad (on the C6 every pad) holds through deep sleep and the reset after it; a digital one
+/// only with `gpio_deep_sleep_hold_en`, otherwise it is let go of and stays so.
+#[test]
+fn a_held_pad_in_deep_sleep() {
+    for (autohold, digital_holds) in [(false, chip::DIGITAL_HOLDS_ASLEEP), (true, true)] {
+        let mut m = driving();
+        for pad in PADS { chip::hold(&mut m, pad, true); }
+        if autohold { chip::autohold(&mut m); }
+        chip::sleep(&mut m, 50, 0);
+        let off = (PADS[1], OFF);
+        assert_eq!(changes(&mut m), if digital_holds { vec![] } else { vec![off] }, "autohold {autohold}");
+        wake(&mut m);
+        assert!(changes(&mut m).is_empty(), "still held after the wake");
+        for pad in PADS { chip::hold(&mut m, pad, false); }
+        let released: Vec<_> = PADS[..if digital_holds { 2 } else { 1 }].iter().map(|&pad| (pad, OFF)).collect();
+        assert_eq!(changes(&mut m), released, "autohold {autohold}: the reset state shows");
+    }
+}
+
+/// The host hears of a sleep the model lacks: a deep one with a wake source besides the timer, a light one.
+#[test]
+fn a_sleep_the_model_lacks_is_told() {
+    let mut m = chip::machine();
+    chip::sleep(&mut m, 50, 0);
+    assert!(chip::notes(&mut m).is_empty(), "the timer wakes the chip");
+    wake(&mut m);
+    chip::sleep(&mut m, 50, chip::OTHER_WAKE);
+    let told = chip::notes(&mut m);
+    assert!(told.len() == 1 && told[0].starts_with("[emu] deep sleep"), "{told:?}");
+    let mut m = chip::machine();
+    chip::light_sleep(&mut m);
+    assert_eq!(chip::notes(&mut m), [esp_soc::power::SleepNotes::LIGHT]);
+    run(&mut m, 5000);
+    assert_eq!(used(&m), (0, 0), "no deep sleep");
+}
+
+/// The board's reset (EN): the whole chip starts again, its RTC domain among it.
+#[test]
+fn a_hold_ends_with_a_chip_reset() {
+    let mut m = driving();
+    for pad in PADS { chip::hold(&mut m, pad, true); }
+    chip::chip_reset(&mut m);
+    m.reboot();
+    assert_eq!(changes(&mut m), [(PADS[0], OFF), (PADS[1], OFF)]);
+    assert_eq!(m.bus.reset_cause(), 1, "POWERON");
+}

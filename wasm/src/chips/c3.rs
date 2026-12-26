@@ -32,7 +32,10 @@ impl JumperlyChip for esp32c3::Machine {
         true
     }
 
-    fn pin_state(&self, pin: u32) -> u32 { pin_state(&self.bus.periph, pin as usize) }
+    fn pin_state(&self, pin: u32) -> u32 {
+        let (p, pin) = (&self.bus.periph, pin as usize);
+        self.bus.pin_watch.as_ref().map_or_else(|| pin_state(p, pin), |w| w.shown(p, pin))   // Jumperly patch J69
+    }
 
     fn take_pin_events(&mut self) -> Vec<(u64, u8, u32)> {
         self.bus.pin_watch.as_mut().map(|w| std::mem::take(&mut w.events)).unwrap_or_default()
@@ -87,7 +90,17 @@ impl JumperlyChip for esp32c3::Machine {
         true
     }
 
-    fn reset(&mut self) { crate::machine::reboot(self); }
+    /// EN (CHIP_PU) low resets the whole chip, as on the C6 (J37): Jumperly patch J69 starts the RTC domain
+    /// again too, so the ROM finds the power-on cause and the pads lose their holds.
+    fn reset(&mut self) {
+        self.bus.periph.rtc.chip_reset();
+        crate::machine::reboot(self);
+    }
+
+    /// Jumperly patch J69.
+    fn power(&self) -> (u64, u64) { self.bus.power.so_far(self.bus.cycles) }
+
+    fn take_notes(&mut self) -> Vec<String> { self.bus.sleep_notes.take() }   // Jumperly patch J69
 
     /// One I2C controller and SPI2.
     fn bus_host(&mut self, i2c: bool, spi: bool) {

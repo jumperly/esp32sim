@@ -36,7 +36,10 @@ impl JumperlyChip for ::esp32::Machine {
         true
     }
 
-    fn pin_state(&self, pin: u32) -> u32 { pin_state(&self.bus.periph, pin as usize) }
+    fn pin_state(&self, pin: u32) -> u32 {
+        let (p, pin) = (&self.bus.periph, pin as usize);
+        self.bus.pin_watch.as_ref().map_or_else(|| pin_state(p, pin), |w| w.shown(p, pin))   // Jumperly patch J69
+    }
 
     fn take_pin_events(&mut self) -> Vec<(u64, u8, u32)> {
         self.bus.pin_watch.as_mut().map(|w| std::mem::take(&mut w.events)).unwrap_or_default()
@@ -104,16 +107,15 @@ impl JumperlyChip for ::esp32::Machine {
     }
 
     /// The host's reset is EN (CHIP_PU), a power-on reset: unlike a guest's software reset it also
-    /// clears the RTC domain, so the DACs power down (RTC_IO PAD_DAC1/2 XPD_DAC bit 18 and
-    /// DAC_XPD_FORCE bit 10, ESP-IDF v5.5.4 `rtc_io_reg.h:783,826`) and `take_dac` reports them
-    /// off. The other RTC registers keep the guest's values (the trait's reset keeps them).
+    /// clears the RTC domain (Jumperly patch J69: all of it, `SocBus::chip_reset`), so the ROM finds the
+    /// power-on cause, the pads lose their holds, the DACs power down and `take_dac` reports them off.
     fn reset(&mut self) {
+        self.bus.chip_reset();
         crate::machine::reboot(self);
-        for reg in [0x3ff4_8484, 0x3ff4_8488] {
-            let v = self.bus.periph.read32(reg);
-            self.bus.periph.write32(reg, v & !((1 << 18) | (1 << 10)));
-        }
     }
+
+    /// Jumperly patch J69.
+    fn power(&self) -> (u64, u64) { self.bus.power.so_far(self.bus.cycles) }
 
     /// Two I2C controllers, HSPI and VSPI. A transfer the host still has finishes with 0xFF.
     fn bus_host(&mut self, i2c: bool, spi: bool) {
@@ -176,9 +178,12 @@ impl JumperlyChip for ::esp32::Machine {
         gpio < PINS as u32 && self.bus.periph.adc.set_touch_input(gpio as u8, touched)
     }
 
-    /// Only an EXT0 wake ends deep sleep: once per sleep, a line when the guest enables another.
+    /// Only an EXT0 pin or the RTC timer ends deep sleep: once per sleep, a line when the guest enables
+    /// another wake source. Jumperly patch J69: and one for a light sleep.
     fn take_notes(&mut self) -> Vec<String> {
-        if self.bus.take_unmodelled_wake() { vec![DEEP_SLEEP_NOTE.into()] } else { Vec::new() }
+        let mut lines = self.bus.sleep_notes.take();
+        if self.bus.take_unmodelled_wake() { lines.push(DEEP_SLEEP_NOTE.into()); }
+        lines
     }
 
     /// Jumperly patch J30: SENS_SAR_SLAVE_ADDR3's TSENS_OUT (the core reads it as degrees F).

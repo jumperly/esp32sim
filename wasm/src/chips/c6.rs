@@ -66,7 +66,10 @@ impl JumperlyChip for esp32c6::Machine {
         true
     }
 
-    fn pin_state(&self, pin: u32) -> u32 { pin_state(&self.bus.periph, pin as usize) }
+    fn pin_state(&self, pin: u32) -> u32 {
+        let (p, pin) = (&self.bus.periph, pin as usize);
+        self.bus.pin_watch.as_ref().map_or_else(|| pin_state(p, pin), |w| w.shown(p, pin))   // Jumperly patch J69
+    }
 
     fn take_pin_events(&mut self) -> Vec<(u64, u8, u32)> {
         self.bus.pin_watch.as_mut().map(|w| std::mem::take(&mut w.events)).unwrap_or_default()
@@ -150,6 +153,9 @@ impl JumperlyChip for esp32c6::Machine {
         self.bus.periph.assist_debug.saved_pc = 0;
     }
 
+    /// Jumperly patch J69.
+    fn power(&self) -> (u64, u64) { self.bus.power.so_far(self.bus.cycles) }
+
     /// One I2C controller (SOC_HP_I2C_NUM 1, include/soc/soc_caps.h:246) and SPI2, the one general
     /// purpose SPI (SOC_SPI_PERIPH_NUM 2 with SPI1 for the flash, soc_caps.h:400), as on the C3.
     fn bus_host(&mut self, i2c: bool, spi: bool) {
@@ -205,7 +211,11 @@ impl JumperlyChip for esp32c6::Machine {
     /// range from the analog register before each read (`esp32c6::periph`'s `tsens_range`).
     fn chip_temp_set(&mut self, centi: i32) -> bool { self.bus.periph.adc.chip_temp.set(centi) }
 
-    fn take_notes(&mut self) -> Vec<String> { self.bus.notes.as_mut().map(esp32c6::jumperly::Notes::take).unwrap_or_default() }
+    fn take_notes(&mut self) -> Vec<String> {
+        let mut lines = self.bus.notes.as_mut().map(esp32c6::jumperly::Notes::take).unwrap_or_default();
+        lines.extend(self.bus.sleep_notes.take());   // Jumperly patch J69
+        lines
+    }
 
     /// Jumperly patch J44: the flash array and SPI1's changed sectors (marked in SPI1 apart from
     /// the dirty ranges `run_spi` clears); the NimBLE init hook's bytes read as the original.

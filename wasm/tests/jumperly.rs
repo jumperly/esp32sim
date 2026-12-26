@@ -2997,7 +2997,7 @@ fn c6_floating_input_reads_low() {
 
 /// The host log lines of the C6's emulator notes (`JumperlyChip::take_notes`, logged by
 /// `esp32sim_run`); later tasks match on them, so they are written out here once more.
-const C6_SLEEP_NOTE: &str = "[emu] sleep: ESP32-C6 sleep is not modelled: the sketch stops in esp_light_sleep_start() / esp_deep_sleep_start()";
+const LIGHT_SLEEP_NOTE: &str = "[emu] light sleep: not modelled, the sketch stops in esp_light_sleep_start()";
 const C6_TWAI_NOTE: &str = "[emu] twai: the ESP32-C6 TWAI controller is not modelled: no frame is sent or received";
 
 /// A host log line of any of the notes (Jumperly patch J39: the LP UART's too; J40: the Bluetooth
@@ -3005,7 +3005,7 @@ const C6_TWAI_NOTE: &str = "[emu] twai: the ESP32-C6 TWAI controller is not mode
 /// own Bluetooth controller must not get one: a false warning is a bug the user sees
 /// (Wi-Fi power management, a peripheral's driver writing near the PMU or the TWAI blocks, the boot's
 /// write of LP_UART_CLK_CONF).
-fn is_c6_note(line: &str) -> bool { ["[emu] sleep", "[emu] twai", "[emu] lp-uart", "[emu] bluetooth"].iter().any(|p| line.starts_with(p)) }
+fn is_c6_note(line: &str) -> bool { ["[emu] light sleep", "[emu] deep sleep", "[emu] twai", "[emu] lp-uart", "[emu] bluetooth"].iter().any(|p| line.starts_with(p)) }
 
 impl Emu {
     /// `boot_c6_with` outside Jumperly mode (the page's plain ABI): the console goes to the JSON
@@ -3452,11 +3452,11 @@ fn c6_chip_temp() {
     assert!(!log.iter().any(|l| is_c6_note(l)), "no false note: {log:?}");
 }
 
-/// `c6-sleep` with D0 open (light) and high (deep): the guest requests sleep from the PMU
-/// (PMU_SLP_WAKEUP_CNTL0_REG bit 31 PMU_SLEEP_REQ: ESP-IDF 5.5 soc/esp32c6/register/soc/pmu_reg.h:2257-2264,
-/// `pmu_ll_hp_set_sleep_enable`, hal/esp32c6/include/hal/pmu_ll.h:464-467), which is not modelled:
-/// the sketch stops there and the host log has the note once. Outside Jumperly mode, and in a
-/// sketch that never sleeps, there is no note, and the guest prints the same either way.
+/// `c6-sleep` with D0 open: a light sleep (PMU_SLP_WAKEUP_CNTL0_REG bit 31 PMU_SLEEP_REQ: ESP-IDF 5.5
+/// soc/esp32c6/register/soc/pmu_reg.h:2257-2264, `pmu_ll_hp_set_sleep_enable`,
+/// hal/esp32c6/include/hal/pmu_ll.h:464-467), which is not modelled: the sketch stops there and the host
+/// log has the note once (Jumperly patch J69: a deep sleep, D0 high, wakes by its timer and gets none).
+/// The guest prints the same outside Jumperly mode; a sketch that never sleeps gets no note.
 #[test]
 fn c6_sleep_note() {
     for (deep, mode) in [(false, "sleep light"), (true, "sleep deep")] {
@@ -3464,23 +3464,24 @@ fn c6_sleep_note() {
         take_native_log();
         let mut e = Emu::boot_c6_with("c6-sleep", drive);
         let mut text = e.run_c6_until(mode, 1_500_000).usb;
-        text += &e.run_c6(1_500_000).usb;
+        text += &e.run_c6(3_000_000).usb;
         let text = text.replace("\r\n", "\n");                                   // Serial.println
-        assert!(text.contains(&format!("Ready\n{mode}\n")), "{text}");
-        assert!(!text.contains("slept") && text.matches("wake=").count() == 1, "the sketch stops in the sleep call: {text}");
+        assert!(text.contains(&format!("wake=0\nReady\n{mode}\n")), "{text}");
+        assert!(!text.contains("slept"), "the sketch stops in the light sleep call: {text}");
+        assert_eq!(text.contains("wake=4\nReady\n"), deep, "{text}");
         let log = take_native_log();
-        assert_eq!(log.iter().filter(|l| *l == C6_SLEEP_NOTE).count(), 1, "{mode}: {log:?}");
-        assert!(!log.iter().any(|l| l.starts_with("[emu] twai")), "{log:?}");
+        assert_eq!(log.iter().filter(|l| *l == LIGHT_SLEEP_NOTE).count(), usize::from(!deep), "{mode}: {log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("[emu] twai") || l.starts_with("[emu] deep sleep")), "{log:?}");
         let mut plain = Emu::boot_c6_plain("c6-sleep", drive);
-        let plain_text = plain.outbox_usb(3_000_000).replace("\r\n", "\n");
-        assert_eq!(plain_text.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>(), text.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>(), "{mode}: the same guest outside Jumperly mode");
-        assert!(!take_native_log().iter().any(|l| l.starts_with("[emu] sleep")), "no note outside Jumperly mode");
+        let plain_text = plain.outbox_usb(4_500_000).replace("\r\n", "\n");
+        let lines = |t: &str| t.lines().filter(|l| !l.is_empty()).take(if deep { 5 } else { usize::MAX }).map(String::from).collect::<Vec<_>>();
+        assert_eq!(lines(&plain_text), lines(&text), "{mode}: the same guest outside Jumperly mode");
     }
     take_native_log();
     let mut e = Emu::boot_c6("c6-blink");
     assert!(e.run_c6(1_500_000).usb.contains("led=off"));
     let log = take_native_log();
-    assert!(!log.iter().any(|l| l.starts_with("[emu] sleep") || l.starts_with("[emu] twai")), "{log:?}");
+    assert!(!log.iter().any(|l| l.contains("sleep") || l.starts_with("[emu] twai")), "{log:?}");
 }
 
 /// `c6-twai` on TWAI0 (D0 open) and TWAI1 (D0 high): the first write into the controller's block
@@ -4230,5 +4231,97 @@ mod flash {
         let first = text.lines().find(|l| l.starts_with("boot=")).unwrap_or_else(|| panic!("no boot line in {text}"));
         assert_eq!(first, "boot=3 eeprom=2 littlefs=2 flash=2", "{text}");
         assert_lines_in_order(&text, &["boot=4 eeprom=3 littlefs=3 flash=3\n", "done"]);
+    }
+}
+
+// ------------------------------------------------------------------ Jumperly patch J69: the radio, deep sleep, the pads
+
+/// The chips of J69: the sketch `<chip>-sleeper`, a station that stays connected, cycles per microsecond, the console port.
+const POWER_CHIPS: [(&str, &str, u64, u32); 4] = [("s3", "wifi-home", MHZ, 0), ("c3", "c3-wifi-home", C3_MHZ, 0), ("c6", "c6-wifi-home", C6_MHZ, 3), ("esp32", "esp32-wifi", ESP32_MHZ, 0)];
+
+fn boot_chip(chip: &str, app: &str, setup: impl FnOnce(*mut esp32sim_wasm::Emu)) -> Emu {
+    match chip { "s3" => Emu::boot_with(app, setup), "c3" => Emu::boot_c3_with(app, setup), "c6" => Emu::boot_c6_with(app, setup), _ => Emu::boot_esp32_with(app, setup) }
+}
+/// Run `us` more microseconds, or until `until` was printed: the pin events, the text of `port`.
+fn run_chip(e: &mut Emu, mhz: u64, port: u32, us: u64, until: &str) -> (Vec<(u64, u8, u32)>, String) {
+    let end = e.cycles() + us * mhz;
+    let (mut ev, mut text) = (Vec::new(), String::new());
+    while e.cycles() < end && (until.is_empty() || !text.contains(until)) {
+        assert_eq!(e.run((end - e.cycles()).min(2_000 * mhz) as u32), 0);
+        ev.extend(e.pin_events());
+        text += &e.uart(port);
+    }
+    assert!(text.contains(until), "no {until:?}: {text}");
+    (ev, text)
+}
+/// Milliseconds so far with the radio's power on (0) or in deep sleep (1).
+fn power_ms(e: &Emu, which: u32, mhz: u64) -> f64 { (unsafe { esp32sim_power(e.0, which) }) / (mhz as f64 * 1000.0) }
+
+/// The sketch `*-sleeper` on the four chips, with the drivers of ESP-IDF: 2 s of deep sleep count as such, the
+/// pad it drives lets go, the one it holds stays high through the sleep and the start after it. The
+/// board's reset in the middle of a sleep is a power-on: the hold ends, the counter in RTC memory too.
+#[test]
+fn a_sleeping_chip_counts_its_sleep_and_lets_go_of_its_pads() {
+    let driven = |e: &Emu, pin: u32| (unsafe { esp32sim_pin_state(e.0, pin) }) & (OUT | ENABLE);
+    for (chip, _, mhz, port) in POWER_CHIPS {
+        take_native_log();
+        let mut e = boot_chip(chip, &format!("{chip}-sleeper"), |_| {});
+        let (_, text) = run_chip(&mut e, mhz, port, 3_000_000, "busy");
+        assert!(text.contains("boot=1 wake=0"), "{chip}: {text}");
+        assert_eq!((driven(&e, 4), driven(&e, 2), power_ms(&e, 1, mhz)), (OUT | ENABLE, OUT | ENABLE, 0.0), "{chip}");
+        run_chip(&mut e, mhz, port, 1_000_000, "sleep");
+        let (ev, text) = run_chip(&mut e, mhz, port, 1_000_000, "");
+        assert_eq!(text.trim(), "", "{chip} sleeps");
+        assert_eq!((driven(&e, 4), driven(&e, 2)), (0, OUT | ENABLE), "{chip}: {ev:x?}");
+        assert!(!ev.iter().any(|&(_, pin, _)| pin == 2), "{chip}: {ev:x?}");
+        let asleep = power_ms(&e, 1, mhz);
+        assert!((950.0..=1002.0).contains(&asleep), "{chip}: {asleep} ms");                // it fell asleep within the slice before
+        let (ev, text) = run_chip(&mut e, mhz, port, 3_000_000, "idle");
+        assert!(text.contains("boot=2 wake=4"), "{chip}: {text}");
+        assert!(!ev.iter().any(|&(_, pin, _)| pin == 2), "{chip}, the hold outlives the sleep: {ev:x?}");
+        assert_eq!((driven(&e, 4), driven(&e, 2)), (OUT | ENABLE, OUT | ENABLE), "{chip}");
+        let asleep = power_ms(&e, 1, mhz);
+        assert!((1950.0..=2050.0).contains(&asleep), "{chip}: {asleep} ms");
+        run_chip(&mut e, mhz, port, 3_000_000, "sleep");
+        run_chip(&mut e, mhz, port, 500_000, "");
+        assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);
+        assert_eq!((driven(&e, 4), driven(&e, 2)), (0, 0), "{chip}: the reset ends the hold");
+        let (_, text) = run_chip(&mut e, mhz, port, 1_000_000, "idle");
+        assert!(text.contains("boot=1 wake=0"), "{chip}: {text}");
+        assert_eq!(power_ms(&e, 0, mhz), 0.0, "{chip}: no radio");
+        let log = take_native_log();
+        assert!(!log.iter().any(|l| l.contains("sleep:")), "{chip}: {log:?}");
+        assert_eq!(log.iter().filter(|l| l.ends_with("cause 0x5 (DEEPSLEEP)")).count(), 1, "{chip}: {log:?}");
+        assert_eq!(log.iter().filter(|l| l.ends_with("cause 0x1 (POWERON)")).count(), 1, "{chip}: {log:?}");
+    }
+}
+
+/// A connected station that has nothing to say: ESP-IDF turns the PHY on for some of the beacons (modem sleep,
+/// the Arduino core's default) and off in between, so the radio's time is a small part of it.
+#[test]
+fn the_radio_of_an_idle_station_is_on_for_the_beacons_only() {
+    for (chip, app, mhz, port) in POWER_CHIPS {
+        let (ssid, psk) = if chip == "esp32" { ("Jumperly", "") } else { ("Home", "home-pass-123") };
+        let mut e = boot_chip(chip, app, |e| assert_eq!(wifi_ap(e, ssid, psk, 6), 0));
+        run_chip(&mut e, mhz, port, 10_000_000, "connected");
+        let joined = power_ms(&e, 0, mhz);
+        run_chip(&mut e, mhz, port, 1_000_000, "");
+        let from = power_ms(&e, 0, mhz);
+        run_chip(&mut e, mhz, port, 3_000_000, "");
+        let share = (power_ms(&e, 0, mhz) - from) / 3000.0;
+        assert!(joined > 500.0, "{chip}: {joined} ms for the join");                       // 900 of 1760 ms, the classic 3200 with its scan
+        assert!((0.03..0.08).contains(&share), "{chip}: {share}");                         // 5 to 5.5 %
+    }
+}
+
+/// The virtual controller of J13 stands in for Bluetooth above the PHY: a sketch that advertises gets no radio time.
+#[test]
+fn the_virtual_bluetooth_takes_no_radio_time() {
+    for (chip, app, mhz) in [("s3", "ble-server", MHZ), ("c3", "c3-ble-server", C3_MHZ), ("c6", "c6-ble-server", C6_MHZ), ("esp32", "esp32-ble-server", ESP32_MHZ)] {
+        let elf = read(&format!("fixtures/bin/{app}.elf"));
+        let mut e = boot_chip(chip, app, |e| assert_eq!(unsafe { esp32sim_ble_virtual(e, elf.as_ptr(), elf.len()) }, 0));
+        run_chip(&mut e, mhz, ble_console(chip), 3_000_000, "ble: advertising");
+        run_chip(&mut e, mhz, ble_console(chip), 1_000_000, "");
+        assert_eq!(power_ms(&e, 0, mhz), 0.0, "{chip}");
     }
 }

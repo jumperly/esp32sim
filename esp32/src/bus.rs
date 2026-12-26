@@ -3,6 +3,7 @@
 //! Flash MMU behavior and the ROM integrity payload mapping are inferred from ROM execution.
 use crate::periph::{Peripherals, PERIPH_BASE, PERIPH_END};
 use esp_periph::{Device, Rng};
+use esp_soc::power::{Pads, RTC_RF_POWER};
 use esp_periph::gdma::{DescriptorWalk, DmaDescriptorFault};
 use xtensa_lx7::bus::{Bus, Fault};
 
@@ -85,6 +86,10 @@ pub struct SocBus {
     /// Jumperly patch J57: the pads of the circuit's I2C targets, for a program that does I2C on them
     /// itself (`crate::jumperly`).
     pub soft_i2c: Option<esp_soc::soft_i2c::SoftPads>,
+    /// Jumperly patch J69: the time with the radio on and in deep sleep.
+    pub power: esp_soc::power::PowerUse,
+    /// Jumperly patch J69: the sleeps the model lacks, for the host log.
+    pub sleep_notes: esp_soc::power::SleepNotes,
     /// Jumperly patch J28: the GP-SPI transfer the host has (`pending_spi_host` / `finish_spi_host`).
     spi_wait: Option<SpiWait>,
     /// Jumperly patch J28: `take_unmodelled_wake` told the host about this sleep.
@@ -129,7 +134,7 @@ impl SocBus {
             ble: Default::default(),
             deep_sleep: false,
             psram: Vec::new(),
-            pin_watch: None, rmt_tap: None, pwm_tap: None, i2c_host: false, spi_host: false, slice_yield: false, pin_cut: Default::default(), soft_i2c: None, spi_wait: None, deep_sleep_told: false,   // Jumperly patch J28
+            pin_watch: None, rmt_tap: None, pwm_tap: None, i2c_host: false, spi_host: false, slice_yield: false, pin_cut: Default::default(), soft_i2c: None, power: Default::default(), sleep_notes: Default::default(), spi_wait: None, deep_sleep_told: false,   // Jumperly patch J28
         }
     }
     /// Jumperly patch J28: hand LEDC output changes to the host.
@@ -204,6 +209,23 @@ impl SocBus {
             if w.check(&self.periph, self.cycles) { self.slice_yield = true; self.pin_cut.note(first); }
         }
     }
+    /// Jumperly patch J69: a hold latch, or the power of the digital domain, may have changed what the pads show.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn note_pads(&mut self) {
+        let asleep = self.power.asleep();
+        if let Some(w) = &mut self.pin_watch { w.set_pads(&self.periph, Pads { held: crate::jumperly::holds(&self.periph, asleep), asleep }); }
+        self.note_pin_write();
+    }
+
+    /// Jumperly patch J69: the digital domain lost its power, and with it the radio, the PWM outputs and
+    /// every pad without a hold.
+    pub(crate) fn fall_asleep(&mut self) {
+        self.power.fall_asleep(self.cycles);
+        if let Some(tap) = &mut self.pwm_tap { if tap.reset(self.cycles) { self.slice_yield = true; } }
+        self.note_pads();
+    }
+
     /// Jumperly patch J56: a transfer of the host started or ended: its chip select may have moved.
     fn note_select(&mut self) {
         if let Some(w) = &mut self.pin_watch {
@@ -430,6 +452,9 @@ impl SocBus {
         if dac_before.is_some_and(|before| before != self.periph.adc.dac_outputs()) { self.slice_yield = true; }
         if matches!(a >> 12, 0x3ff44 | 0x3ff49) || (0x3ff4_8400..0x3ff4_8500).contains(&a) { self.note_pin_write(); }   // Jumperly patch J28: GPIO, IO_MUX, RTC_IO
         if matches!(a, 0x3ff6_4034 | 0x3ff6_5034) { self.note_select(); }       // Jumperly patch J56: HSPI, VSPI PIN
+        // Jumperly patch J69: the holds in RTC_IO and RTC_CNTL_DIG_ISO_REG; RTC_CNTL_ANA_CONF_REG.
+        if (0x3ff4_8474..=0x3ff4_84b0).contains(&a) || a == 0x3ff4_8088 { self.note_pads(); }
+        if a == 0x3ff4_8030 { self.power.radio(v & RTC_RF_POWER == RTC_RF_POWER, self.cycles); }
         if self.pwm_tap.is_some() && pwm_commit(a, v) { self.note_pwm(); }      // Jumperly patch J28
         if self.periph.i2c.iter().any(|c| c.deferred) { self.slice_yield = true; }   // Jumperly patch J28
         if self.pins_active {
