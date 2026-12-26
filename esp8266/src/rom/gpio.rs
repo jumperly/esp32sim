@@ -8,7 +8,7 @@
 //! walk the guest's chains with word loads and stores (`super::load32`, `super::store32`): a
 //! descriptor the chip's own access faults on ends the call with that exception.
 use super::{arg, done, load32, ret, store32, Lx106, Mem, SocBus};
-use crate::periph::PERIPH_BASE;
+use crate::periph::{INUM_FRC1, PERIPH_BASE};
 use emu_core::Bus;
 
 /// GPIO_OUT_W1TS 0x304, GPIO_OUT_W1TC 0x308, GPIO_ENABLE_W1TS 0x310, GPIO_ENABLE_W1TC 0x314,
@@ -18,13 +18,16 @@ const GPIO: u32 = PERIPH_BASE + 0x300;
 fn reg_write(bus: &mut SocBus, off: u32, v: u32) { let _ = bus.write32(GPIO + off, v); }
 fn reg_read(bus: &mut SocBus, off: u32) -> u32 { bus.read32(GPIO + off).unwrap_or(0) }
 
-/// `gpio_output_set(set_mask, clear_mask, enable_mask, disable_mask)`.
+/// `gpio_output_set(set_mask, clear_mask, enable_mask, disable_mask)`. Jumperly patch J61: called
+/// from FRC1's handler, it is the PWM generator of the NONOS SDK that sets its pins.
 pub fn gpio_output_set(core: &mut Lx106, bus: &mut SocBus) {
     let (s, c, e, d) = (arg(core, bus, 0), arg(core, bus, 1), arg(core, bus, 2), arg(core, bus, 3));
+    bus.jumperly.sdk_pwm = bus.rom.serving & 1 << INUM_FRC1 != 0;
     reg_write(bus, 0x04, s);
     reg_write(bus, 0x08, c);
     reg_write(bus, 0x10, e);
     reg_write(bus, 0x14, d);
+    bus.jumperly.sdk_pwm = false;
     ret(core, bus, 0);
 }
 

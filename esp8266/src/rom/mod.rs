@@ -87,6 +87,8 @@ pub struct RomState {
     pub calls: Vec<GuestCall>,
     /// `ets_isr_attach`: handler and argument by interrupt number
     pub isr: [(u32, u32); 16],
+    /// Jumperly patch J61: the level-1 interrupts whose handlers run now, bit n = line n
+    pub serving: u32,
     /// `ets_task`: by priority
     pub tasks: [sched::Task; sched::PRIORITIES],
     /// `ets_set_idle_cb`: function and argument
@@ -117,7 +119,7 @@ impl Default for RomState {
     fn default() -> Self {
         RomState {
             strict: false, unknown: Vec::new(), boot_pending: true, putc1: print::ETS_UART_PUTC1, uart_sel: 0, calls: Vec::new(),
-            isr: [(0, 0); 16], tasks: [sched::Task::default(); sched::PRIORITIES], idle: (0, 0), idle_called: false, run_sp: 0,
+            isr: [(0, 0); 16], serving: 0, tasks: [sched::Task::default(); sched::PRIORITIES], idle: (0, 0), idle_called: false, run_sp: 0,
             // Model choice: the CPU runs at 80 MHz from reset here, so the ROM counts 80 cycles per
             // microsecond until the SDK says otherwise
             cpu_mhz: (crate::periph::CPU_HZ / 1_000_000) as u32, i2c: HashMap::new(), phy_seen: HashSet::new(), stop: None, halted: None,

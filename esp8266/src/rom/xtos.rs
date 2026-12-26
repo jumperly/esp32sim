@@ -57,7 +57,7 @@ pub struct GuestCall {
     pub regs: [u32; 16],
     /// the ROM's work after the return (the guest's result is in a2)
     pub resume: fn(&mut Lx106, &mut SocBus, GuestCall),
-    /// what `resume` needs: the exception frame, an index
+    /// what `resume` needs: the exception frame, an index (the interrupt a handler serves)
     pub data: [u32; 2],
     /// characters still to go through a guest character function
     pub text: Vec<u8>,
@@ -166,12 +166,16 @@ fn serve_next(core: &mut Lx106, bus: &mut SocBus, frame: u32) {
         core.set_ar(1, frame);
         let p = handler_ps(rd(bus, frame + F_PS));
         core.write_sr(sr::PS, p);
-        call_guest(core, bus, f, &[a, frame], isr_done, [frame, 0], Vec::new());
+        bus.rom.serving |= 1 << n;   // Jumperly patch J61
+        call_guest(core, bus, f, &[a, frame], isr_done, [frame, n], Vec::new());
         return;
     }
 }
 
-fn isr_done(core: &mut Lx106, bus: &mut SocBus, call: GuestCall) { serve_next(core, bus, call.data[0]); }
+fn isr_done(core: &mut Lx106, bus: &mut SocBus, call: GuestCall) {
+    bus.rom.serving &= !(1 << call.data[1]);   // Jumperly patch J61
+    serve_next(core, bus, call.data[0]);
+}
 
 /// `ets_isr_attach(n, handler, arg)` (ets_sys.h:68-74: the handler gets (arg, frame)).
 pub fn ets_isr_attach(core: &mut Lx106, bus: &mut SocBus) {

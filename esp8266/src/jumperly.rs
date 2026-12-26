@@ -184,6 +184,9 @@ pub struct HostState {
     pub last_low: u64,
     /// the APB cycle FRC1 last ran out at (`SocBus::tick`)
     pub frc1_fired: u64,
+    /// Jumperly patch J61: the pins being written are those of the NONOS SDK's PWM generator
+    /// (`pwm.c`: FRC1's handler on interrupt 9 calls the ROM's `gpio_output_set`, `rom::gpio`)
+    pub sdk_pwm: bool,
     /// the level the circuit applies to each pin; None: floating
     pub circuit: [Option<bool>; PINS],
     /// the SAR words for the TOUT pad's voltage (`sar_word`)
@@ -256,7 +259,8 @@ impl SocBus {
             let out = self.periph.gpio.output();
             let changed = out ^ self.jumperly.last_out;
             if changed != 0 {
-                let timed = self.jumperly.frc1_fired != 0 && cycle.saturating_sub(self.jumperly.frc1_fired) <= TIMER_EDGE_CYCLES;
+                let timed = self.jumperly.sdk_pwm   // Jumperly patch J61
+                    || self.jumperly.frc1_fired != 0 && cycle.saturating_sub(self.jumperly.frc1_fired) <= TIMER_EDGE_CYCLES;
                 for pin in 0..PINS as u8 {
                     if changed & 1 << pin == 0 { continue; }
                     let level = out & 1 << pin != 0;

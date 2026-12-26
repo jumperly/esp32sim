@@ -937,7 +937,11 @@ The Jumperly ABI (`wasm/src/chips/esp8266.rs`, `esp8266/src/jumperly.rs`):
   for 2 periods, or an edge the sketch writes itself, turns it off (`enabled` 0, the level in the
   idle-high flag) and the pin's edges come back. Edges the sketch writes (`digitalWrite`, `shiftOut`,
   OneWire, NeoPixel bit-banging) are never PWM. A steady timer-driven square in the band that a
-  circuit counts as edges (a 1 kHz clock for a counter) arrives as PWM.
+  circuit counts as edges (a 1 kHz clock for a counter) arrives as PWM. Jumperly patch J61: the same
+  for the PWM generator of the NONOS SDK (`pwm.c`; MicroPython's `machine.PWM`), which runs on FRC1's
+  interrupt 9 and sets its pins with the ROM's `gpio_output_set`: an edge written by that call from
+  FRC1's handler counts. A program's own handler of that interrupt (`timer1_attachInterrupt()`,
+  `esp8266-hal`) writes the GPIO registers, and its edges stay edges (J35).
 - **Soft I2C.** `Wire` bit-bangs the pins, so there is no controller to bridge.
   `esp32sim_soft_i2c(e, sda, scl, on)` registers a pin pair (GPIO0..15) whose nets carry I2C
   targets; with the I2C bridge on (`esp32sim_bus_host(e, 1, ...)`), the emulator decodes the sketch's
