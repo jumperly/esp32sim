@@ -1131,6 +1131,34 @@ fn flash_octal_is_refused_after_boot() {
     assert_eq!(unsafe { esp32sim_flash_octal(emu.0, 1) }, 1);
 }
 
+/// Jumperly patch J68: the PSRAM of a module has one bus. The same sketch built for a quad
+/// (`PSRAM=enabled`, module-n16r2) and for an octal one (`PSRAM=opi`, module-n16r16va) finds the
+/// memory of its own kind alone, and starts without it on a module with the other.
+#[test]
+fn firmware_finds_the_psram_of_its_own_bus_alone() {
+    for (app, octal_build, own_mb) in [("module-n16r2", false, 2), ("module-n16r16va", true, 16)] {
+        for octal_chip in [false, true] {
+            let mb = if octal_chip == octal_build { own_mb } else { 8 };
+            let mut emu = Emu::boot_sized(app, 16, mb, |e| assert_eq!(unsafe { esp32sim_psram_octal(e, u32::from(octal_chip)) }, 0));
+            let mut text = String::new();
+            for _ in 0..40 {
+                text += &emu.run_for(50_000 * MHZ).1;
+                if text.contains("done") { break; }
+            }
+            let found = if octal_chip == octal_build { (own_mb as usize) << 20 } else { 0 };
+            assert!(text.contains(&format!("psram size={found} heap={found}")), "{app}, octal chip {octal_chip}: {text}");
+            assert!(text.contains("done"), "{app}, octal chip {octal_chip}: {text}");
+        }
+    }
+}
+
+/// Jumperly patch J68: the bus of the PSRAM is said before boot.
+#[test]
+fn psram_octal_is_refused_after_boot() {
+    let emu = Emu::boot("blink");
+    assert_eq!(unsafe { esp32sim_psram_octal(emu.0, 1) }, 1);
+}
+
 // ------------------------------------------------------------------ Jumperly patch J17: I2S RX
 
 /// The I2S RX format `esp32sim_i2s_rx_need` reports: (frames needed, the eight u32 of the buffer).
@@ -1910,6 +1938,7 @@ fn esp32_abi_refuses_what_the_chip_lacks() {
     // SAFETY: `e` is live and exclusively ours.
     unsafe {
         assert_eq!(esp32sim_flash_octal(e, 1), 1);                        // quad flash only
+        assert_eq!(esp32sim_psram_octal(e, 1), 1);                        // quad PSRAM only
         assert_eq!(esp32sim_jumperly_mode(e), 0);
         assert_eq!(esp32sim_gpio_set_input(e, 40, 1), 1);                 // GPIO0..39
         assert_eq!(esp32sim_pin_state(e, 40), 0);

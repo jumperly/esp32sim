@@ -157,6 +157,12 @@ impl JumperlyChip for esp32s3::Machine {
         true
     }
 
+    /// Jumperly patch J68: the bus of the module's PSRAM.
+    fn psram_octal(&mut self, on: bool) -> bool {
+        self.bus.set_psram_octal(on);
+        true
+    }
+
     /// Jumperly patch J30: SENS_SAR_TSENS_CTRL's TSENS_OUT.
     fn chip_temp_set(&mut self, centi: i32) -> bool { self.bus.periph.rtc.chip_temp.set(centi) }
 
