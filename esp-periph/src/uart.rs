@@ -36,11 +36,13 @@ pub struct UartLayout {
     pub autobaud_regs: u32,
     /// UART core clock the ROM runs the detector on when it is not in CLK_CONF (0x78), as on the C6 (PCR); 0 = CLK_CONF.
     pub autobaud_clock_hz: u32,
+    /// Jumperly patch J63: UART_REG_UPDATE is bit 31 of UART_ID_REG (0x80), as on the S3 and C3.
+    pub id_reg_update: bool,
 }
 impl UartLayout {
-    pub const S3: UartLayout = UartLayout { thrhd_mask: 0x3ff, rxfifo_rst: 1 << 17, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0 };
-    pub const C3: UartLayout = UartLayout { thrhd_mask: 0x1ff, rxfifo_rst: 1 << 17, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0 };
-    pub const C6: UartLayout = UartLayout { thrhd_mask: 0xff, rxfifo_rst: 1 << 22, rxfifo_cnt_mask: 0xff, autobaud_en: 1 << 19, autobaud_regs: 0x7c, autobaud_clock_hz: 40_000_000 };
+    pub const S3: UartLayout = UartLayout { thrhd_mask: 0x3ff, rxfifo_rst: 1 << 17, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0, id_reg_update: true };
+    pub const C3: UartLayout = UartLayout { thrhd_mask: 0x1ff, rxfifo_rst: 1 << 17, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0, id_reg_update: true };
+    pub const C6: UartLayout = UartLayout { thrhd_mask: 0xff, rxfifo_rst: 1 << 22, rxfifo_cnt_mask: 0xff, autobaud_en: 1 << 19, autobaud_regs: 0x7c, autobaud_clock_hz: 40_000_000, id_reg_update: false };
 }
 
 // ------------------------------------------------------------------ UART
@@ -197,6 +199,7 @@ impl Uart {
                 self.ram.write(off, v);
             }   // CONF0 rxfifo_rst
             0x24 => { self.ram.write(off, v); self.refresh_rx_full(); }
+            0x80 if self.layout.id_reg_update => self.ram.write(off, v & !(1 << 31)),   // UART_REG_UPDATE: hardware clears it
             _ => self.ram.write(off, v),
         }
     }
@@ -377,6 +380,19 @@ mod tests {
         assert_eq!(u.read(0x1c) & 0xff, 1);
         u.write(0x20, 1 << 22);
         assert_eq!(u.read(0x1c) & 0xff, 0);
+    }
+
+    /// Jumperly patch J63: UART_ID_REG of the S3 and C3 has UART_REG_UPDATE in bit 31, which software sets and hardware
+    /// clears once the registers are in the UART's clock domain (ESP-IDF v5.5.5 soc/esp32c3/register/soc/uart_reg.h:1222,
+    /// soc/esp32s3/register/soc/uart_reg.h:1494, "R/W/SC"). esp-hal's `Uart::new` spins on it. At the same offset the C6
+    /// has a count of its autobaud detector and the classic ESP32 nothing.
+    #[test]
+    fn the_register_synchronisation_of_the_s3_and_c3_is_over_at_once() {
+        for layout in [UartLayout::S3, UartLayout::C3] {
+            let mut u = Uart::new(layout);
+            u.write(0x80, 0x8000_0500);           // UART_HIGH_SPEED off, UART_REG_UPDATE, UART_ID as after a reset
+            assert_eq!(u.read(0x80), 0x500, "{layout:?}");
+        }
     }
 
     /// A one-character command (below rxfifo_full_thrhd) still wakes the IDF / Arduino driver:

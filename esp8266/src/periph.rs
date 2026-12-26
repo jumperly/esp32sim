@@ -119,7 +119,7 @@ pub fn otp_words(mac: [u8; 6]) -> [u32; 4] {
 /// uart_register.h: STATUS RXFIFO_CNT 8 bits at 0 (:78), CONF0 RXFIFO_RST bit 17 (:83), CONF1
 /// RXFIFO_FULL_THRHD 7 bits at 0 (:111). The offsets 0x00-0x24 are the ESP32 family's. The
 /// autobaud detector (AUTOBAUD 0x18, LOWPULSE 0x28) is not modelled.
-pub const UART_LAYOUT: UartLayout = UartLayout { thrhd_mask: 0x7f, rxfifo_rst: 1 << 17, rxfifo_cnt_mask: 0xff, autobaud_en: 0, autobaud_regs: 0x28, autobaud_clock_hz: 0 };
+pub const UART_LAYOUT: UartLayout = UartLayout { thrhd_mask: 0x7f, rxfifo_rst: 1 << 17, rxfifo_cnt_mask: 0xff, autobaud_en: 0, autobaud_regs: 0x28, autobaud_clock_hz: 0, id_reg_update: false };
 /// uart_register.h:17,102-103: RXFIFO_TOUT is interrupt bit 8, and it only exists when CONF1
 /// RX_TOUT_EN (bit 31) is set. The shared UART raises it whenever bytes wait; the Arduino core
 /// leaves RX_TOUT_EN clear (uart.cpp:457 `USC1 = INTRIGG << UCFFT`) and treats a timeout as an
