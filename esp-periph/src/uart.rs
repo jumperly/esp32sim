@@ -137,6 +137,8 @@ impl Uart {
         Some((source * 16 * d / (n * uart_div)) as u32)
     }
     pub fn clock_config(&self) -> u32 { self.ram.read(0x78) }
+    /// Jumperly patch J60: the CLKDIV register.
+    pub fn clkdiv(&self) -> u32 { self.ram.read(0x14) }
     pub fn rx_pending(&self) -> usize { self.rx.len() }
     /// Jumperly patch J3: room left in the receive FIFO — what `host_input` takes without overflowing.
     pub fn rx_free(&self) -> usize { RX_FIFO_SIZE.saturating_sub(self.rx.len()) }
