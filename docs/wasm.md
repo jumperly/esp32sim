@@ -786,7 +786,9 @@ cores and their clock.
   PMU_XPD_RFRX_PBUS and PMU_XPD_TXRF_I2C of PMU_RF_PWC_REG (0x600b_0154). ESP-IDF's PHY library sets them
   in `phy_wakeup_init` and clears them in `phy_close_rf`: for a scan, a join and the beacons a station
   listens to. A connected station with nothing to say (modem sleep, the Arduino core's default) has them
-  on 5 to 5.5 % of the time. The clocks of the PHY tell less: the start of every sketch leaves them on on
+  on 5 to 5.5 % of the time for the first seconds and then not at all: the driver wakes for later beacons
+  by a timer of the MAC that is not modelled. A host that wants the current of the beacons adds it itself
+  for a joined station. The clocks of the PHY tell less: the start of every sketch leaves them on on
   the S3 and the C3. Transmitting is not told from receiving.
 - The virtual Bluetooth controller stands in above the PHY, so a sketch that advertises or scans with it
   gets no radio time.
