@@ -967,7 +967,9 @@ The Jumperly ABI (`wasm/src/chips/esp8266.rs`, `esp8266/src/jumperly.rs`):
 - No radio: the Wi-Fi and BLE exports answer as for a chip without them (no access point, no virtual
   controller). When the sketch starts Wi-Fi (its first transmit-queue write), the host log gets
   `[emu] wifi: ESP8266 Wi-Fi is not modelled: ...` once; the sketch keeps running and `WiFi.status()`
-  never connects. Entering deep sleep logs `[emu] deep sleep: ...` (wake it by wiring GPIO16 to RST).
+  never connects. Its frames go out and nobody hears them (Jumperly patch J62): a scan finds no
+  network, ESP-NOW reports a message to everybody as sent and one to a module as not delivered.
+  Entering deep sleep logs `[emu] deep sleep: ...` (wake it by wiring GPIO16 to RST).
 - `esp32sim_set_mac` writes the OTP words with their CRC.
 - **Flash.** Jumperly patch J45: `esp32sim_flash_size` (4 MB, or 1 MB on the ESP-01S),
   `esp32sim_flash_read` and `esp32sim_flash_sectors_take` as for the ESP32 chips, with the sectors

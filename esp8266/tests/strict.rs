@@ -1,5 +1,5 @@
 //! Arduino ESP8266 3.1.2 sketches in strict ROM mode (an unmodelled ROM entry stops the run):
-//! the committed fixtures `fixtures/bin/esp8266-{serial,wifi-off}.bin` next to this workspace (or
+//! the committed fixtures `fixtures/bin/esp8266-{serial,wifi-off,wifi-nobody}.bin` next to this workspace (or
 //! under `JUMPERLY_FIXTURES_DIR`), contracts in `fixtures/README.md`. `esp8266-strap` is in
 //! `tests/periph.rs`, with the reset causes.
 use esp8266::{rom, Machine, Stop};
@@ -70,7 +70,7 @@ fn serial_echoes_uart0_lines_and_writes_uart1() {
 }
 
 /// `esp8266-wifi-off`: `WiFi.begin("Jumperly")` with no radio. The SDK's connect never completes
-/// (no frame is sent or received), so `WiFi.status()` stays WL_DISCONNECTED, which is 7 in the
+/// (nobody hears a frame), so `WiFi.status()` stays WL_DISCONNECTED, which is 7 in the
 /// core (cores/esp8266/wl_definitions.h:59; ESP8266WiFiSTA.cpp:555-572 maps the SDK's
 /// "connecting" to it), and the sketch goes on without a crash or a reset.
 #[test]
@@ -86,4 +86,32 @@ fn wifi_begin_without_a_radio_leaves_the_station_disconnected() {
     assert!(text.contains("alive\n"), "{text}");
     assert_eq!(m.reboots, 0);
     assert_eq!(text.matches(" ets Jan  8 2013").count(), 1, "no reset: {text}");
+}
+
+/// Jumperly patch J62: `esp8266-wifi-nobody` uses the radio with nobody around: a scan, ESP-NOW,
+/// a station whose network does not exist, an access point nobody joins. The SDK keeps a frame
+/// until the MAC reports that it has gone, so the reports have to come although no radio is
+/// modelled: without them the first frame blocks the queue for good, every later one stays in the
+/// heap, and the sketch restarts with a StoreProhibited in the SDK after a minute.
+#[test]
+fn with_nobody_on_the_air_frames_still_go_and_leave_the_heap() {
+    let mut m = machine("esp8266-wifi-nobody");
+    run_until(&mut m, 90.0, false);
+    let text = uart0(&m);
+    println!("UART0:\n{text}");
+    assert_eq!(m.reboots, 0);
+    assert!(text.contains("scan=0\n"), "{text}");
+    // ESP-NOW: a message to everybody has gone, one to an absent module gets no answer
+    assert_eq!(text.matches("everybody=0 one=1\n").count(), 3, "{text}");
+    let heap = |what: &str| -> Vec<i32> {
+        text.lines().filter(|l| l.starts_with(what)).map(|l| l.rsplit('=').next().unwrap().parse().unwrap()).collect()
+    };
+    // every 10 s: the station's (WL_NO_SSID_AVAIL, 1) and the access point's
+    assert_eq!(text.matches("station=1 heap=").count(), 4, "{text}");
+    for (what, lines) in [("station=", 4), ("ap=0 ", 3)] {
+        let h = heap(what);
+        assert_eq!(h.len(), lines, "{text}");
+        assert!(h[0] - h[lines - 1] < 500, "{what}: the heap falls: {h:?}");
+    }
+    assert!(text.contains("done\n"), "{text}");
 }

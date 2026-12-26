@@ -8,14 +8,15 @@
 //! hardware watchdog, the RTC block (software reset, the STORE registers, the sleep counter and
 //! deep sleep with its GPIO16 wake pulse), SPI1 (HSPI) as a master, DPORT (edge-interrupt
 //! enables, NMI routing, CPU2X, the OTP words) and WDEV (the microsecond
-//! counter, the TSF and the random number register). Every other register in the peripheral page,
+//! counter, the TSF, the random number register and the transmit queues, whose frames nobody
+//! hears). Every other register in the peripheral page,
 //! DPORT, WDEV and the RF block is register memory: it reads what was last written, 0 after a
 //! reset. Device time is the bus's cycle count (`now`) at the 80 MHz APB clock the timers count;
 //! CPU2X doubles only the core's clock (`SocBus::tick`).
 use crate::rom::boot::{RST_SW, RST_WDT};
 use esp_periph::uart::{Uart, UartLayout};
 use esp_periph::{Misc, SpiPhases};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// The APB clock: the timers, the UART divisors and the watchdog count it (esp8266_peri.h:32
@@ -666,8 +667,8 @@ impl Hspi {
 
 /// DPORT (0x3FF00000..0x3FF10000): register memory with the OTP words read-only.
 pub struct Dport { pub regs: RegMem, pub otp: [u32; 4] }
-/// WDEV (0x3FF20000..0x3FF40000): register memory with the counters, the random number register
-/// and the MAC's timer 1; the MAC's queues are plain memory, so no frame completes.
+/// WDEV (0x3FF20000..0x3FF40000): register memory with the counters, the random number register,
+/// the MAC's timer 1 and its transmit queues (Jumperly patch J62).
 pub struct Wdev {
     pub regs: RegMem,
     rng: u64,
@@ -677,6 +678,12 @@ pub struct Wdev {
     /// will return to zero because of system_restart, but RTC still goes on", and its reset table
     /// has the system time start from zero after the RST pad and power-on too.
     pub origin: u64,
+    /// Jumperly patch J62: the queues the driver has started, in that order; the first has its turn
+    txq: VecDeque<u32>,
+    /// J62: where the frame of that turn is, and the APB cycle this ends at (u64::MAX: with the
+    /// driver, or no queue is started)
+    tx: Tx,
+    tx_until: u64,
 }
 
 /// The MAC interrupt (digitake esp8266-emulator src/soc.c:462-464, 487-493): status 0xC20, enable
@@ -699,6 +706,53 @@ const WDEV_T1_HI: u32 = WDEV_BASE + 0x10D0;
 const WDEV_T1_INT: u32 = WDEV_BASE + 0x1058;
 const WDEV_T1_ARMED: u32 = 1 << 31;
 const WDEV_INT_TIMER1: u32 = 1 << 26;
+/// Jumperly patch J62: the MAC's transmit queues 0..7, each 24 bytes below the one before, as
+/// libpp's `lmacSetTxFrame` (0x40103be8 in an Arduino 3.1.2 image) and `wDev_EnableTransmit`
+/// (0x40103138) write them: +0 the backoff in slots (bits 12..21); +4 the frame's descriptor, the
+/// answer it waits for (bits 24..26; 0: none, 1: an ACK) and the start (bits 30 and 31); +8 its
+/// length (bits 0..11) and its rate (bits 12..15). Bit 31 is clear once the MAC has taken the frame:
+/// `lmacProcessTxTimeout` tells by it which frame it can still take back.
+const WDEV_TXQ: u32 = WDEV_BASE + 0xDC0;
+const TXQ_SPAN: u32 = 24;
+const TXQ_START: u32 = 1 << 31;
+/// J62: what `wDev_ProcessFiq` (0x40102ddc) reads when status bit 18 says that a frame is on the
+/// air and bit 19 that it is over: the queue in bits 12..15, the result in bits 28..31 (0:
+/// `lmacProcessTxSuccess`, 5: `lmacProcessAckTimeout`). Read from the binary, not documented.
+const WDEV_TX_STATUS: u32 = WDEV_BASE + 0xC84;
+const WDEV_INT_TX_START: u32 = 1 << 18;
+const WDEV_INT_TX_OVER: u32 = 1 << 19;
+const TX_NO_ACK: u32 = 5;
+/// J62: aSIFSTime and aSlotTime of the 2.4 GHz PHYs of IEEE 802.11, in microseconds.
+const SIFS_US: u64 = 10;
+const SLOT_US: u64 = 20;
+const US: u64 = CPU_HZ / 1_000_000;
+
+/// J62: where the frame whose turn it is stands.
+#[derive(Clone, Copy, PartialEq)]
+enum Tx { Waits, OnAir, Reported }
+
+/// J62: the queue whose start register is at `addr`.
+fn txq_at(addr: u32) -> Option<u32> {
+    let below = (WDEV_TXQ + 4).checked_sub(addr)?;
+    (below % TXQ_SPAN == 0 && below / TXQ_SPAN < 8).then_some(below / TXQ_SPAN)
+}
+
+/// J62: what comes before the bytes of a frame at `rate`: the long preamble and header of
+/// 802.11b, the short ones, or those of 802.11g.
+fn preamble_us(rate: u32) -> u64 { match rate { 0..=3 => 192, 4..=7 => 96, _ => 20 } }
+
+/// J62: the time `len` bytes take on the air at the rate a queue names: 0..3 are 1, 2, 5.5 and 11
+/// Mbit/s with the long preamble and 5..7 the last three with the short one, 8..15 those of
+/// 802.11g in the order of user_interface.h `FIXED_RATE`. The rates of 802.11n are not told apart:
+/// only a frame to an access point has them.
+fn air_us(rate: u32, len: u32) -> u64 {
+    let bits = 8 * u64::from(len);
+    preamble_us(rate) + match rate {
+        0..=7 => (2 * bits).div_ceil([2, 4, 11, 22][rate as usize & 3]),
+        // symbols of 4 us with the SERVICE field (16 bits) and the tail (6), then the signal extension
+        _ => 4 * (bits + 22).div_ceil([192, 96, 48, 24, 216, 144, 72, 36][rate as usize & 7]) + 6,
+    }
+}
 
 impl Wdev {
     /// The microsecond counter at device time `now`: microseconds since the last reboot (J43).
@@ -721,6 +775,56 @@ impl Wdev {
         true
     }
     fn irq(&self) -> bool { self.regs.read(WDEV_INT_ST) & self.regs.read(WDEV_INT_ENA) != 0 }
+    /// Jumperly patch J62: the driver started queue `n`; its turn comes after the earlier ones'.
+    fn start_queue(&mut self, n: u32, now: u64) {
+        self.txq.push_back(n);
+        if self.txq.len() == 1 { self.next_turn(now); }
+    }
+    /// J62: nobody else is on the air, so the next frame goes out after DIFS (SIFS and two slots)
+    /// and the slots of its backoff. A queue the driver took back (`wDev_DisableTransmit`) has none.
+    fn next_turn(&mut self, now: u64) {
+        let regs = &self.regs;
+        self.txq.retain(|&n| regs.read(WDEV_TXQ - TXQ_SPAN * n + 4) & TXQ_START != 0);
+        self.tx_until = self.txq.front().map_or(u64::MAX, |&n| {
+            let backoff = u64::from(regs.read(WDEV_TXQ - TXQ_SPAN * n) >> 12 & 0x3ff);
+            now + (SIFS_US + (2 + backoff) * SLOT_US) * US
+        });
+        self.tx = Tx::Waits;
+    }
+    /// J62: the frames up to `now`. The SDK keeps a frame until these reports, and queues all later
+    /// ones behind it.
+    fn advance_tx(&mut self, now: u64) {
+        while self.tx_until <= now {
+            let at = self.tx_until;
+            let n = self.txq[0];
+            let q = WDEV_TXQ - TXQ_SPAN * n;
+            let (start, size) = (self.regs.read(q + 4), self.regs.read(q + 8));
+            let rate = size >> 12 & 15;
+            // nobody is there to answer
+            let answer = start >> 24 & 7 != 0;
+            match self.tx {
+                Tx::Waits if start & TXQ_START == 0 => self.next_turn(at),
+                Tx::Waits => {
+                    self.regs.write(q + 4, start & !TXQ_START);
+                    self.report(WDEV_INT_TX_START, n << 12);
+                    let wait = if answer { SIFS_US + SLOT_US + preamble_us(rate) } else { 0 };
+                    (self.tx, self.tx_until) = (Tx::OnAir, at + (air_us(rate, size & 0xfff) + wait) * US);
+                }
+                _ => {
+                    self.report(WDEV_INT_TX_OVER, n << 12 | if answer { TX_NO_ACK << 28 } else { 0 });
+                    (self.tx, self.tx_until) = (Tx::Reported, u64::MAX);
+                }
+            }
+        }
+    }
+    fn report(&mut self, bit: u32, word: u32) {
+        self.regs.write(WDEV_TX_STATUS, word);
+        self.regs.write(WDEV_INT_ST, self.regs.read(WDEV_INT_ST) | bit);
+    }
+    /// J62: the driver has the report of the frame, so the word is free for the next one.
+    fn report_taken(&mut self, now: u64) {
+        if self.tx == Tx::Reported { self.txq.pop_front(); self.next_turn(now); }
+    }
     /// A deterministic sequence seeded from the MAC: a 64-bit LCG (Knuth's MMIX constants), the
     /// high word of each step.
     fn random(&mut self) -> u32 {
@@ -775,7 +879,8 @@ impl Peripherals {
             uart: [uart_at_reset(), uart_at_reset()], frc1: Frc1::new(), frc2: Frc2::new(), wdt: Wdt::default(),
             rtc: Rtc::default(), gpio, io_mux, spi0: RegMem::default(), spi1: Hspi::default(),
             dport: Dport { regs: RegMem::default(), otp: otp_words(mac) },
-            wdev: Wdev { regs: RegMem::default(), rng: seed, timer1: None, origin: 0 }, rf: RegMem::default(), other: RegMem::default(), misc: Misc::new(),
+            wdev: Wdev { regs: RegMem::default(), rng: seed, timer1: None, origin: 0, txq: VecDeque::new(), tx: Tx::Waits, tx_until: u64::MAX },
+            rf: RegMem::default(), other: RegMem::default(), misc: Misc::new(),
             now: 0, reset: None, cpu_scale_half: 2, pulses: 0, presented: 0, seen: HashSet::new(),
         }
     }
@@ -887,9 +992,13 @@ impl Peripherals {
                 self.mem(addr).write(addr, v);
                 match addr {
                     DPORT_CPU2X => self.cpu_scale_half = if v & 1 != 0 { 1 } else { 2 },
-                    WDEV_INT_CLR => { let st = self.wdev.regs.read(WDEV_INT_ST); self.wdev.regs.write(WDEV_INT_ST, st & !v); }
+                    WDEV_INT_CLR => {
+                        let st = self.wdev.regs.read(WDEV_INT_ST);
+                        self.wdev.regs.write(WDEV_INT_ST, st & !v);
+                        if st & v & WDEV_INT_TX_OVER != 0 { self.wdev.report_taken(now); }   // Jumperly patch J62
+                    }
                     WDEV_T1_CTRL | WDEV_T1_LO | WDEV_T1_HI => self.wdev.schedule_timer1(now),
-                    _ => {}
+                    _ => if let Some(n) = txq_at(addr).filter(|_| v & TXQ_START != 0) { self.wdev.start_queue(n, now); }   // Jumperly patch J62
                 }
             }
         }
@@ -917,6 +1026,8 @@ impl Peripherals {
         self.frc2.next = u64::MAX;
         self.wdt.due = None;
         self.wdev.timer1 = None;
+        self.wdev.txq.clear();   // Jumperly patch J62
+        self.wdev.tx_until = u64::MAX;
         self.pulses = 0;
         self.rtc.sleep = Some(DeepSleep { until, pulse_end: None });
         self.gpio.set_xpd(Some(true), self.now);
@@ -956,7 +1067,7 @@ impl Peripherals {
     /// The cycle of the next timer, watchdog or deep-sleep event (u64::MAX: none).
     pub fn next_event(&self) -> u64 {
         let sleep = self.rtc.sleep.map_or(u64::MAX, |s| s.pulse_end.or(s.until).unwrap_or(u64::MAX));
-        self.frc1.next.min(self.frc2.next).min(self.wdt.next()).min(self.wdev.timer1.unwrap_or(u64::MAX)).min(sleep)
+        self.frc1.next.min(self.frc2.next).min(self.wdt.next()).min(self.wdev.timer1.unwrap_or(u64::MAX)).min(self.wdev.tx_until).min(sleep)
     }
 
     /// Device time is `now`: run the timers up to it. Whether an interrupt may have changed.
@@ -977,6 +1088,7 @@ impl Peripherals {
         if edge && self.dport.regs.read(DPORT_TEIE) & TEIE_WDT != 0 { self.pulses |= 1 << INUM_WDT; }
         if reset { self.reset = Some(RST_WDT); }
         self.wdev.advance(now);
+        self.wdev.advance_tx(now);   // Jumperly patch J62
         if let Some(mut s) = self.rtc.sleep {
             if let Some(end) = s.pulse_end.filter(|&e| e <= now) {
                 s.pulse_end = None;
@@ -1228,6 +1340,97 @@ mod tests {
         p.write32(WDEV_T1_LO, 5);
         p.write32(WDEV_T1_CTRL, 1 << 31);
         assert_eq!(p.next_event(), due);
+    }
+
+    /// Transmit queue `n` as `lmacSetTxFrame` and `wDev_EnableTransmit` write it: `len` bytes at
+    /// 1 Mbit/s after `backoff` slots; `wants` is the answer the frame waits for (1: an ACK).
+    fn send(p: &mut Peripherals, n: u32, len: u32, backoff: u32, wants: u32) {
+        let q = WDEV_BASE + 0xDC0 - 24 * n;
+        p.write32(q + 4, wants << 24 | 0x0002_f40c);
+        p.write32(q + 8, len);
+        p.write32(q, backoff << 12);
+        let v = p.read32(q + 4);
+        p.write32(q + 4, v | 0xc000_0000);
+    }
+    /// The MAC's status and its transmit word, then the driver's acknowledgement of the first.
+    fn mac_status(p: &mut Peripherals) -> (u32, u32) {
+        assert_eq!(p.refresh_lines().0, 1 << INUM_WDEV);
+        let st = (p.read32(WDEV_INT_ST), p.read32(WDEV_BASE + 0xC84));
+        p.write32(WDEV_INT_CLR, st.0);
+        assert_eq!(p.refresh_lines().0, 0);
+        st
+    }
+
+    /// Jumperly patch J62: `wDev_ProcessFiq` learns from status bit 18 that a queue's frame is on
+    /// the air and from bit 19 that it has gone, with the queue in bits 12..15 of 0xC84 and the
+    /// result in bits 28..31 (0: sent).
+    #[test]
+    fn a_started_transmit_queue_reports_its_frame() {
+        let mut p = Peripherals::new([0; 6]);
+        p.write32(WDEV_INT_ENA, 0x2c9f_0300);
+        send(&mut p, 3, 54, 4, 0);
+        // DIFS and four slots, then 54 bytes at 1 Mbit/s behind the long preamble
+        let on_air = (50 + 4 * 20) * US;
+        assert_eq!(p.next_event(), on_air);
+        p.advance(on_air);
+        assert_eq!(mac_status(&mut p), (1 << 18, 3 << 12));
+        assert_eq!(p.read32(WDEV_BASE + 0xDC4 - 24 * 3) >> 31, 0, "the MAC has the frame");
+        let gone = on_air + (192 + 54 * 8) * US;
+        assert_eq!(p.next_event(), gone);
+        p.advance(gone);
+        assert_eq!(mac_status(&mut p), (1 << 19, 3 << 12));
+        assert_eq!(p.next_event(), u64::MAX, "one frame a start");
+    }
+
+    /// J62: nobody is there to answer, so a frame that wants an ACK ends with result 5, where
+    /// `lmacProcessAckTimeout` sends it again until its retries are used up.
+    #[test]
+    fn a_frame_that_wants_an_answer_times_out() {
+        let mut p = Peripherals::new([0; 6]);
+        p.write32(WDEV_INT_ENA, 0x2c9f_0300);
+        send(&mut p, 0, 100, 0, 1);
+        p.advance(50 * US);
+        assert_eq!(mac_status(&mut p), (1 << 18, 0));
+        // SIFS, a slot and the preamble of the ACK that does not come
+        let given_up = (50 + 192 + 800 + 10 + 20 + 192) * US;
+        assert_eq!(p.next_event(), given_up);
+        p.advance(given_up);
+        assert_eq!(mac_status(&mut p), (1 << 19, 5 << 28));
+    }
+
+    /// J62: one frame is on the air at a time, in the order the driver started the queues. The
+    /// next one waits for the driver to take the report of the last, which the same register gives.
+    #[test]
+    fn transmit_queues_take_turns() {
+        let mut p = Peripherals::new([0; 6]);
+        p.write32(WDEV_INT_ENA, 0x2c9f_0300);
+        send(&mut p, 2, 10, 0, 0);
+        send(&mut p, 7, 10, 0, 0);
+        send(&mut p, 1, 10, 0, 0);
+        // the driver takes queue 7 back before its turn (`wDev_DisableTransmit`)
+        let r = WDEV_BASE + 0xDC4 - 24 * 7;
+        let v = p.read32(r);
+        p.write32(r, v & 0x3fff_ffff);
+        p.advance(50 * US);
+        assert_eq!(mac_status(&mut p), (1 << 18, 2 << 12));
+        let gone = (50 + 192 + 80) * US;
+        p.advance(gone);
+        assert_eq!(p.next_event(), u64::MAX, "the report of queue 2 is not taken yet");
+        p.advance(gone + 1000 * US);
+        assert_eq!(mac_status(&mut p), (1 << 19, 2 << 12));
+        let next = gone + 1050 * US;
+        assert_eq!(p.next_event(), next);
+        p.advance(next);
+        assert_eq!(mac_status(&mut p), (1 << 18, 1 << 12));
+    }
+
+    /// J62: a frame at an 802.11g rate takes as long as its symbols (`user_interface.h` FIXED_RATE
+    /// numbers them: PHY_RATE_54 is 12).
+    #[test]
+    fn a_frame_takes_the_time_of_its_rate() {
+        for (rate, len, us) in [(0, 54, 192 + 432), (1, 54, 192 + 216), (6, 55, 96 + 80), (7, 55, 96 + 40), (11, 100, 20 + 140 + 6), (12, 100, 20 + 16 + 6)] {
+            assert_eq!(air_us(rate, len), us, "{len} bytes at rate {rate}");
+        }
     }
 
     #[test]
