@@ -33,6 +33,10 @@ pub fn step<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<(), Trap> { step_outco
 /// specification's CLIC (`Cpu::clic_std`), `mintthresh`.
 pub const CLIC_IRQ_LEVEL_SHIFT: u32 = 8;
 pub const CLIC_IRQ_SHV: u32 = 1 << 16;
+/// Jumperly patch J70: a core local interrupt (the CLINT's) presented to a core without a CLIC, its ID in bits
+/// 4:0. It acts only with its bit in `mie` set (ESP32-C6 TRM v1.2, 1.6.2); the external lines keep to
+/// `mstatus.MIE` alone. The bit is the one upstream's CLIC candidates use for the same thing.
+pub const IRQ_LOCAL: u32 = 1 << 17;
 /// IDF's CPU lines 0-31 are CLIC IDs 16-47 (ESP-IDF v5.5.3 riscv/include/esp_private/interrupt_clic.h:40-41).
 pub const CLIC_EXT_OFFSET: u32 = 16;
 
@@ -107,7 +111,8 @@ pub fn step_outcome<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
                     cpu.waiting = false;
                     if cpu.mie_enabled() && (line >> CLIC_IRQ_LEVEL_SHIFT) & 0xff > cpu.mil.max(cpu.mintthresh) { return clic_take(cpu, bus, line, pc); }
                 }
-            } else {
+            } else if !cpu.local_masked(line) {
+                let line = line & 0x1f;
                 cpu.waiting = false;
                 if cpu.mie_enabled() {
                     cpu.insn_count += 1; cpu.cycle_count += 1;

@@ -307,6 +307,11 @@ impl Cpu {
     #[inline(always)]
     pub fn mie_enabled(&self) -> bool { self.mstatus & mstatus::MIE != 0 }
 
+    /// Jumperly patch J70: a core local interrupt (`exec::IRQ_LOCAL`) whose bit in `mie` is clear: it neither traps
+    /// nor ends a WFI. For a core without a CLIC.
+    #[inline(always)]
+    pub(crate) fn local_masked(&self, line: u32) -> bool { line & crate::exec::IRQ_LOCAL != 0 && self.mie >> (line & 0x1f) & 1 == 0 }
+
     pub fn read_csr(&mut self, n: u32) -> u32 {
         use csr::*;
         match n {
