@@ -4353,10 +4353,11 @@ fn a_loop_without_a_pause_keeps_one_core_at_work() {
     }
 }
 
-/// A connected station that has nothing to say: ESP-IDF turns the PHY on for some of the beacons (modem sleep,
-/// the Arduino core's default) and off in between, so the radio's time is a small part of it.
+/// A station that has just joined and has nothing to say: ESP-IDF turns the PHY on for some of the beacons (modem
+/// sleep, the Arduino core's default) and off in between, so the radio's time is a small part of it. That holds for
+/// the first seconds only: the MAC model has no timer to wake the driver for later beacons, and the PHY stays off.
 #[test]
-fn the_radio_of_an_idle_station_is_on_for_the_beacons_only() {
+fn the_radio_of_a_station_that_has_joined_is_off_but_for_the_beacons() {
     for (chip, app, mhz, port) in POWER_CHIPS {
         let (ssid, psk) = if chip == "esp32" { ("Jumperly", "") } else { ("Home", "home-pass-123") };
         let mut e = boot_chip(chip, app, |e| assert_eq!(wifi_ap(e, ssid, psk, 6), 0));
