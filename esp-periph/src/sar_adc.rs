@@ -221,6 +221,17 @@ impl Device for SarAdc {
                         (false, 8) => Some(5),
                         _ => None,
                     };
+                    // Jumperly patch J65: with no pad selected the armed unit converts all the same,
+                    // here its own ground: code 0 and done. A self-calibration deselects the pads
+                    // (0xf for ADC1 and 9 for ADC2 in `adc_oneshot_ll_disable_channel`, IDF v5.5.5
+                    // hal/esp32c3/include/hal/adc_ll.h:854-861 and hal/esp32c6/...:810-814; 0xf in
+                    // esp-hal's `adc_calibrate`) and then waits for the done bit.
+                    if pin.is_none() {
+                        for armed in (0..if self.c6 { 1 } else { 2 }).filter(|unit| value & (1 << (31 - unit)) != 0) {
+                            self.ram.write(0x2c + 4 * armed, 0);
+                            self.raw |= 1 << (31 - armed);
+                        }
+                    }
                     if let Some(pin) = pin.filter(|_| value & (1 << (31 - unit)) != 0) {
                         let calibration = if self.c6 { Calibration::C6 } else { Calibration::C3 };
                         let raw = self.analog.convert(pin, self.now_cycles, |v| {
@@ -271,6 +282,28 @@ mod one_shot_tests {
         for (volts, code) in [(1.65, 1678), (3.3, 3362), (4.1, 4095)] {
             c6.analog.set(6, AnalogSource::Const(volts));
             assert_eq!(read(&mut c6, 6, 3), code, "C6 ADC1 CH6 at {volts} V");
+        }
+    }
+
+    /// Jumperly patch J65: with no pad selected (channel field 0xf) an armed unit still converts,
+    /// and its done bit comes up. That is the self-calibration of ESP-IDF and esp-hal, on the
+    /// converter's own ground; the unit is the armed one, not the one of the channel's bit 3.
+    #[test]
+    fn a_conversion_with_no_pad_selected_ends_with_zero() {
+        for c6 in [false, true] {
+            let mut adc = SarAdc::new(c6, 160_000_000);
+            adc.analog.set(0, AnalogSource::Const(1.65));
+            for (unit, done) in [(0, 1 << 31), (1, 1 << 30)] {
+                if c6 && unit == 1 { continue; }                         // the C6 has ADC1 alone
+                let armed = (1 << (31 - unit)) | (0xf << 25) | (3 << 23);
+                adc.write(0x2c + 4 * unit, 0);
+                adc.write(0x20, armed);
+                assert_eq!(adc.read(0x44) & done, 0, "nothing converts before the start");
+                adc.write(0x20, armed | (1 << 29));
+                assert_eq!((adc.read(0x44) & (3 << 30), adc.read(0x2c + 4 * unit)), (done, 0));
+                adc.write(0x4c, done);
+                adc.write(0x20, 0);
+            }
         }
     }
 }
