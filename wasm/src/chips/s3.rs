@@ -107,7 +107,7 @@ impl JumperlyChip for esp32s3::Machine {
     }
 
     /// Jumperly patch J69.
-    fn power(&self) -> (u64, u64) { self.bus.power.so_far(self.bus.cycles) }
+    fn power(&self) -> [f64; 5] { crate::chip::power_of(self, &self.bus.power, esp32s3::jumperly::cpu_mhz(&self.bus.periph)) }
 
     fn take_notes(&mut self) -> Vec<String> { self.bus.sleep_notes.take() }   // Jumperly patch J69
 

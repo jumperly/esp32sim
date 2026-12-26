@@ -774,11 +774,12 @@ reset keeps; on the classic 25.00, 60.00, -10.56, -17.78, 123.89 and 36.67.
 ## Supply current, sleep and held pads
 
 Jumperly patch J69, on the S3, the C3, the C6 and the classic ESP32. A host that models what the board
-is supplied from needs what the current of the chip depends on most: the radio and deep sleep.
+is supplied from needs what the current of the chip depends on most: the radio, deep sleep, the work of the
+cores and their clock.
 
 | Export | Contract |
 | --- | --- |
-| `esp32sim_power(e, which)` | Cycles since the machine was made, on the clock of `esp32sim_cycles`: `which` 0 the time the radio had its power, 1 the time in deep sleep. A chip reset keeps both. 0 for the ESP8266, another `which` and a chip without the Jumperly ABI. Take the difference between two calls. |
+| `esp32sim_power(e, which)` | Since the machine was made, `which` 0 and 1 on the clock of `esp32sim_cycles`: 0 the time the radio had its power, 1 the time in deep sleep. 2 and 3: the work of cores 0 and 1, in cycles of the CPU's clock. 4: that clock now, MHz. A chip reset keeps the counts. 0 for the ESP8266, another `which` and a chip without the Jumperly ABI. Take the difference between two calls. |
 
 - The radio's time goes by the power switches of its analog part, RTC_CNTL_RFRX_PBUS_PU and
   RTC_CNTL_TXRF_I2C_PU of RTC_CNTL_ANA_CONF_REG (0x6000_8034, the classic's 0x3ff4_8030), on the C6
@@ -789,6 +790,13 @@ is supplied from needs what the current of the chip depends on most: the radio a
   the S3 and the C3. Transmitting is not told from receiving.
 - The virtual Bluetooth controller stands in above the PHY, so a sketch that advertises or scans with it
   gets no radio time.
+- A core works while it runs instructions, each at the price of `esp32sim_set_approximate_jit_timing`, and
+  not in `waiti` / `wfi`, where FreeRTOS leaves it while its tasks wait, nor held in reset. What the
+  memory adds with the S3's cache model does not count. `esp32sim_insns` does not tell this: on the
+  RISC-V chips it counts the skipped idle time too. The share of a core's time is its work over the time by the
+  clock of `which` 4. The clock is read from the registers. The classic ESP32 runs at it; the S3, the C3 and
+  the C6 run their programs at the full 240 or 160 MHz whatever the guest sets, so there the share a core
+  would have on the chip can come out above 1: take it for 1.
 - A pad with its hold latch set (`gpio_hold_en`; on the S3 and the C3 RTC_CNTL_PAD_HOLD_REG and
   RTC_CNTL_DIG_PAD_HOLD_REG, on the C6 LP_AON_GPIO_HOLD0_REG, on the classic RTC_IO) shows
   the state it had when it was set, to `esp32sim_pin_state` and in the events of `esp32sim_pin_watch`, until
@@ -807,6 +815,7 @@ is supplied from needs what the current of the chip depends on most: the radio a
 `tests/power_use.rs`, which the four chips' own `tests/power_use.rs` include, checks the counters, the
 holds and the notes on the registers; `wasm/tests/jumperly.rs`
 (`a_sleeping_chip_counts_its_sleep_and_lets_go_of_its_pads`,
+`a_loop_without_a_pause_keeps_one_core_at_work`,
 `the_radio_of_an_idle_station_is_on_for_the_beacons_only`,
 `the_virtual_bluetooth_takes_no_radio_time`, `c6_sleep_note`) with Arduino sketches: `s3-sleeper`,
 `c3-sleeper`, `c6-sleeper` and `esp32-sleeper` sleep for 2 s with one pad held.

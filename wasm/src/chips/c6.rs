@@ -154,7 +154,7 @@ impl JumperlyChip for esp32c6::Machine {
     }
 
     /// Jumperly patch J69.
-    fn power(&self) -> (u64, u64) { self.bus.power.so_far(self.bus.cycles) }
+    fn power(&self) -> [f64; 5] { crate::chip::power_of(self, &self.bus.power, esp32c6::jumperly::cpu_mhz(&self.bus.periph)) }
 
     /// One I2C controller (SOC_HP_I2C_NUM 1, include/soc/soc_caps.h:246) and SPI2, the one general
     /// purpose SPI (SOC_SPI_PERIPH_NUM 2 with SPI1 for the flash, soc_caps.h:400), as on the C3.

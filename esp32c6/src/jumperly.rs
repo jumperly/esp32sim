@@ -8,7 +8,7 @@
 //! (`tools/esp32c6-libs/3.3.12/include/soc/esp32c6/`), files named below.
 use crate::periph::Peripherals;
 use esp_soc::pins::{ChipPins, NativeSpi};
-use esp_soc::power::{Pad, Pads, LET_GO};
+use esp_soc::power::{Pad, Pads, LET_GO, RC_FAST_MHZ, XTAL_MHZ};
 
 /// CLK, MISO, MOSI, CS0..5 of SPI2 in the GPIO matrix (IDF v5.5.4
 /// components/soc/esp32c6/include/soc/gpio_sig_map.h:115-126,197-209) and its IO_MUX set, function
@@ -78,6 +78,21 @@ pub fn pin_state(p: &Peripherals, pin: usize) -> u32 {
 
 /// Jumperly patch J56: a pin state that carries a chip select of SPI2, FSPICS0..5.
 fn is_select(state: u32) -> bool { SPI2_SIGNALS[3..].contains(&(state >> state::SIGNAL_SHIFT)) }
+
+/// Jumperly patch J69: the CPU's clock, MHz, by PCR_SYSCLK_CONF_REG (+0x110), SOC_CLK_SEL in bits 16-17, and
+/// PCR_CPU_FREQ_CONF_REG (+0x118): the dividers of the slow sources in bits 0-7 and of the PLL's 160 MHz in
+/// bits 8-15, CPU_HS_120M_FORCE bit 16 (`clk_ll_cpu_get_src`, `clk_ll_cpu_get_hs_divider`,
+/// `clk_ll_cpu_get_ls_divider`, IDF v5.5.5 hal/esp32c6/include/hal/clk_tree_ll.h).
+pub fn cpu_mhz(p: &Peripherals) -> u32 {
+    let freq = p.pcr.read(0x118);
+    let (slow, fast) = ((freq & 0xff) + 1, (freq >> 8 & 0xff) + 1);
+    match p.pcr.read(0x110) >> 16 & 3 {
+        1 if fast == 1 && freq & 1 << 16 != 0 => 120,
+        1 => 160 / fast,
+        2 => RC_FAST_MHZ / slow,
+        _ => XTAL_MHZ / slow,
+    }
+}
 
 /// Jumperly patch J69: the pads whose hold latch is set (`gpio_hold_en`), LP_AON_GPIO_HOLD0_REG at 0x600B_102C
 /// for all of them (IDF v5.5.5 soc/esp32c6/register/soc/lp_aon_reg.h; hal/esp32c6/include/hal/gpio_ll.h). They

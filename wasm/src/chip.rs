@@ -64,9 +64,9 @@ pub(crate) trait JumperlyChip {
     fn bus_pending(&self) -> bool { false }
     /// I2S controller `port` for the host's receive side (J17), None when the chip has no host I2S.
     fn i2s(&mut self, port: u32) -> Option<&mut esp_periph::I2s> { let _ = port; None }
-    /// Jumperly patch J69: the cycles so far with the radio's power on and in deep sleep
-    /// (`esp_soc::power::PowerUse`); (0, 0) for a chip without the model (the ESP8266).
-    fn power(&self) -> (u64, u64) { (0, 0) }
+    /// Jumperly patch J69: what the supply current depends on, by the `which` of `esp32sim_power` (`power_of`);
+    /// zeros for a chip without the model (the ESP8266).
+    fn power(&self) -> [f64; 5] { [0.0; 5] }
     /// Elapsed cycles the device models have not seen yet.
     fn pending_cycles(&self) -> u64 { 0 }
     /// Deliver the bus's deferred device time; the cycle count after it.
@@ -176,6 +176,12 @@ unsafe fn host_spi_bus(host: u32, tx: *const u8, tx_len: usize, rx: *mut u8, rx_
     // SAFETY: the caller passes the buffers of a live transfer for the duration of this call.
     let (tx, rx) = unsafe { (std::slice::from_raw_parts(tx, tx_len), std::slice::from_raw_parts_mut(rx, rx_len)) };
     NATIVE_SPI.with(|h| if let Some(f) = h.borrow_mut().as_mut() { f(host, tx, rx) });
+}
+
+/// Jumperly patch J69: `JumperlyChip::power` of a machine that counts its `used` times, with its CPU at `mhz`.
+pub(crate) fn power_of<S: esp_soc::Soc>(m: &esp_soc::Machine<S>, used: &esp_soc::power::PowerUse, mhz: u32) -> [f64; 5] {
+    let (radio, asleep) = used.so_far(esp_soc::SocBus::cycles(&m.bus));
+    [radio as f64, asleep as f64, m.core_work(0) as f64, m.core_work(1) as f64, f64::from(mhz)]
 }
 
 /// Hand one waiting GP-SPI transfer of controller `host` to the host and return the bytes of its MISO

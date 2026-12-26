@@ -24,6 +24,13 @@ fn run(m: &mut chip::Machine, cycles: u64) -> u64 {
     m.bus.cycles() - from
 }
 
+/// The share of the next `cycles` core 0 works, by the CPU's clock.
+fn working(m: &mut chip::Machine, cycles: u64) -> f64 {
+    let from = m.core_work(0);
+    let us = run(m, cycles) as f64 / chip::BUS_MHZ;
+    (m.core_work(0) - from) as f64 / (us * f64::from(chip::cpu_mhz(m)))
+}
+
 /// Sleep on, and boot after the wake.
 fn wake(m: &mut chip::Machine) {
     for _ in 0..1000 {
@@ -148,6 +155,34 @@ fn a_sleep_the_model_lacks_is_told() {
     assert_eq!(chip::notes(&mut m), [esp_soc::power::SleepNotes::LIGHT]);
     run(&mut m, 5000);
     assert_eq!(used(&m), (0, 0), "no deep sleep");
+}
+
+/// A core works while it runs and not while it waits for an interrupt (`waiti`, `wfi`), also at the price the
+/// host's speed limit puts on an instruction (`set_approximate_jit_timing`).
+#[test]
+fn a_core_works_while_it_runs() {
+    for price in [1, 6] {
+        let mut m = chip::loaded();
+        if price > 1 { m.set_approximate_jit_timing(price, 64).unwrap(); }
+        for &(reg, v) in chip::FULL_SPEED { m.bus.write32(reg, v).unwrap(); }
+        let share = working(&mut m, 100_000);
+        assert!((0.99..=1.01).contains(&share), "price {price}: {share}");
+        m.cores[0].pc = chip::WAIT;
+        run(&mut m, 1000);
+        assert_eq!(working(&mut m, 100_000), 0.0, "price {price}: waiting");
+        assert_eq!((m.core_work(1), m.core_work(9)), (0, 0), "a core that never started, one the chip lacks");
+    }
+}
+
+/// The CPU's clock as ESP-IDF's driver reads it back from the registers (`rtc_clk_cpu_freq_get_config`), for
+/// the sources and dividers `setCpuFrequencyMhz` sets.
+#[test]
+fn the_clock_of_the_cpu_goes_by_its_registers() {
+    let mut m = chip::machine();
+    for &(writes, mhz) in chip::CLOCKS {
+        for &(reg, v) in writes { m.bus.write32(reg, v).unwrap(); }
+        assert_eq!(chip::cpu_mhz(&m), mhz, "{writes:x?}");
+    }
 }
 
 /// The board's reset (EN): the whole chip starts again, its RTC domain among it.

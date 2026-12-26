@@ -1,8 +1,8 @@
 //! Jumperly patch J69: what the current of the chip depends on most, for a host that models the circuit
 //! its supply comes from: the time the radio had its power and the time the chip was in deep sleep, in
 //! the bus's cycles. ESP-IDF powers the radio for a scan, a join and the beacons it listens to and not in
-//! between (`esp_phy_enable`, `esp_phy_disable`), so this is the time the receiver takes its current. And what
-//! the pads of a sleeping chip show (`Pad`).
+//! between (`esp_phy_enable`, `esp_phy_disable`), so this is the time the receiver takes its current. The clock of
+//! the CPU, which the rest goes by. And what the pads of a sleeping chip show (`Pad`).
 
 /// The power switches of the radio's analog part in RTC_CNTL_ANA_CONF_REG, 0x6000_8034 on the S3 and the C3,
 /// 0x3ff4_8030 on the classic ESP32: RTC_CNTL_RFRX_PBUS_PU, bit 28, and RTC_CNTL_TXRF_I2C_PU, bit 27 (IDF v5.5.5
@@ -13,6 +13,21 @@ pub const RTC_RF_POWER: u32 = 1 << 28 | 1 << 27;
 /// The same switches of the C6 in PMU_RF_PWC_REG, 0x600b_0154: PMU_XPD_RFRX_PBUS, bit 29, and
 /// PMU_XPD_TXRF_I2C, bit 28 (soc/esp32c6/register/soc/pmu_reg.h).
 pub const PMU_RF_POWER: u32 = 1 << 29 | 1 << 28;
+
+/// The crystal of the four chips' boards and the fast RC oscillator of the newer three, MHz.
+pub const XTAL_MHZ: u32 = 40;
+pub const RC_FAST_MHZ: u32 = 17;
+
+/// The CPU's clock off the PLL, MHz, by CPUPERIOD_SEL, bits 0-1 of DPORT_CPU_PER_CONF_REG of the classic ESP32 and
+/// of SYSTEM_CPU_PER_CONF_REG of the S3 and the C3 (`clk_ll_cpu_get_freq_mhz_from_pll`, IDF v5.5.5 hal/clk_tree_ll.h).
+pub fn pll_cpu_mhz(cpu_per_conf: u32) -> u32 { 80 * ((cpu_per_conf & 3) + 1).min(3) }
+
+/// The CPU's clock of the S3 and the C3, MHz, by SYSTEM_SYSCLK_CONF_REG, SOC_CLK_SEL in bits 10-11 and PRE_DIV_CNT
+/// in bits 0-9 (`clk_ll_cpu_get_src`, `clk_ll_cpu_get_divider`), and SYSTEM_CPU_PER_CONF_REG.
+pub fn system_cpu_mhz(sysclk_conf: u32, cpu_per_conf: u32) -> u32 {
+    let divider = (sysclk_conf & 0x3ff) + 1;
+    match sysclk_conf >> 10 & 3 { 1 => pll_cpu_mhz(cpu_per_conf), 2 => RC_FAST_MHZ / divider, _ => XTAL_MHZ / divider }
+}
 
 /// The time a state lasted: the periods that ended and the start of the one that runs.
 #[derive(Clone, Copy, Default)]

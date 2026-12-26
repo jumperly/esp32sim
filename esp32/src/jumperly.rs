@@ -5,7 +5,7 @@
 //! answer before the guest reads the pin again. The state word has the S3 layout, so the host
 //! reads every chip the same way.
 use crate::periph::Peripherals;
-use esp_soc::power::{Pad, Pads, LET_GO};
+use esp_soc::power::{pll_cpu_mhz, Pad, Pads, LET_GO, XTAL_MHZ};
 
 /// GPIO0..GPIO39 (GPIO20, 24 and 28..31 are not bonded and read as plain, idle pads).
 pub const PINS: usize = 40;
@@ -107,6 +107,14 @@ const DIGITAL_HOLDS: [(usize, u32); 16] = [
     (3, 0), (1, 1), (6, 2), (7, 3), (8, 4), (9, 5), (10, 6), (11, 7), (5, 8),
     (16, 9), (17, 10), (18, 11), (19, 12), (21, 14), (22, 15), (23, 16),
 ];
+
+/// Jumperly patch J69: the CPU's clock, MHz, by RTC_CNTL_CLK_CONF_REG (+0x70), SOC_CLK_SEL in bits 27-28,
+/// DPORT_CPU_PER_CONF_REG (+0x3c) for the PLL and SYSCON_SYSCLK_CONF_REG (+0), PRE_DIV_CNT, for the crystal and the
+/// 8 MHz oscillator (`clk_ll_cpu_get_src`, `clk_ll_cpu_get_divider`, IDF v5.5.5 hal/esp32/include/hal/clk_tree_ll.h).
+pub fn cpu_mhz(p: &Peripherals) -> u32 {
+    let divider = (p.syscon.read(0) & 0x3ff) + 1;
+    match p.rtc.0.ram.read(0x70) >> 27 & 3 { 1 => pll_cpu_mhz(p.dport.ram.read(0x3c)), 2 => 8 / divider, _ => XTAL_MHZ / divider }
+}
 
 /// Jumperly patch J69: the pads whose hold latch is set (`gpio_hold_en`). In deep sleep the digital ones work only
 /// with the autohold of RTC_CNTL_DIG_ISO_REG (+0x88, `gpio_deep_sleep_hold_en`; driver/gpio.h).
