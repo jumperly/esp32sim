@@ -197,6 +197,7 @@ impl esp_soc::SocBus for SocBus {
         // resets it) or the PSRAM (MR2 is read-only and keeps its density).
         p.spi0.octal_flash = old.spi0.octal_flash; p.spi1.octal_flash = old.spi1.octal_flash; p.spi1.flash_cr2 = old.spi1.flash_cr2;
         p.spi0.psram_mr[2] = old.spi0.psram_mr[2]; p.spi1.psram_mr[2] = old.spi1.psram_mr[2];
+        p.spi0.psram_octal = old.spi0.psram_octal; p.spi1.psram_octal = old.spi1.psram_octal;
         p.rtc.ram = old.rtc.ram; p.rtc.slow_ticks = old.rtc.slow_ticks; p.rtc.reset_cause = cause;
         for c in &mut p.i2c { c.defer = self.i2c_host; }   // Jumperly patch J6: the bridge survives a chip reset
         p.usb.connected = old.usb.connected;            // the host side of the USB cable is not reset

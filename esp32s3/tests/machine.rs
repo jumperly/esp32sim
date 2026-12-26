@@ -420,6 +420,18 @@ fn octal_flash_module_survives_a_reboot() {
     assert_eq!((m.bus.periph.spi1.jedec, m.bus.periph.efuse.ram.read(0x3c) & (1 << 9)), ([0x20, 0x40, 0x19], 0), "back to quad");
 }
 
+/// The PSRAM chip of the module keeps its bus over a chip reset, which makes SPI1 anew.
+#[test]
+fn the_bus_of_the_psram_survives_a_reboot() {
+    let mut m = machine();
+    assert_eq!(m.bus.periph.spi1.psram_octal, None, "not said: the chip answers both");
+    for octal in [true, false] {
+        m.bus.set_psram_octal(octal);
+        m.reboot();
+        assert_eq!((m.bus.periph.spi0.psram_octal, m.bus.periph.spi1.psram_octal), (Some(octal), Some(octal)));
+    }
+}
+
 /// Host touch keeps its intended board-edge timestamp and is applied at the fast scheduler's next
 /// existing bus tick, which is bounded by one instruction quantum.
 #[test]

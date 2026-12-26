@@ -67,6 +67,13 @@ pub struct SpiMem {
     /// octal PSRAM (APS6408-like) mode registers MR0..MR8, device on CS1 (SPI1 only).
     /// MR2's density field follows the array (`set_psram_size`).
     pub psram_mr: [u8; 9],
+    /// The bus of the PSRAM chip on CS1: octal (`Some(true)`) or quad (`Some(false)`). A chip hears the
+    /// commands of its own bus alone. An octal one (APS6408L) has no SPI mode, and a quad one
+    /// (APS6404L) no octal mode: ESP-IDF's driver of either kind writes a word and reads it back first,
+    /// and says "PSRAM chip is not connected, or wrong PSRAM line mode" when it does not come (IDF
+    /// v5.5.5 components/esp_psram/esp32s3/esp_psram_impl_octal.c:360, device/esp_psram_impl_ap_quad.c:359).
+    /// None: the bus is not known, and the chip answers both.
+    pub psram_octal: Option<bool>,
     /// The flash on CS0 is an octal SPI flash (Macronix MX25UM, as on ESP32-S3-WROOM-2), see
     /// `octal_flash_command`. False: the quad SPI flash of the other modules.
     pub octal_flash: bool,
@@ -117,7 +124,7 @@ pub fn flash_jedec(octal: bool, bytes: usize) -> [u8; 3] {
 
 impl SpiMem {
     pub fn new(is_spi1: bool) -> Self {
-        let mut s = SpiMem { has_psram: true, addr_msb_aligned: false, regs: RegRam::new(), dirty: Vec::new(), w: [0; 16], pending_cmd: 0, status: 0x200, jedec: [0x20, 0x40, 0x17], is_spi1, log: false , psram_mr: [0x09, 0x0d, 0x8b, 0x00, 0x20, 0, 0, 0, 0x03], octal_flash: false, flash_cr2: 0, classic_quad: None, flash_sectors: SectorSet::default() };
+        let mut s = SpiMem { has_psram: true, addr_msb_aligned: false, regs: RegRam::new(), dirty: Vec::new(), w: [0; 16], pending_cmd: 0, status: 0x200, jedec: [0x20, 0x40, 0x17], is_spi1, log: false , psram_mr: [0x09, 0x0d, 0x8b, 0x00, 0x20, 0, 0, 0, 0x03], psram_octal: None, octal_flash: false, flash_cr2: 0, classic_quad: None, flash_sectors: SectorSet::default() };
         // SPI1 comes out of reset with a command phase: USER.USR_COMMAND = 1 and USER2.USR_COMMAND_BITLEN = 7
         // (IDF v5.5.4 components/soc/esp32c3/register/soc/spi_mem_reg.h:328,438; the S3 and C6 headers agree).
         // The C3 ROM's `esp_rom_spiflash_read` only read-modify-writes the other USER bits and the low half of
@@ -256,6 +263,12 @@ impl SpiMem {
             if self.log { eprintln!("[spi1] psram cmd {:#06x} addr {:#x} miso {} mosi {}", c16, addr, if has_miso { miso_bytes } else { 0 }, if has_mosi { mosi_bytes } else { 0 }); }
             let psize = psram.len();
             if psize == 0 {
+                if has_miso { self.set_w_bytes(&vec![0xff; miso_bytes]); }
+                return;
+            }
+            // The octal driver sends 16 command bits, the quad one 8 (USR_COMMAND_BITLEN, SPI_MEM_USER2
+            // bits 31:28, is one less).
+            if self.psram_octal.is_some_and(|octal| octal != (user2 >> 28 == 15)) {
                 if has_miso { self.set_w_bytes(&vec![0xff; miso_bytes]); }
                 return;
             }
@@ -571,6 +584,51 @@ mod tests {
         assert!(s.write(0x0, 1 << 18), "USR starts the command");
         s.execute(&mut [], &mut [0u8; 16]);   // a chip is present: an empty array answers 0xff
         [s.w[0] as u8, (s.w[0] >> 8) as u8]
+    }
+
+    /// One command to the PSRAM as the drivers of ESP-IDF send it: a quad one with 8 command bits and
+    /// 24 of address, an octal one with 16 and 32; `data` goes out, or four bytes come in.
+    fn psram_command(s: &mut SpiMem, psram: &mut [u8], octal: bool, code: u32, data: Option<u32>) -> u32 {
+        s.write(0x34, 1);
+        s.write(0x18, (1 << 31) | (1 << 30) | if data.is_some() { 1 << 27 } else { 1 << 28 });
+        s.write(0x1c, if octal { 31 << 26 } else { 23 << 26 });
+        s.write(0x20, if octal { 15 << 28 } else { 7 << 28 } | code);
+        s.write(0x24, 31); s.write(0x28, 31); s.write(0x4, 0);
+        s.write(0x58, data.unwrap_or(0));
+        assert!(s.write(0x0, 1 << 18), "USR starts the command");
+        s.execute(&mut [], psram);
+        s.w[0]
+    }
+
+    /// `s_check_psram_connected` of both drivers: a word written at address 0 comes back.
+    #[test]
+    fn a_psram_hears_the_commands_of_its_own_bus_alone() {
+        const SEEN: u32 = 0x5a6b_7c8d;
+        let connected = |s: &mut SpiMem, octal: bool| {
+            let (write, read) = if octal { (0x8080, 0x0000) } else { (0x02, 0x03) };
+            let mut psram = vec![0; 0x800000];
+            psram_command(s, &mut psram, octal, write, Some(SEEN));
+            psram_command(s, &mut psram, octal, read, None) == SEEN
+        };
+        for (bus, quad, octal) in [(None, true, true), (Some(true), false, true), (Some(false), true, false)] {
+            let mut s = SpiMem::new(true);
+            s.psram_octal = bus;
+            assert_eq!(connected(&mut s, false), quad, "the quad driver, bus {bus:?}");
+            assert_eq!(connected(&mut s, true), octal, "the octal driver, bus {bus:?}");
+        }
+    }
+
+    /// Nothing drives the data lines then: the IDs read as without a chip, and the array stays as it was.
+    #[test]
+    fn the_other_bus_reads_all_ones_and_writes_nothing() {
+        for (octal_chip, id, write) in [(true, 0x9f, 0x38), (false, 0x4040, 0x8080)] {
+            let mut s = SpiMem::new(true);
+            s.psram_octal = Some(octal_chip);
+            let mut psram = vec![0u8; 0x800000];
+            assert_eq!(psram_command(&mut s, &mut psram, !octal_chip, id, None), u32::MAX);
+            psram_command(&mut s, &mut psram, !octal_chip, write, Some(0x1122_3344));
+            assert!(psram.iter().all(|&b| b == 0) && s.dirty.is_empty());
+        }
     }
 
     /// MR2[2:0] follows the array (APS6408L-OBMx Rev. 3.9 Table 12), up and down; device id,
