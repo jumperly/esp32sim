@@ -598,10 +598,11 @@ impl Peripherals {
     fn tsens_range(&mut self) { self.adc.chip_temp.dac = self.ana_mst.ana.get(0, 0x69, 6); }
 
     pub fn new(mac: [u8; 6]) -> Self {
+        let timg = || { let mut group = TimerGroup::new(); group.set_clock(esp_periph::timg::CLOCK_XTAL); group };   // PCR's reset value
         Peripherals {
             adc: esp_periph::sar_adc::SarAdc::new(true, CPU_HZ),
             uart: [Uart::new(UartLayout::C6), Uart::new(UartLayout::C6)], usb: UsbSerialJtag::new(CPU_HZ), systimer: Systimer::new(),
-            timg: [TimerGroup::new(), TimerGroup::new()], gpio: { let mut g = Gpio::new(); g.func_out_sel.fill(128); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: Mcpwm::new(87, 8), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6),
+            timg: [timg(), timg()], gpio: { let mut g = Gpio::new(); g.func_out_sel.fill(128); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: Mcpwm::new(87, 8), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6),
             efuse: efuse_c6(mac, 0, 1, 1, 0, 3),
             spi0: SpiMemC6({ let mut s = SpiMem::new(false); s.has_psram = false; s }),
             spi1: SpiMemC6({ let mut s = SpiMem::new(true); s.has_psram = false; s }),   // no PSRAM on the C6
@@ -663,6 +664,11 @@ impl Peripherals {
             if fx.contains(WriteEffect::PERIPH_RESET) { self.pcr_reset(); }
             self.spi_exec |= fx.contains(WriteEffect::SPI_EXEC);
             self.refresh_work();
+        }
+        // Jumperly patch J64: PCR_TIMERGROUPn_TIMER_CLK_CONF, TGn_TIMER_CLK_SEL (`timer_clock_tests`).
+        if addr == PERIPH_BASE + 0x96040 || addr == PERIPH_BASE + 0x9604c {
+            let group = usize::from(addr == PERIPH_BASE + 0x9604c);
+            self.timg[group].set_clock(match (v >> 20) & 3 { 0 => esp_periph::timg::CLOCK_XTAL, 2 => esp_periph::timg::CLOCK_RC_FAST, _ => 0 });
         }
         if addr == PERIPH_BASE + 0x96034 || addr == PERIPH_BASE + 0x96038 {
             let conf = self.pcr.read(0x34); let clock = self.pcr.read(0x38);
@@ -760,6 +766,32 @@ mod adc_calibration_efuse_tests {
         let word3 = p.read32(0x600B_0850);
         assert_eq!((word3 >> 30, word3 >> 27 & 7), (0, 3), "BLK_VERSION_MAJOR, BLK_VERSION_MINOR");
         for word in [0x600B_086C, 0x600B_0870, 0x600B_0874, 0x600B_0878] { assert_eq!(p.read32(word), 0, "{word:#x}"); }
+    }
+}
+
+/// Jumperly patch J64: the clock of a timer group is PCR_TGn_TIMER_CLK_SEL (bits 21:20): 0, the reset value, the 40 MHz
+/// crystal, where esp-hal leaves it, and 1 the 80 MHz of the PLL, which ESP-IDF's gptimer takes (IDF v5.5.5
+/// soc/esp32c6/register/soc/pcr_reg.h:417-428, :479, hal/esp32c6/include/hal/timer_ll.h:107-128).
+#[cfg(test)]
+mod timer_clock_tests {
+    use super::*;
+
+    #[test]
+    fn a_timer_counts_the_clock_pcr_selects() {
+        for (timer, clock) in [(0x6000_8000, 0x6009_6040), (0x6000_9000, 0x6009_604c)] {
+            for (select, per_us) in [(None, 40 / 4), (Some(1), 80 / 4), (Some(0), 40 / 4), (Some(2), 20 / 4)] {
+                let mut p = Peripherals::new([0; 6]);
+                if select.is_some() { p.write32(clock, 1 << 22 | 1 << 20); }                   // on the PLL before
+                if let Some(select) = select { p.write32(clock, 1 << 22 | select << 20); }
+                p.write32(timer + 0x10, 200 * per_us);
+                p.write32(timer, 1 << 31 | 1 << 30 | 4 << 13 | 1 << 10);                       // EN, INCREASE, DIVIDER 4, ALARM_EN
+                let deadline = p.cycles_until_timer();
+                assert!((200 * 160 - 8..=200 * 160).contains(&deadline), "{timer:#x} {select:?}: {deadline}");
+                p.tick(100 * 160);
+                p.write32(timer + 0xc, 1);
+                assert_eq!(p.read32(timer + 4), 100 * per_us, "{timer:#x} {select:?}");
+            }
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-//! Timer group: two 54-bit timers on APB with prescaler and alarm, plus the RTC calibration register.
+//! Timer group: two 54-bit timers with prescaler and alarm on APB or the crystal, plus the RTC calibration register.
 use crate::device::{Device, WriteEffect};
 use crate::regram::RegRam;
 use crate::{RTC_SLOW_HZ, XTAL_HZ};
@@ -9,9 +9,15 @@ pub struct TimerGroup {
     ram: RegRam,
     pub t: [Timer; 2],
     pub int_raw: u32, pub int_ena: u32,
+    /// Jumperly patch J64: TIMG_Tn_USE_XTAL, bit 9 of TnCONFIG, selects the clock of a timer, as on the S3 and C3.
+    use_xtal_bit: bool,
 }
+/// `clock_shift` (Jumperly patch J64) is the clock the timer counts: the 80 MHz of APB, or of the C6's PLL, shifted right.
 #[derive(Default, Clone, Copy)]
-pub struct Timer { pub config: u32, pub count: u64, pub latch: u64, pub alarm: u64, pub load: u64, pub prescale_acc: u64 }
+pub struct Timer { pub config: u32, pub count: u64, pub latch: u64, pub alarm: u64, pub load: u64, pub prescale_acc: u64, pub clock_shift: u32 }
+/// Jumperly patch J64: `Timer::clock_shift` of the 40 MHz crystal and of RC_FAST at its nominal 20 MHz.
+pub const CLOCK_XTAL: u32 = 1;
+pub const CLOCK_RC_FAST: u32 = 2;
 impl Timer {
     pub fn read(&self, o: u32) -> u32 {
         match o { 0x0 => self.config, 0x4 => self.latch as u32, 0x8 => (self.latch >> 32) as u32, 0x10 => self.alarm as u32, 0x14 => (self.alarm >> 32) as u32, 0x18 => self.load as u32, 0x1c => (self.load >> 32) as u32, _ => 0 }
@@ -32,7 +38,7 @@ impl Timer {
     pub fn step(&mut self, apb_ticks: u64, width_mask: u64, mut on_alarm: impl FnMut()) {
         let t = self;
         if t.config & (1 << 31) == 0 { return; }   // TIMG_T0_EN
-        let div = Self::divisor(t.config);
+        let div = t.apb_divisor();
         t.prescale_acc += apb_ticks;
         let inc = t.config & (1 << 30) != 0;   // TIMG_T0_INCREASE
         let alarm = t.alarm;
@@ -70,11 +76,11 @@ impl Timer {
         }
         t.count = if inc { t.count.wrapping_add(steps) & width_mask } else { t.count.wrapping_sub(steps) & width_mask };
     }
-    /// Counter steps to an armed alarm that counting will reach, and the prescaler divider.
+    /// Counter steps to an armed alarm that counting will reach, and the APB ticks of one step.
     #[inline(always)]
     pub fn alarm_gap(&self) -> Option<(u64, u64)> {
         if self.config & (1 << 31) == 0 || self.config & (1 << 10) == 0 { return None; }   // TIMG_T0_EN, ALARM_EN
-        let div = Self::divisor(self.config);
+        let div = self.apb_divisor();
         let one_shot = self.config & (1 << 29) == 0;
         let steps = if self.config & (1 << 30) != 0 {
             if self.count >= self.alarm { return one_shot.then_some((0, div)) } else { self.alarm - self.count }
@@ -89,6 +95,9 @@ impl Timer {
     fn divisor(config: u32) -> u64 {
         match (config >> 13) & 0xffff { 0 => 65536, 1 => 2, d => u64::from(d) }
     }
+    /// APB ticks of one step of the counter: the prescaler's divisor, on a slower clock that many times longer.
+    #[inline(always)]
+    fn apb_divisor(&self) -> u64 { Self::divisor(self.config) << self.clock_shift }
     /// APB ticks to the alarm, saturating: 64-bit counters (classic ESP32) can be further away
     /// than `u64::MAX` APB ticks.
     pub fn deadline(&self) -> Option<u64> {
@@ -102,8 +111,13 @@ impl TimerGroup {
     /// than 1.6 ms round to zero ticks and never fire.
     pub fn new() -> Self {
         let t = Timer { config: 0x6000_2000, ..Timer::default() };
-        TimerGroup { ram: RegRam::new(), t: [t; 2], int_raw: 0, int_ena: 0 }
+        TimerGroup { ram: RegRam::new(), t: [t; 2], int_raw: 0, int_ena: 0, use_xtal_bit: false }
     }
+    /// Jumperly patch J64: the group of the S3 and C3, where bit 9 of TnCONFIG puts a timer on the crystal (IDF v5.5.5
+    /// soc/esp32s3/register/soc/timer_group_reg.h:18-25, soc/esp32c3/...:20-27). The classic ESP32 has no such bit.
+    pub fn with_use_xtal_bit() -> Self { TimerGroup { use_xtal_bit: true, ..Self::new() } }
+    /// Jumperly patch J64: the clock of the group, where it is selected outside (the C6's PCR).
+    pub fn set_clock(&mut self, clock_shift: u32) { for t in &mut self.t { t.clock_shift = clock_shift; } }
     pub fn tick(&mut self, apb_ticks: u64) {
         for i in 0..2 {
             self.t[i].step(apb_ticks, (1 << 54) - 1, || self.int_raw |= 1 << i);
@@ -126,6 +140,7 @@ impl TimerGroup {
         let (i, o) = if off < 0x24 { (0usize, off) } else if off < 0x48 { (1usize, off - 0x24) } else { (2, off) };
         if i < 2 {
             self.t[i].write(o, v, (1 << 54) - 1);
+            if o == 0 && self.use_xtal_bit { self.t[i].clock_shift = if v & (1 << 9) != 0 { CLOCK_XTAL } else { 0 }; }
             return;
         }
         match off {
@@ -203,7 +218,7 @@ mod prescaler_tests {
                     for residual in [0, div - 1, div, 2 * div + 1] {
                         for alarm in [97, 100, 103] {
                             let config = (field << 13) | ((flags & 1) << 31) | (((flags >> 1) & 1) << 30) | (((flags >> 2) & 1) << 29) | (((flags >> 3) & 1) << 10);
-                            let mut a = Timer { config, count: 100, latch: 123, alarm, load: 100, prescale_acc: residual };
+                            let mut a = Timer { config, count: 100, latch: 123, alarm, load: 100, prescale_acc: residual, clock_shift: 0 };
                             let mut b = a;
                             let (mut got, mut want) = (0, 0);
                             for ticks in [0, 1, div - 1, 1, div, 3 * div, u32::MAX as u64] {
@@ -219,7 +234,7 @@ mod prescaler_tests {
         let mut seed = 0x1234_5678_9abc_def0u64;
         for i in 0..100_000 {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let mut a = Timer { config: seed as u32, count: seed.rotate_left(7), latch: seed, alarm: seed.rotate_left(23), load: seed.rotate_left(41), prescale_acc: (seed >> 32) & 0x1ffff };
+            let mut a = Timer { config: seed as u32, count: seed.rotate_left(7), latch: seed, alarm: seed.rotate_left(23), load: seed.rotate_left(41), prescale_acc: (seed >> 32) & 0x1ffff, clock_shift: 0 };
             let mut b = a;
             let (mut got, mut want) = (0, 0);
             let mask = if i & 1 == 0 { u64::MAX } else { (1u64 << 54) - 1 };

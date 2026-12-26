@@ -17,6 +17,25 @@ fn both_timer_one_alarms_reach_the_s3_interrupt_matrix() {
     }
 }
 
+/// Jumperly patch J64: TIMG_Tn_USE_XTAL, bit 9 of TnCONFIG, puts a timer on the 40 MHz crystal, as esp-hal does; at 0
+/// it counts the 80 MHz APB clock, as ESP-IDF's gptimer (IDF v5.5.5 soc/esp32s3/register/soc/timer_group_reg.h:18-25).
+#[test]
+fn a_timer_counts_the_clock_its_use_xtal_bit_selects() {
+    // 100 us of the CPU's 240 MHz; the alarm at 200 us, whose deadline is short by a device tick at most.
+    for (use_xtal, per_us) in [(0, 80 / 4), (1 << 9, 40 / 4)] {
+        for timer in [0x6001_f000, 0x6001_f024, 0x6002_0000, 0x6002_0024] {
+            let mut p = Peripherals::new([0; 6]);
+            p.write32(timer + 0x10, 200 * per_us);
+            p.write32(timer, 1 << 31 | 1 << 30 | 4 << 13 | 1 << 10 | use_xtal);   // EN, INCREASE, DIVIDER 4, ALARM_EN
+            let deadline = p.cycles_until_timer();
+            assert!((200 * 240 - 8..=200 * 240).contains(&deadline), "{timer:#x} {use_xtal:#x}: {deadline}");
+            p.tick(100 * 240);
+            p.write32(timer + 0xc, 1);
+            assert_eq!(p.read32(timer + 4), 100 * per_us, "{timer:#x} {use_xtal:#x}");
+        }
+    }
+}
+
 /// q256: a busy round is one device tick, so a TIMG alarm inside it must not drop the steps after it.
 /// TIMG0 T0 at divider 2 on the 80 MHz APB (CPU/3): 256 cycles are 85 APB ticks, 42 steps. The
 /// register read must match at quantum 64 (the alarm lands on a round boundary) and 256.
