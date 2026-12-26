@@ -167,7 +167,7 @@ impl Cpu {
     fn irq_acts(&self) -> bool {
         match self.irq {
             None => false,
-            Some(line) => self.mie_enabled() && (!self.clic || (line >> crate::exec::CLIC_IRQ_LEVEL_SHIFT) & 0xff > self.mil.max(self.mintthresh)),
+            Some(line) => self.mie_enabled() && if self.clic { (line >> crate::exec::CLIC_IRQ_LEVEL_SHIFT) & 0xff > self.mil.max(self.mintthresh) } else { !self.local_masked(line) },
         }
     }
 }

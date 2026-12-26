@@ -262,6 +262,12 @@ impl SocBus {
         self.periph.efuse.ram.write(0x3c, if on { r | 1 << 9 } else { r & !(1 << 9) });
     }
 
+    /// The PSRAM of the module is octal (`on`) or quad, and answers the commands of that bus alone
+    /// (`SpiMem::psram_octal`). Call before boot.
+    pub fn set_psram_octal(&mut self, on: bool) {
+        for s in [&mut self.periph.spi0, &mut self.periph.spi1] { s.psram_octal = Some(on); }
+    }
+
     /// Rough helper-path experiment. Disables direct memory access so reads and
     /// writes visit cache state. Enable before execution. No instruction costs.
     pub fn enable_approximate_cache(&mut self, config: crate::approximate_cache::CacheConfig) {

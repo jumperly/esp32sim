@@ -82,6 +82,9 @@ pub(crate) trait JumperlyChip {
     fn ble(&mut self) -> Option<&mut dyn esp_soc::ble::peer::AirPort>;
     /// Octal SPI flash (J16) when `on`; false when the chip has no octal flash.
     fn flash_octal(&mut self, on: bool) -> bool { let _ = on; false }
+    /// Jumperly patch J68: the module's PSRAM is octal (`on`) or quad; false for a chip whose PSRAM
+    /// has one kind, or none.
+    fn psram_octal(&mut self, on: bool) -> bool { let _ = on; false }
     /// The DAC output changes since the last call: (GPIO, mV) for an enabled output, (GPIO,
     /// `u32::MAX`) once when it turns off; empty for a chip without a DAC.
     fn take_dac(&mut self) -> Vec<(u8, u32)> { Vec::new() }

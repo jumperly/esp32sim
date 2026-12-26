@@ -513,6 +513,21 @@ The same firmware on the quad model still runs: ESP-IDF's flash mode auto-detect
 DIO when efuse FLASH_TYPE is quad. `wasm/tests/jumperly.rs` (`octal_flash_modules_run_opi_firmware`)
 runs the `octal16` / `octal32` fixtures on 16 MB flash + 8 MB PSRAM and 32 MB + 16 MB.
 
+## The bus of the PSRAM (ESP32-S3)
+
+Jumperly patch J68. A module with 2 MB of PSRAM (R2) has a quad chip, one with 8 or 16 MB (R8, R16)
+an octal one, and firmware is built for one of the two. A chip hears the driver of its own bus alone:
+the other one writes a word, does not read it back, says "PSRAM chip is not connected, or wrong PSRAM
+line mode" and goes on without the memory or stops, as the firmware was told. The emulator answers
+both until the host says which chip is there.
+
+| Export | Contract |
+| --- | --- |
+| `esp32sim_psram_octal(e, on)` | The PSRAM is octal (`on` nonzero) or quad (0). Before boot, ESP32-S3 only; 1 otherwise. It survives a chip reset. |
+
+`wasm/tests/jumperly.rs` (`firmware_finds_the_psram_of_its_own_bus_alone`) runs the `module-n16r2` and
+`module-n16r16va` fixtures on a chip of either kind.
+
 ## Flash read and changed sectors
 
 Jumperly patch J44. The host keeps what a sketch wrote to the flash (NVS, EEPROM, LittleFS,

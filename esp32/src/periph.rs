@@ -966,6 +966,7 @@ impl Peripherals {
             autobaud_regs: 0,
             autobaud_clock_hz: 0,
             id_reg_update: false,
+            txd_brk: 1 << 8,
         };
         let mut gpio = ClassicGpio::new();
         gpio.gpio.strap = 0x13; // normal SPI-fast-flash boot, with ROM messages enabled

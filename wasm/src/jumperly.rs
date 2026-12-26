@@ -272,6 +272,21 @@ pub unsafe extern "C" fn esp32sim_flash_octal(e: *mut Emu, on: u32) -> u32 {
     0
 }
 
+/// Jumperly patch J68: the module's PSRAM is octal SPI (R8, R16: APS6408L and the like) when `on` is
+/// nonzero, quad SPI (R2) otherwise, and hears the driver of that kind alone. Until it is said the PSRAM
+/// answers both. It survives a chip reset. Before boot, ESP32-S3 only; returns 1 otherwise.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_psram_octal(e: *mut Emu, on: u32) -> u32 {
+    // SAFETY: the caller provides exclusive access to a live emulator.
+    let e = unsafe { &mut *e };
+    if e.booted { return 1; }
+    if !e.m.chip_mut().is_some_and(|c| c.psram_octal(on != 0)) { log("[emu] psram octal: ESP32-S3 only"); return 1; }
+    0
+}
+
 /// Jumperly patch J44: the size of the flash chip in bytes (`esp32sim_new`'s `flash_mb`; J45, the
 /// ESP8266: the module's, 4 MB on the ESP-12F, 1 MB on the ESP-01S); 0 for a chip without the flash
 /// ABI (the P4 has no Jumperly ABI at all).

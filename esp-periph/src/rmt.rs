@@ -35,10 +35,19 @@ pub struct RmtTxCh {
     pub mem_empty: bool,
     /// An end marker has been decoded; any preceding pulse must finish first.
     end_pending: bool,
+    /// Jumperly patch J71: the word `rd` stands on was an end marker, so the hardware has read it too.
+    marker_read: bool,
     loop_count: u32,
     pub acc_cycles: i64,
     pub bits: Vec<bool>,
 }
+impl RmtTxCh {
+    /// The words of the memory blocks the channel owns (MEM_SIZE).
+    #[inline(always)]
+    fn mem_words(&self) -> usize { (((self.conf0 >> 16) & 0xf).max(1) as usize) * RMT_MEM_WORDS }
+}
+/// Jumperly patch J71: what CHnSTATUS of a transmitter tells; the S3 and the C3/C6 place the fields differently.
+pub struct TxStatus { pub read: u32, pub write: u32, pub state: u32, pub mem_empty: u32 }
 pub struct Rmt {
     pub ch: [RmtTxCh; 4],
     pub mem: [u32; RMT_MEM_WORDS * 8],
@@ -57,11 +66,21 @@ impl Rmt {
     pub fn new(cpu_hz: u64) -> Self { Rmt { running: 0, dma_fifo: None, cpu_per_apb: u8::try_from(cpu_hz / crate::APB_HZ).expect("CPU clock ratio fits u8"), ch: Default::default(), mem: [0; RMT_MEM_WORDS * 8], int_raw: 0, int_ena: 0, sys_conf: 0, ram: RegRam::new(), done: Vec::new(), tx_count: 0 } }
     pub fn is_running(&self) -> bool { self.running != 0 }
     pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
+    /// Jumperly patch J71: `read` is MEM_RADDR_EX, the word after the code the hardware read last, the one that ended
+    /// the transmission included. esp-hal tells a complete transmission by it (1.3.0 src/rmt/writer.rs,
+    /// `RmtWriter::finish`). A read past the last word of the channel's blocks wraps to their first.
+    pub fn tx_status(&self, n: usize) -> TxStatus {
+        let c = &self.ch[n];
+        let base = (n * RMT_MEM_WORDS) as u32;
+        let at = (c.rd + usize::from(c.marker_read)) % c.mem_words();
+        TxStatus { read: base + at as u32, write: base + c.wr as u32, state: if c.running { 2 } else { 0 }, mem_empty: u32::from(c.mem_empty) }
+    }
     pub fn read(&self, off: u32) -> u32 {
         match off {
             // TX_START / MEM_RD_RST / APB_MEM_RST / TX_STOP / AFIFO_RST / CONF_UPDATE are self-clearing command bits: they read as 0
             0x20..=0x2c => { let c = &self.ch[((off - 0x20) / 4) as usize]; c.conf0 & !(1 << 0) & !(1 << 1) & !(1 << 2) & !(1 << 7) & !(1 << 23) & !(1 << 24) }
-            0x50..=0x5c => { let n = ((off - 0x50) / 4) as usize; let c = &self.ch[n]; ((c.wr as u32 + (n as u32) * 48) << 11) | ((c.mem_empty as u32) << 25) | if c.running { 2 << 22 } else { 0 } }
+            // IDF v5.5.5 components/soc/esp32s3/register/soc/rmt_reg.h:1073-1110
+            0x50..=0x5c => { let s = self.tx_status(((off - 0x50) / 4) as usize); s.read | s.write << 11 | s.state << 22 | s.mem_empty << 25 }
             0x70 => self.int_raw, 0x74 => self.int_raw & self.int_ena, 0x78 => self.int_ena,
             0x80..=0x8c => self.ch[((off - 0x80) / 4) as usize].carrier,
             0xa0..=0xac => self.ch[((off - 0xa0) / 4) as usize].tx_lim,
@@ -78,8 +97,8 @@ impl Rmt {
                 let c = &mut self.ch[n];
                 c.conf0 = v & !(1 << 7);   // TX_STOP is a command, not state: a read-modify-write after a stop must not stop the next start
                 if v & (1 << 2) != 0 { c.wr = 0; }                          // APB_MEM_RST
-                if v & (1 << 1) != 0 { c.rd = 0; c.mem_empty = false; c.end_pending = false; }      // MEM_RD_RST
-                if v & (1 << 0) != 0 { c.running = true; c.rd = 0; c.mem_empty = false; c.end_pending = false; c.since_thr = 0; c.acc_cycles = 0; c.bits.clear(); c.loop_count = 0; }   // TX_START
+                if v & (1 << 1) != 0 { c.rd = 0; c.marker_read = false; c.mem_empty = false; c.end_pending = false; }      // MEM_RD_RST
+                if v & (1 << 0) != 0 { c.running = true; c.rd = 0; c.marker_read = false; c.mem_empty = false; c.end_pending = false; c.since_thr = 0; c.acc_cycles = 0; c.bits.clear(); c.loop_count = 0; }   // TX_START
                 if v & (1 << 7) != 0 { c.running = false; }                 // TX_STOP
                 self.running = (self.running & !(1 << n)) | ((c.running as u8) << n);
             }
@@ -113,7 +132,7 @@ impl Rmt {
         c.acc_cycles += cycles as i64;
         let div = ((c.conf0 >> 8) & 0xff).max(1) as i64;
         let cycles_per_tick = i64::from(self.cpu_per_apb) * div;   // RMT clock = APB 80 MHz / div
-        let mem_words = (((c.conf0 >> 16) & 0xf).max(1) as usize) * RMT_MEM_WORDS;
+        let mem_words = c.mem_words();
         let base = n * RMT_MEM_WORDS;
         let mut guard = 0;
         while (c.acc_cycles > 0 || (c.acc_cycles == 0 && c.end_pending)) && guard < 4096 {
@@ -126,6 +145,7 @@ impl Rmt {
                     // the current lap, so a buzzer cannot accumulate host memory.
                     c.bits.clear();
                     c.rd = 0;
+                    c.marker_read = false;
                     if c.tx_lim & (1 << 19) != 0 {
                         c.loop_count += 1;
                         if c.loop_count >= ((c.tx_lim >> 9) & 0x3ff).max(1) {
@@ -161,6 +181,7 @@ impl Rmt {
             let (d0, l0, d1, l1) = ((sym & 0x7fff) as i64, sym & 0x8000 != 0, ((sym >> 16) & 0x7fff) as i64, sym & 0x8000_0000 != 0);
             if d0 == 0 { // end marker
                 c.end_pending = true;
+                c.marker_read = true;
                 continue;
             }
             if c.bits.len() <= MAX_FRAME_BITS { c.bits.push(ws2812_bit!(d0, l0, d1, l1)); }

@@ -21,7 +21,7 @@ impl emu_core::Core for Cpu {
     fn executed(&self) -> u64 { self.insn_count - self.idle_count }   // Jumperly patch J69
     fn set_irq(&mut self, line: Option<u32>) { self.irq = line; }
     /// A CLIC core in CLINT mode takes nothing the SoC presents (`exec::step_outcome`).
-    fn irq_pending(&self) -> bool { self.irq.is_some() }   // CLINT mode on a CLIC core delivers too (exec.rs)
+    fn irq_pending(&self) -> bool { self.irq.is_some_and(|line| self.clic || !self.local_masked(line)) }   // CLINT mode on a CLIC core delivers too (exec.rs)
     fn irq_bits(irq: &Option<u32>) -> u32 { irq.map_or(0, |l| 1 << (l & 31)) }
     fn advance_cycles(&mut self, cycles: u32) { self.cycle_count += cycles as u64; }
     fn idle_advance(&mut self, cycles: u32) { self.insn_count += cycles as u64; self.idle_count += cycles as u64; self.cycle_count += cycles as u64; }
