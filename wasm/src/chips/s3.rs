@@ -21,6 +21,7 @@ impl JumperlyChip for esp32s3::Machine {
         self.bus.rmt_tap = Some(Vec::new());
         self.bus.pwm_tap = Some(Default::default());
         self.bus.periph.rtc.chip_temp.on = true; // Jumperly patch J30: 25 °C until the host sets another
+        self.bus.cdc_host = Some(Default::default()); // Jumperly patch J66
     }
 
     fn set_pin_watch(&mut self, mask: u64) -> bool {
@@ -59,9 +60,19 @@ impl JumperlyChip for esp32s3::Machine {
                 if n > 0 { self.bus.uart_input(port as usize, &data[..n]); }
                 Some(n as u32)
             }
-            crate::jumperly::USB_PORT => { self.bus.serial_input(data); Some(data.len() as u32) }
+            crate::jumperly::USB_PORT => {
+                if !self.bus.type_to_cdc(data) { self.bus.serial_input(data); }   // Jumperly patch J66
+                Some(data.len() as u32)
+            }
             _ => None,
         }
+    }
+
+    /// Jumperly patch J66: the serial port of the OTG core prints where USB-Serial/JTAG does: one
+    /// socket, and the PHY behind it belongs to one of the two.
+    fn after_slice(&mut self) {
+        let read = self.bus.poll_cdc_host();
+        if let Some(raw) = self.console.raw.as_mut().filter(|_| !read.is_empty()) { raw[0].extend(read); }
     }
 
     fn take_rmt(&mut self) -> Vec<(u64, u8, Vec<bool>)> {

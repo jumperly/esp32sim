@@ -444,6 +444,7 @@ pub unsafe extern "C" fn esp32sim_run(e: *mut Emu, cycles: u32, unix_ms: f64) ->
     let _ = unix_ms;
     let mut stop = e.m.run_slice(cycles);
     if let Some(c) = e.m.chip_mut() {
+        c.after_slice();                             // Jumperly patch J66
         for note in c.take_notes() { log(&note); }   // Jumperly patch J28
         if stop == 0 && c.halted() { stop = 8; }      // Jumperly patch J29
     }

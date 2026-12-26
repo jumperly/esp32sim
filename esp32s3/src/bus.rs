@@ -121,6 +121,9 @@ pub struct SocBus {
     board_edges: bool,
     /// a USB host is on the OTG port (`attach_usb_host`): only then can the core's work fall due
     pub(crate) usb_host: bool,
+    /// Jumperly patch J66: the computer at the board's USB socket, with a terminal on the serial port
+    /// the firmware brings up on the OTG core (`poll_cdc_host`)
+    pub cdc_host: Option<Box<esp_soc::usb_host::cdc::CdcHost>>,
 }
 
 /// One shared external resource, occupied only by priced fills/writebacks.
@@ -227,7 +230,7 @@ impl SocBus {
             spi2_timing: false, spi2_scheduled: None, spi2_pins: None, spi3_dma_fault: None, spi3_pins: None,
             tlb: vec![TlbEntry::EMPTY; TLB_SIZE], page_ver: Vec::new(), ver_base: [0; 7], flash_epoch: BUS_EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32, code_blk: Vec::new(), tick_pending: 0, tick_budget: 0, defer_mmio: false, mmio_deferred: false, vq_violations: 0,
             approximate_cache: None, approximate_cache_pending: 0, approximate_cache_fast_internal: false, approximate_cache_inline: false,
-            approximate_cache_yield_miss: false, usb_host: false,
+            approximate_cache_yield_miss: false, usb_host: false, cdc_host: None,
             cache_resource: CacheResource::default(),
             fetch_cache: xtensa_lx7::state::SharedFetchCache::default(),
         };

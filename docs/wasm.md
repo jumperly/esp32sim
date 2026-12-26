@@ -618,6 +618,30 @@ the `serial12` fixture (Serial1 RX 16 / TX 17, Serial2 RX 4 / TX 5) and `c3-seri
 TX 4): the bytes come out of console ports 1 and 2, the pads are found, and lines fed to the ports
 come back on UART0.
 
+## A serial port on USB OTG (ESP32-S3)
+
+Jumperly patch J66. The S3 has two USB devices and one internal PHY between them and the board's
+socket: USB-Serial/JTAG has it at reset, and a program gives it to the USB OTG core when its serial
+port is there (TinyUSB in MicroPython's images for the boards without a USB-UART bridge, in the
+Arduino core with `USBMode=default`, in ESP-IDF's `esp_tinyusb`). Console port 3 is the socket, so it
+belongs to the device that has the PHY. For the OTG core there is a computer at the other end of the
+cable in Jumperly mode (`esp_soc::usb_host::cdc::CdcHost`), looked at after every slice. It reads the
+descriptors, sets the address and the configuration with the waits of Linux (100 ms of debounce
+after the pull-up, 10 ms after the reset), then opens the first CDC ACM port of the device as a
+terminal does: 115200 8N1, DTR and RTS risen in one request.
+
+- `esp32sim_uart_take(e, 3)` has what the device sent. A device whose port nobody has opened keeps
+  its output, so nothing is lost before that.
+- `esp32sim_uart_in(e, 3, ..)` takes everything. The bytes wait for the port to open and go out by
+  one packet at a time; one the device has no room for is offered again a frame later, and what it
+  sends goes on being read. A reset of the chip, or a program that gives the PHY back, throws away
+  what was typed and not taken.
+- The cable is plugged in once a program gives the PHY to the OTG core: other programs pay nothing
+  for it.
+- Not there: a port closed by the host, another baud and the modem lines moved by hand (esptool's
+  1200-baud touch), and devices of the other classes. A keyboard or a disk is configured and left
+  alone, so `tud_mounted()` is true and nobody reads its reports.
+
 ## Pin changes inside a round
 
 Jumperly patch J58, on the S3, the C3, the C6 and the classic ESP32 (the ESP8266 has its own, J35 and

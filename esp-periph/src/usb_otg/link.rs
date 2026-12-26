@@ -232,6 +232,12 @@ impl UsbLink {
     /// The finished request's result, once.
     pub fn take_completion(&mut self) -> Option<Completion> { self.done.take() }
 
+    /// Jumperly patch J66: what a bulk IN in progress has brought so far, out of its result: host
+    /// software that reads a stream takes it as it comes.
+    pub fn take_received(&mut self) -> Vec<u8> {
+        match &mut self.xfer { Some(x) if matches!(x.req, Request::BulkIn { .. }) => std::mem::take(&mut x.data), _ => Vec::new() }
+    }
+
     /// Abandon the request in progress.
     pub fn cancel(&mut self) {
         if self.xfer.is_some() || self.waiting.is_some() || self.port_op.is_some() {

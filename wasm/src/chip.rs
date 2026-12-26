@@ -41,6 +41,9 @@ pub(crate) trait JumperlyChip {
     /// Bytes from the host into console `port`'s receive side: the number taken, None for a port
     /// the chip does not have (a UART takes what fits in its receive FIFO).
     fn uart_in(&mut self, port: u32, data: &[u8]) -> Option<u32>;
+    /// Jumperly patch J66: what the host around the chip does when a slice has ended (the S3: the
+    /// computer at its USB socket talks to the OTG core).
+    fn after_slice(&mut self) {}
     /// The RMT frames since the last call (cycle, pin, bits); empty outside Jumperly mode.
     fn take_rmt(&mut self) -> Vec<(u64, u8, Vec<bool>)>;
     /// The PWM output changes since the last call; empty outside Jumperly mode.
