@@ -927,6 +927,8 @@ The Jumperly ABI (`wasm/src/chips/esp8266.rs`, `esp8266/src/jumperly.rs`):
   before, so the ROM's divider 694 is 74880 baud for its banner and 115200 for a program that starts
   the PLL and leaves the divider (`esp8266-hal`). UART0 is as the ROM's `Uart_Init` leaves it: the
   divider, 8 data bits, a receive threshold of 1 with its interrupt enabled, GPIO2 on U0TXD.
+  Jumperly patch J60: UART1, which the ROM does not touch, has the registers' reset values, divider
+  694 too, so its baud is never "not configured".
 - **PWM from the software waveform.** The chip has no PWM block: `analogWrite`, `tone` and `Servo`
   toggle pins from the FRC1 NMI. An output whose edges follow the timer (within 20 us of FRC1 running
   out) and repeat for 4 periods within 1 % in length and duty, between 40 Hz and 100 kHz, becomes a

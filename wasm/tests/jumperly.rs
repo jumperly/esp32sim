@@ -2002,7 +2002,8 @@ fn esp8266_pin_ranges_and_console_ports() {
 #[test]
 fn esp8266_rom_banner_baud_is_74880_until_serial_begin() {
     let mut e = Emu::boot_esp8266("serial");
-    assert_eq!(unsafe { esp32sim_uart_baud(e.0, 0) }, 0, "before the ROM ran");
+    // J60: the registers' reset values are the same divider, on both UARTs; the ROM keeps UART1's.
+    assert_eq!(unsafe { [0, 1, 2].map(|port| esp32sim_uart_baud(e.0, port)) }, [74_880, 74_880, 0], "before the ROM ran");
     let (_, _, text) = e.run_esp8266(1_000);
     assert!(text.contains("ets Jan  8 2013") && !text.contains("Ready"), "{text}");
     assert_eq!(unsafe { esp32sim_uart_baud(e.0, 0) }, 74_880, "the ROM's divider");

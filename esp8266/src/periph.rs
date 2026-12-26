@@ -124,7 +124,19 @@ pub const UART_LAYOUT: UartLayout = UartLayout { thrhd_mask: 0x7f, rxfifo_rst: 1
 /// leaves RX_TOUT_EN clear (uart.cpp:457 `USC1 = INTRIGG << UCFFT`) and treats a timeout as an
 /// error without draining the FIFO (uart.cpp:430-433), so here it is masked unless enabled.
 const UART_INT_TOUT: u32 = 1 << 8;
+/// Jumperly patch J60: the UART registers that are not 0 after a reset, (offset, value), from the
+/// ESP8266 Technical Reference, appendix 3: CLKDIV 694, AUTOBAUD with a glitch filter of 0x10,
+/// CONF0 with 8 data bits and 1 stop bit, CONF1 with both FIFO thresholds 0x60, LOWPULSE and
+/// HIGHPULSE at their largest.
+const UART_RESET: [(u32, u32); 6] = [(0x14, 0x2b6), (0x18, 0x1000), (0x20, 0x1c), (0x24, 0x6060), (0x28, 0xf_ffff), (0x2c, 0xf_ffff)];
 const UART_RX_TOUT_EN: u32 = 1 << 31;
+
+/// A UART as a reset leaves it.
+fn uart_at_reset() -> Uart {
+    let mut u = Uart::new(UART_LAYOUT);
+    for (off, v) in UART_RESET { u.write(off, v); }
+    u
+}
 
 /// Register memory without a model: what was last written, 0 before. The interrupt bookkeeping
 /// reads some of it (WDEV's status and enable, DPORT's edge enables) whenever the lines are
@@ -760,7 +772,7 @@ impl Peripherals {
         gpio.update_levels();
         gpio.strap = gpio.boot_mode();
         Peripherals {
-            uart: [Uart::new(UART_LAYOUT), Uart::new(UART_LAYOUT)], frc1: Frc1::new(), frc2: Frc2::new(), wdt: Wdt::default(),
+            uart: [uart_at_reset(), uart_at_reset()], frc1: Frc1::new(), frc2: Frc2::new(), wdt: Wdt::default(),
             rtc: Rtc::default(), gpio, io_mux, spi0: RegMem::default(), spi1: Hspi::default(),
             dport: Dport { regs: RegMem::default(), otp: otp_words(mac) },
             wdev: Wdev { regs: RegMem::default(), rng: seed, timer1: None, origin: 0 }, rf: RegMem::default(), other: RegMem::default(), misc: Misc::new(),

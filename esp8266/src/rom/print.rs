@@ -200,7 +200,6 @@ fn set_divisor(bus: &mut SocBus, n: usize, div: u32) {
     let conf0 = u.read(UART_CONF0);
     u.write(UART_CONF0, conf0 | FIFO_RST);
     u.write(UART_CONF0, conf0 & !FIFO_RST);
-    bus.jumperly.uart_div[n & 1] = div & crate::jumperly::UART_CLKDIV_MASK;
 }
 
 /// `rom_uart_div_modify(uart_no, div)` (esp8266_undocumented.h:41).

@@ -221,7 +221,7 @@ fn the_rom_leaves_uart0_with_its_receive_interrupt_enabled() {
 fn the_roms_uart_calls_set_the_divisor_and_reset_the_fifos() {
     const UART1: u32 = periph::UART1_BASE;
     let mut m = standing_still();
-    assert_eq!((m.bus.periph.read32(UART1 + 0x14), m.bus.uart_baud(1)), (0, None), "not set up");
+    m.bus.write32(UART1 + 0x14, 8333).unwrap();
     rom_call(&mut m, "Uart_Init", &[1]);
     let p = &mut m.bus.periph;
     assert_eq!((p.read32(UART1 + 0x14), p.read32(UART1 + 0x20), p.read32(UART1 + 0x24), p.read32(UART1 + 0x0c)), (694, 3 << 2, 1, 1));
@@ -233,14 +233,40 @@ fn the_roms_uart_calls_set_the_divisor_and_reset_the_fifos() {
     assert_eq!(p.read32(periph::PERIPH_BASE + 0x1c) & 0xff, 0, "the FIFO is empty");
 }
 
+/// What starts the PLL: registers 1 and 2 of (block 103, host 4) for a 26 MHz crystal.
+const PLL: [(u32, u32); 2] = [(1, 0x88), (2, 0x91)];
+
+/// The UARTs' registers after a reset (ESP8266 Technical Reference, appendix 3): CLKDIV 694, which
+/// is 115200 baud from 80 MHz, 8 data bits and 1 stop bit, both FIFO thresholds 0x60. The ROM sets
+/// up UART0 alone, so a program that only connects UART1's pad sends with these, as
+/// `esp8266-hal`'s `UART1Serial` does.
+#[test]
+fn the_uarts_start_with_their_reset_values() {
+    const UART1: u32 = periph::UART1_BASE;
+    const RESET: [(u32, u32); 6] = [(0x14, 0x2b6), (0x18, 0x1000), (0x20, 0x1c), (0x24, 0x6060), (0x28, 0xf_ffff), (0x2c, 0xf_ffff)];
+    let regs = |m: &mut Machine, base: u32| RESET.map(|(off, _)| (off, m.bus.periph.read32(base + off)));
+    let mut m = esp8266::machine([0x5c, 0xcf, 0x7f, 0, 0x11, 0x22], 4 << 20);
+    for base in [periph::PERIPH_BASE, UART1] { assert_eq!(regs(&mut m, base), RESET, "{base:#x}"); }
+    let mut m = standing_still();
+    assert_eq!(regs(&mut m, UART1), RESET, "the ROM leaves UART1 alone");
+    assert_eq!(m.bus.uart_baud(1), Some(74_880));
+    for (reg, v) in PLL { rom_call(&mut m, "rom_i2c_writeReg", &[103, 4, reg, v]); }
+    assert_eq!(m.bus.uart_baud(1), Some(80_000_000 / 694));
+    // a chip reset takes the program's settings back
+    for (off, v) in [(0x14, 8333), (0x20, 0x0c), (0x24, 1)] { m.bus.write32(UART1 + off, v).unwrap(); }
+    assert_eq!(m.bus.uart_baud(1), Some(9600));
+    m.bus.request_reset(rom::boot::RST_EXT);
+    m.reboot();
+    assert_eq!(regs(&mut m, UART1), RESET);
+    assert_eq!(m.bus.uart_baud(1), Some(74_880));
+}
+
 /// A UART's line rate is its divisor's from the clock the chip runs on: twice the 26 MHz crystal
 /// after a reset, which makes the ROM's 694 the known 74880 baud, and 80 MHz once the program has
 /// started the PLL: through the ROM (libphy) or through the internal I2C bus's own register, as
 /// `esp8266-hal`'s reset handler does, which leaves the divisor alone.
 #[test]
 fn the_line_rate_follows_the_pll() {
-    // (block 103, host 4): registers 1 and 2 for a 26 MHz crystal
-    const PLL: [(u32, u32); 2] = [(1, 0x88), (2, 0x91)];
     let mut m = standing_still();
     assert_eq!(m.bus.uart_baud(0), Some(74_880));
     for (reg, v) in PLL { m.bus.write32(0x6000_0d10, 1 << 24 | v << 16 | reg << 8 | 103).unwrap(); }
@@ -250,7 +276,7 @@ fn the_line_rate_follows_the_pll() {
     // a chip reset starts from the crystal again
     m.bus.request_reset(rom::boot::RST_EXT);
     m.reboot();
-    assert_eq!(m.bus.uart_baud(0), None, "before the ROM has run");
+    assert_eq!(m.bus.uart_baud(0), Some(74_880));
     m.run(100);
     assert_eq!(m.bus.uart_baud(0), Some(74_880));
     for (reg, v) in PLL { rom_call(&mut m, "rom_i2c_writeReg", &[103, 4, reg, v]); }
