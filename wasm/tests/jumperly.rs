@@ -593,6 +593,40 @@ fn c3_serial1_on_matrix_pins() {
     assert!(text.contains("rx1=hi"), "{text}");
 }
 
+/// Jumperly patches J66 and J67: `Serial` of a build with USBMode=default is the CDC port of TinyUSB
+/// on the OTG core, whose data FIFOs the driver reads and writes itself. Console port 3 is the
+/// computer at the socket: it opens the port, types and reads, and opens it again after a restart by
+/// the program and one by the RESET button.
+#[test]
+fn s3_serial_on_the_otg_core() {
+    fn typed(e: &mut Emu, line: &str) { assert_eq!(unsafe { esp32sim_uart_in(e.0, 3, line.as_ptr(), line.len()) }, line.len() as u32) }
+    fn until(e: &mut Emu, text: &str) -> String {
+        let mut out = String::new();
+        for _ in 0..600 {                                                 // 3 s of device time
+            e.run_for(5_000 * MHZ);
+            out += &e.uart(3);
+            if out.contains(text) { return out; }
+        }
+        panic!("no {text:?} on port 3: {out:?}");
+    }
+    let mut e = Emu::boot("s3-otg-cdc");
+    until(&mut e, "Ready 115200\n");                                      // DTR, and the baud of the line coding
+    let long = "x".repeat(200);
+    typed(&mut e, &format!("{long}\n"));                                  // four packets
+    until(&mut e, &format!("200 {long}\n"));
+    typed(&mut e, "long\n");                                              // 4100 bytes back, more than the FIFOs hold
+    let out = until(&mut e, "099 0123456789abcdefghijklmnopqrstuvwxyz\n");
+    assert_eq!(out, (0..100).map(|i| format!("{i:03} 0123456789abcdefghijklmnopqrstuvwxyz\n")).collect::<String>());
+    typed(&mut e, "restart\n");
+    until(&mut e, "Ready 115200\n");
+    typed(&mut e, "again\n");
+    until(&mut e, "5 again\n");
+    assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);                        // the RESET button of the board
+    until(&mut e, "Ready 115200\n");
+    typed(&mut e, "once more\n");
+    until(&mut e, "9 once more\n");
+}
+
 // ------------------------------------------------------------------ Jumperly patch J11: Wi-Fi
 
 /// Attach the virtual AP from fields (`esp32sim_wifi_ap`); returns its result code.

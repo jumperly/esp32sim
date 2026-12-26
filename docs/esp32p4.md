@@ -441,7 +441,8 @@ blocks the host wrote back from the image. A second golden, `usbmsc-p4-faults`
 ### The core
 
 The DWC2 core (Synopsys DesignWare Hi-Speed USB 2.0 OTG) is modelled once, in
-`esp-periph/src/usb_otg.rs`, as a device with buffer DMA; what differs between instances is
+`esp-periph/src/usb_otg.rs`, as a device with buffer DMA or in slave mode (Jumperly patch J67,
+below); what differs between instances is
 `Dwc2Config` (the S3's full-speed core would be a second configuration, not wired). Sources: IDF
 v5.5.3 `soc/esp32p4/include/soc/usb_dwc_struct.h` (the v4.30a HS instance),
 `soc/esp32p4/register/hw_ver1/soc/usb_dwc_cfg.h`, `hal/esp32p4/include/hal/usb_dwc_ll.h`; the bit
@@ -463,19 +464,19 @@ the P4, components/usb/hcd_dwc.c:50).
 | GAHBCFG, GUSBCFG 0x008, 0x00C | read back; GINT gates the interrupt; GUSBCFG.FHMOD keeps D+ released |
 | GRSTCTL 0x010 | AHBIDL reads 1; CSRST is a core soft reset: from 4.20a CSRST stays set until software clears it and CSRSTDONE is write 1 to clear (`usb_dwc_ll_grstctl_core_soft_reset`), before it CSRST clears itself; RXFFLSH, TXFFLSH, FCRST and HSRST clear at once, TXFNUM reads back |
 | GINTSTS, GINTMSK 0x014, 0x018 | the latched bits are write 1 to clear; OTGINT follows GOTGINT, GINAKEFF and BOUTNAKEFF the global NAKs, IEPINT and OEPINT DAINT & DAINTMSK, SOF the (micro)frames since the last clear; CURMOD 0 |
-| GRXSTSR, GRXSTSP 0x01C, 0x020 | 0: slave mode is not modelled |
+| GRXSTSR, GRXSTSP 0x01C, 0x020 | slave mode: the entry at the head of the receive FIFO, and its pop; 0 when it is empty and with DMA |
 | GRXFSIZ, GNPTXFSIZ, DIEPTXF1-7, GDFIFOCFG | read back, from the configuration's FIFO depths (DIEPTXF8-15 read 0); an IN endpoint enabled with a TX FIFO smaller than its packets NAKs and counts a FIFO size error |
-| GNPTXSTS 0x02C | four free queue entries, the FIFO empty |
+| GNPTXSTS 0x02C | four free queue entries, the room in the FIFO |
 | GSNPSID, GHWCFG1-4 0x040-0x050 | 0x4F54430A and 0, 0x215FFFD0, 0x03805EB5, 0xDFF1A030 (below) |
 | DCFG 0x800 | read back; DSPD 0 makes the next reset end at high speed |
 | DCTL 0x804 | SDIS releases D+ (the host sees a disconnect); SGINAK/CGINAK and SGONAK/CGONAK set and clear GINSTS/GONSTS at once; RWUSIG signals remote wakeup |
 | DSTS 0x808 | SUSPSTS, ENUMSPD (0 high, 1 full speed), SOFFN counting microframes at high speed |
 | DIEPMSK, DOEPMSK, DAINT, DAINTMSK, DIEPEMPMSK | a DAINT bit is set while the endpoint's interrupt register has a bit its mask lets through; DAINTMSK does not gate it |
 | DIEPCTLn, DOEPCTLn | IN endpoints 0-7 and OUT endpoints 0-15 (OTG20_NUM_IN_EPS 8, OTG20_NUM_EPS 15); the IN registers past 7 read 0. MPS, USBAEP, DPID, NAKSTS, EPTYP, STALL, TXFNUM; EPENA is set by software and cleared by the core at the end of a transfer and at SETUP done; EPDIS disables an enabled endpoint once it NAKs, an IN endpoint with NAK set (SNAK, INEPNE), an OUT endpoint under the global OUT NAK (SGONAK, BOUTNAKEFF), the order dcd_dwc2's `edpt_disable` follows: until then EPDIS reads 1 and the endpoint stays enabled, then EPENA and EPDIS clear with EPDISD; SNAK (and INEPNE), CNAK, SD0PID, SD1PID; control endpoint 0 takes DIEPCTL0's packet size both ways, a SETUP clears its STALL and sets NAK on both, control OUT 0 cannot be disabled |
-| DIEPINTn, DOEPINTn | write 1 to clear; TXFE reads 1 |
+| DIEPINTn, DOEPINTn | write 1 to clear; TXFE reads 1 with DMA, in slave mode it follows the FIFO (empty, or half empty with GAHBCFG.NPTxFEmpLvl clear) |
 | DIEPTSIZn, DOEPTSIZn | XferSize and PktCnt count down by packet (17 and 8 bits, OTG20_TRANS_COUNT_WIDTH and OTG20_PACKET_COUNT_WIDTH; 7 and 2 or 1 on endpoint 0), STUPCNT on control OUT 0 |
 | DIEPDMAn, DOEPDMAn | the DMA address, advancing with the data |
-| DTXFSTSn | the TX FIFO's depth: it is empty between transactions |
+| DTXFSTSn | the room in the TX FIFO: its whole depth with DMA, as it is empty between transactions |
 | PCGCCTL 0xE00 | read back |
 | the rest | register RAM, as are the UTMI PHY (0x5009C000), USB_WRAP and the clock gates the driver sets (HP_SYS_CLKRST SOC_CLK_CTRL1.REG_USB_OTG20_SYS_CLK_EN, LP_CLKRST HP_USB_CLKRST_CTRL1's PHY reference clock, HP_SYSTEM USBOTG20_CTRL); the clock gate is not checked |
 
@@ -496,6 +497,23 @@ registers:
   packet or the last of PktCnt ends the transfer (XFRC, EPENA cleared, NAK set). More than XferSize
   is cut at XferSize with BBLEERR.
 - A DMA access the memory map refuses is AHBERR and a NAK.
+
+**Slave mode** (Jumperly patch J67; GAHBCFG.DMAEN clear, TinyUSB's default on the S2 and S3) answers
+the same transactions with the payload in the data FIFOs, which the driver reads and writes through
+the windows from 0x1000, 4 KiB for each endpoint (ESP32-S3 TRM v1.8, 32.3):
+
+- one receive FIFO of GRXFSIZ words for all OUT endpoints. A packet goes in behind a status entry;
+  entries of their own tell the end of a setup phase, the end of an OUT transfer and that the global
+  OUT NAK holds. RXFLVL is set while an entry waits. The driver pops one from GRXSTSP and reads the
+  payload it announces from any window, which counts XferSize down; the pop of an end sets SETUP or
+  XFRC of the endpoint and clears EPENA. A SETUP is taken whether endpoint 0 is enabled or not, and
+  10 words are kept for three of them; an OUT packet with no room is NAKed;
+- a transmit FIFO for each IN endpoint. The words a driver pushes make packets of MPS bytes, or fewer
+  at the end of XferSize, and count it down; an IN token takes a packet that is whole, and is NAKed
+  with INTKNTXFEMP before that. DIEPEMPMSK lets TXFE through to DAINT;
+- RXFFLSH and TXFFLSH (one FIFO, or all with TXFNUM 0x10) empty them. A word pushed past the FIFO or
+  past XferSize, a read of the empty receive FIFO and a pop before a packet was read to its end are
+  counted with the FIFO errors of the end-of-run report and told by `--debug usb_otg`.
 
 Bus events come from the link: VBUS on sets SRQINT, VBUS off SEDET (TinyUSB reports the unplug);
 a bus reset sets USBRST and clears USBActEP but on endpoint 0, its end ENUMDNE at the speed the

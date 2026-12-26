@@ -642,6 +642,10 @@ terminal does: 115200 8N1, DTR and RTS risen in one request.
   1200-baud touch), and devices of the other classes. A keyboard or a disk is configured and left
   alone, so `tud_mounted()` is true and nobody reads its reports.
 
+`wasm/tests/jumperly.rs` (`s3_serial_on_the_otg_core`) runs the `s3-otg-cdc` fixture: an Arduino
+sketch with `USBMode=default` and `CDCOnBoot=cdc`, whose TinyUSB drives the core through its FIFOs
+(Jumperly patch J67).
+
 ## Pin changes inside a round
 
 Jumperly patch J58, on the S3, the C3, the C6 and the classic ESP32 (the ESP8266 has its own, J35 and

@@ -216,6 +216,8 @@ static BUS_EPOCHS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 
 /// UART0/1/2 FIFO registers (IDF v5.5.4 components/soc/esp32s3/register/soc/reg_base.h).
 const UART_FIFOS: [u32; 3] = [0x6000_0000, 0x6001_0000, 0x6002_e000];
+/// USB_GRXSTSP_REG (IDF v5.5.4 components/soc/esp32s3/include/soc/usb_dwc_struct.h)
+const USB_OTG_GRXSTSP: u32 = 0x6008_0020;
 
 impl SocBus {
     pub(crate) fn cancel_spi2_timing(&mut self) { self.spi2_scheduled = None; self.spi2_pins = None; self.spi3_pins = None; }
@@ -563,6 +565,7 @@ impl SocBus {
         }
         let a = addr & !3;
         if a >> 12 == 0x60028 { return self.sdmmc_read(addr); }
+        if a == USB_OTG_GRXSTSP { return self.usb_otg_pop(addr); }
         let Some(port) = UART_FIFOS.iter().position(|&f| f == a) else { return self.periph.read32(addr) };
         // RXFIFO_FULL follows the FIFO level (`Uart::read`): the mask ROM's shared UART handler reads one FIFO and never
         // clears the interrupt, so a falling level must reach the CPU.
@@ -1123,6 +1126,17 @@ impl SocBus {
         if !self.periph.rmt.done.is_empty() { self.deliver_rmt_frames(); }
         if self.usb_host && self.periph.usb_otg.pending() { self.run_dma_hosts(); }
         0
+    }
+
+    /// Jumperly patch J67: a read of GRXSTSP takes an entry out of the receive FIFO of the USB-OTG
+    /// core, which raises the interrupt of the endpoint it is for and lowers RXFLVL behind the last.
+    #[cold]
+    #[inline(never)]
+    fn usb_otg_pop(&mut self, addr: u32) -> u32 {
+        let w = self.periph.read32(addr);
+        esp_periph::Dispatch::refresh_optional(&mut self.periph, crate::periph::USB_OTG_BLOCK);
+        self.irq_dirty = true;
+        w
     }
 
     /// A STATUS read can raise the SDMMC host's busy-clear interrupt (`Sdmmc::take_read_irq`).

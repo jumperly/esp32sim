@@ -364,6 +364,14 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), 
     0x3c "RSA" (rsa) => [SRC_RSA];
     0x06 "FE" (fe) @ 0x174..=0x177 => [];
     0x80 "USB_OTG" optional (usb_otg) => [SRC_USB_OTG];
+    // Jumperly patch J67: the push/pop windows of the data FIFOs, 4 KiB for each endpoint of the core
+    0x81 "USB_OTG" alias (usb_otg) delta 0x1000 => [];
+    0x82 "USB_OTG" alias (usb_otg) delta 0x2000 => [];
+    0x83 "USB_OTG" alias (usb_otg) delta 0x3000 => [];
+    0x84 "USB_OTG" alias (usb_otg) delta 0x4000 => [];
+    0x85 "USB_OTG" alias (usb_otg) delta 0x5000 => [];
+    0x86 "USB_OTG" alias (usb_otg) delta 0x6000 => [];
+    0x87 "USB_OTG" alias (usb_otg) delta 0x7000 => [];
     0x28 "SDMMC" optional (sdmmc) => [SRC_SDIO_HOST];
 }
 
@@ -532,6 +540,7 @@ impl Peripherals {
             self.sync_twai_gpio();
         }
         if matches!(addr, 0x6000_8120 | 0x6003_9000 | 0x600c_0020 | 0x600c_0024) { self.usb_sd_control(addr, v); }
+        if matches!(block, 0x81..=0x87) { Dispatch::refresh_optional(self, USB_OTG_BLOCK); }   // Jumperly patch J67: TXFE falls
         if fx.contains(WriteEffect::SPI_EXEC) { self.spi_exec = true; }
         if fx.contains(WriteEffect::INTMAP) { self.intmatrix_dirty = true; }
         // ESP-IDF v5.5.4 soc/system_reg.h: PERIP_CLK_EN1/RST_EN1 LCD_CAM bit 8.

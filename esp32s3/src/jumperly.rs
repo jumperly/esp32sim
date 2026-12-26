@@ -160,6 +160,54 @@ mod tests {
         assert!(!b.type_to_cdc(b"c"), "back at USB-Serial/JTAG");
     }
 
+    /// Jumperly patch J67: the FIFO windows of the OTG core from 0x60081000, and its interrupt
+    /// after the reads and the writes that change it without a register of the core being written.
+    #[test]
+    fn the_otg_core_is_driven_through_its_fifo_windows() {
+        use crate::periph::{SRC_USB_OTG, USB_OTG_BLOCK};
+        use emu_core::Bus as _;
+        use esp_periph::usb_otg::{DmaMemory, InReply, UsbFunction};
+        use esp_periph::Dispatch as _;
+        struct NoDma;
+        impl DmaMemory for NoDma {
+            fn read(&mut self, _: u32, _: &mut [u8]) -> Result<(), emu_core::Fault> { panic!("DMA") }
+            fn write(&mut self, _: u32, _: &[u8]) -> Result<(), emu_core::Fault> { panic!("DMA") }
+        }
+        const OTG: u32 = 0x6008_0000;
+        let mut b = crate::bus::SocBus::new(1 << 16, 0, [0; 6]);
+        let asserted = |b: &crate::bus::SocBus| b.periph.source_status()[SRC_USB_OTG / 32] >> (SRC_USB_OTG % 32) & 1 == 1;
+        b.write32(OTG + 0x08, 1 << 7 | 1).unwrap();                      // GAHBCFG: the interrupt, TXFE for an empty FIFO, no DMA
+        b.write32(OTG + 0x18, 1 << 4 | 1 << 18 | 1 << 19).unwrap();      // GINTMSK: RXFLVL, IEPINT, OEPINT
+        b.write32(OTG + 0x81c, 1 << 16 | 3).unwrap();                    // DAINTMSK: OUT 0, IN 0 and 1
+        b.write32(OTG + 0x814, 1 << 3).unwrap();                         // DOEPMSK: SETUP
+        b.periph.usb_otg.setup(&mut NoDma, [0x80, 6, 0, 1, 0, 0, 18, 0]);
+        assert_eq!(b.periph.usb_otg.token_in(&mut NoDma, 0, 64), InReply::Nak);
+        b.periph.refresh_optional(USB_OTG_BLOCK);                        // as after the cable's work
+        assert!(asserted(&b), "RXFLVL");
+        assert_eq!(b.read32(OTG + 0x20).unwrap(), 6 << 17 | 8 << 4, "GRXSTSP: the SETUP");
+        assert_eq!((b.read32(OTG + 0x1000).unwrap(), b.read32(OTG + 0x1ffc).unwrap()), (0x0100_0680, 0x0012_0000), "any address of a window");
+        assert_eq!(b.read32(OTG + 0x20).unwrap(), 4 << 17, "the end of the setup phase");
+        assert!(asserted(&b), "its pop raised DOEPINT0.SETUP");
+        b.write32(OTG + 0xb08, 1 << 3).unwrap();
+        assert!(!asserted(&b), "the FIFO is empty and the interrupt cleared");
+        for (ep, window) in [(0, 0x1000), (1, 0x2000)] {
+            b.write32(OTG + 0x910 + 0x20 * ep, 1 << 19 | 4).unwrap();    // DIEPTSIZn: one packet of 4 bytes
+            if ep == 1 { b.write32(OTG + 0x920, 1 << 22 | 2 << 18 | 1 << 15 | 64).unwrap(); }
+            let ctl = b.read32(OTG + 0x900 + 0x20 * ep).unwrap();
+            b.write32(OTG + 0x900 + 0x20 * ep, ctl | 1 << 31 | 1 << 26).unwrap();
+            b.write32(OTG + 0x834, 1 << ep).unwrap();                    // DIEPEMPMSK
+            assert!(asserted(&b), "TXFE of IN{ep}");
+            b.write32(OTG + window, 0x0403_0201 + ep).unwrap();
+            assert!(!asserted(&b), "the FIFO of IN{ep} holds the packet");
+            let InReply::Data(data, _) = b.periph.usb_otg.token_in(&mut NoDma, ep as u8, 64) else { panic!("IN{ep} NAKs") };
+            assert_eq!(data, [1 + ep as u8, 2, 3, 4]);
+        }
+        // the last endpoint of the core has the last window
+        b.periph.usb_otg.setup(&mut NoDma, [1, 2, 3, 4, 5, 6, 7, 8]);
+        b.read32(OTG + 0x20).unwrap();
+        assert_eq!(b.read32(OTG + 0x7000).unwrap(), 0x0403_0201);
+    }
+
     fn periph() -> Peripherals { Peripherals::new([0; 6]) }
 
     #[test]
