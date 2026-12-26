@@ -92,6 +92,13 @@ impl ClassicAdc {
         }
     }
 
+    /// Jumperly patch J69: SENS and RTC_IO after a chip reset (EN, power). What the board feeds into the chip
+    /// stays, and the DAC levels the host heard of, so that it hears of the end of each (`take_dac_changes`).
+    pub fn chip_reset(&mut self) {
+        let fresh = Self::new();
+        (self.sens, self.rtc_io, self.touch_timer) = (fresh.sens, fresh.rtc_io, fresh.touch_timer);
+    }
+
     pub fn set_touch_input(&mut self, pin: u8, touched: bool) -> bool {
         let Some(channel) = TOUCH_PINS.iter().position(|&p| p == pin) else {
             return false;

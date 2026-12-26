@@ -771,6 +771,46 @@ TSENS_OUT is a fixed 0x80, 35 °C; the C3's and the classic's read 0, the C6's i
 then 60.00, -10.00, -40.00, 125.00 (after 91.00 and 119.00) and 37.00 for 36.60, which a host
 reset keeps; on the classic 25.00, 60.00, -10.56, -17.78, 123.89 and 36.67.
 
+## Supply current, sleep and held pads
+
+Jumperly patch J69, on the S3, the C3, the C6 and the classic ESP32. A host that models what the board
+is supplied from needs what the current of the chip depends on most: the radio and deep sleep.
+
+| Export | Contract |
+| --- | --- |
+| `esp32sim_power(e, which)` | Cycles since the machine was made, on the clock of `esp32sim_cycles`: `which` 0 the time the radio had its power, 1 the time in deep sleep. A chip reset keeps both. 0 for the ESP8266, another `which` and a chip without the Jumperly ABI. Take the difference between two calls. |
+
+- The radio's time goes by the power switches of its analog part, RTC_CNTL_RFRX_PBUS_PU and
+  RTC_CNTL_TXRF_I2C_PU of RTC_CNTL_ANA_CONF_REG (0x6000_8034, the classic's 0x3ff4_8030), on the C6
+  PMU_XPD_RFRX_PBUS and PMU_XPD_TXRF_I2C of PMU_RF_PWC_REG (0x600b_0154). ESP-IDF's PHY library sets them
+  in `phy_wakeup_init` and clears them in `phy_close_rf`: for a scan, a join and the beacons a station
+  listens to. A connected station with nothing to say (modem sleep, the Arduino core's default) has them
+  on 5 to 5.5 % of the time. The clocks of the PHY tell less: the start of every sketch leaves them on on
+  the S3 and the C3. Transmitting is not told from receiving.
+- The virtual Bluetooth controller stands in above the PHY, so a sketch that advertises or scans with it
+  gets no radio time.
+- A pad with its hold latch set (`gpio_hold_en`; on the S3 and the C3 RTC_CNTL_PAD_HOLD_REG and
+  RTC_CNTL_DIG_PAD_HOLD_REG, on the C6 LP_AON_GPIO_HOLD0_REG, on the classic RTC_IO) shows
+  the state it had when it was set, to `esp32sim_pin_state` and in the events of `esp32sim_pin_watch`, until
+  `gpio_hold_dis`: through writes to its registers, a software reset and deep sleep. A digital pad of
+  the S3, the C3 and the classic holds in deep sleep with `gpio_deep_sleep_hold_en` only.
+- Every other pad lets go of its net when the chip falls asleep, and the PWM outputs end. The classic's RTC
+  pads keep the pulls in RTC_IO while the RTC peripherals have power, for an EXT0 wake by a button.
+- Deep sleep wakes by its RTC timer (on the classic by EXT0 too). A sleep with another wake source
+  enabled logs `[emu] deep sleep: only the RTC timer wakes the chip, other wake sources never fire`,
+  and a light sleep, which no chip has here, `[emu] light sleep: not modelled, the sketch stops in
+  esp_light_sleep_start()`: each once per emulator.
+- `esp32sim_reset` is the board's EN, a power-on reset: the RTC domain starts again too, with the cause
+  POWERON (`rst:0x1`), its timer from 0 and no pad held. RTC memory keeps its bytes; ESP-IDF
+  initialises RTC_DATA_ATTR variables on such a reset. A guest's `esp_restart` keeps the domain.
+
+`tests/power_use.rs`, which the four chips' own `tests/power_use.rs` include, checks the counters, the
+holds and the notes on the registers; `wasm/tests/jumperly.rs`
+(`a_sleeping_chip_counts_its_sleep_and_lets_go_of_its_pads`,
+`the_radio_of_an_idle_station_is_on_for_the_beacons_only`,
+`the_virtual_bluetooth_takes_no_radio_time`, `c6_sleep_note`) with Arduino sketches: `s3-sleeper`,
+`c3-sleeper`, `c6-sleeper` and `esp32-sleeper` sleep for 2 s with one pad held.
+
 ## ADC pads
 
 Jumperly patch J50. `esp32sim_adc_set` sets a pad's voltage (S3 GPIO1..20, C3 GPIO0..5, C6
@@ -835,8 +875,8 @@ before the first `esp32sim_run`), each `esp32sim_gpio_set_input` latches the str
 that hands the chip its circuit before the first slice boots IO0-low into download mode. The
 host's reset is the board's EN: the host lets go of the chip's pads first (their nets float unless
 the circuit drives them) and hands the chip the circuit's levels, so the strap never sees the
-chip's own last outputs (an LED on GPIO2 that was lit). As a power-on reset it also clears the
-RTC domain's DAC power (below); a guest's software reset (`esp_restart`) keeps the RTC domain.
+chip's own last outputs (an LED on GPIO2 that was lit). As a power-on reset it starts the RTC domain
+again, the DACs' power (below) with it; a guest's software reset (`esp_restart`) keeps the domain.
 
 | Export | Contract |
 | --- | --- |
@@ -849,10 +889,8 @@ revision (v1.x prints `ets Jun  8 2016 00:22:57`) runs the same sketches, but it
 `esp_chip_info` revision differ from the emulator's. Download mode stops at `waiting for download`:
 the ROM's serial loader protocol (esptool's SYNC and the commands after it) is not exercised.
 Octal flash is refused (`esp32sim_flash_octal` → 1); MCPWM has no PWM tap on the classic.
-Deep sleep is not modelled: `esp_deep_sleep_start()` stops the chip (the ROM waits for the RTC
-memory checksum forever, so the guest never wakes), and the host log gets one line per boot,
-`[emu] deep sleep is not modelled: the chip stops here`, at the first write of RTC_MEM_CONF
-RTC_MEM_CRC_START (the sleep path's first step) or RTC_CNTL_STATE0 SLEEP_EN.
+Deep sleep wakes by the RTC timer and by EXT0; what the pads show meanwhile and what the host log says
+of the rest is in [Supply current, sleep and held pads](#supply-current-sleep-and-held-pads).
 
 `wasm/tests/jumperly.rs` (`esp32_*`) runs the `esp32-*` fixtures (`esp32:esp32:nodemcu-32s`, see
 `emulator/fixtures/README.md` of the Jumperly monorepo): blink on GPIO2, Serial2 on RX 16 / TX 17
@@ -860,7 +898,7 @@ at 9600, `analogRead` on GPIO34 and GPIO4, LEDC and `tone()`, ESP32Servo at 50 H
 frame on GPIO4, the I2C scan and the VSPI transfer through the host bridges, the INMP441 sketch
 on a −26 dBFS host sine, the Wi-Fi scan and join, the BLE server through the virtual peer, the
 DAC, touch, the host reset and download mode with IO0 held, floating strapping pins at a host
-reset, IO0 low before the first run, the DAC off after a host reset and the deep-sleep line.
+reset, IO0 low before the first run, the DAC off after a host reset and the wake from deep sleep.
 
 ### Virtual BLE controller and its peer
 
@@ -1085,14 +1123,12 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   driver's measuring range from the analog register I2C_SARADC_TSENS_DAC (block 0x69, register 6,
   through upstream's `AnaMst`). The C6 driver has the C3's factors and five ranges. Until then the
   register stays upstream's RAM, so plain runs still read their garbage temperatures.
-- Four host log notes, only in Jumperly mode and each once per emulator (the bus keeps them across
-  chip resets). Two only watch writes, and what the guest reads and does stays upstream's:
-  `[emu] sleep: ESP32-C6 sleep is not modelled: the sketch stops in esp_light_sleep_start() /
-  esp_deep_sleep_start()` on the first write of PMU_SLEEP_REQ (PMU_SLP_WAKEUP_CNTL0_REG bit 31,
-  0x600B_0120; upstream's PMU is RAM, so `pmu_sleep_start` waits forever), and `[emu] twai: the
-  ESP32-C6 TWAI controller is not modelled: no frame is sent or received` on the first write to
-  TWAI0 (0x6000_B000) or TWAI1 (0x6000_D000). The LP UART's (J39) and the Bluetooth controller's
-  (J40) come with their Jumperly devices, below.
+- Three host log notes, only in Jumperly mode and each once per emulator (the bus keeps them across
+  chip resets). `[emu] twai: the ESP32-C6 TWAI controller is not modelled: no frame is sent or
+  received` only watches writes, the first one to TWAI0 (0x6000_B000) or TWAI1 (0x6000_D000), and what
+  the guest reads and does stays upstream's. The LP UART's (J39) and the Bluetooth controller's (J40)
+  come with their Jumperly devices, below. The notes about sleep are every chip's (J69,
+  [Supply current, sleep and held pads](#supply-current-sleep-and-held-pads)).
 - The RF PLL's calibrations end at once (J38): in Jumperly mode the analog master answers the RF
   PLL block's (0x62) done bits set, register 7 bit 1 and register 14 bit 7 (`AnaMst::rf_pll_done`,
   kept across a chip reset). Upstream's model reads those never-written registers as 0, so each
@@ -1121,7 +1157,7 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   are pads on the bottom of the board, which the product's part does not carry).
   The first write of REG_UPDATE with bit 0 (0x600B_1498) gives the host log note `[emu] lp-uart:
   the ESP32-C6 LP UART (Serial2) is not modelled: nothing is sent or received`, once per emulator
-  as the sleep and TWAI notes. Not the block's first write: every power-on boot clears
+  as the TWAI note. Not the block's first write: every power-on boot clears
   LP_UART_CLK_CONF's clock enables (+0x88, `esp_perip_clk_init`), which would warn every sketch.
   Outside Jumperly mode
   the block stays register RAM and `begin()` waits forever, as before. `Wire1`, the LP I2C next to

@@ -4,10 +4,17 @@
 use crate::bus::SocBus;
 
 impl SocBus {
+    /// Jumperly patch J69: the RTC domain after a chip reset (`RtcCntl::chip_reset`).
+    pub fn chip_reset(&mut self) {
+        self.periph.rtc.0.chip_reset();
+        self.periph.adc.chip_reset();
+    }
+
     #[inline(never)]
     pub(crate) fn enter_deep_sleep(&mut self) {
         let rtc = &self.periph.rtc.0.ram;
         if rtc.read(0x84) & (1 << 31) == 0 {
+            self.sleep_notes.tell(esp_soc::power::SleepNotes::LIGHT);   // Jumperly patch J69
             return; // DIG_PWC.DG_WRAP_PD_EN: light sleep is not modeled.
         }
         // PWC: SLOWMEM PD_EN/FORCE_PU/FORCE_PD = 17/16/15;
@@ -33,6 +40,7 @@ impl SocBus {
             i2s.clock_enabled = false;
         }
         self.deep_sleep = true;
+        self.fall_asleep();   // Jumperly patch J69
         self.ext0_wake();
         self.timer_wake();
     }
@@ -63,21 +71,28 @@ impl SocBus {
         if rtc.ram.read(0x34) & (1 << 11) == 0 {
             return;
         }
-        let pwc = rtc.ram.read(0x80);
-        // RTC peripheral domain must be powered (PWC PD_EN/FORCE_PU/FORCE_PD).
-        if pwc & (1 << 18) != 0 || pwc & (1 << 20) != 0 && pwc & (1 << 19) == 0 {
+        let high = rtc.ram.read(0x60) & (1 << 30) != 0; // EXT_WAKEUP0_LV
+        if !self.periph.rtc_peripherals_on() {
             return;
         }
         let Some(pin) = self.periph.adc.ext0_pad() else {
             return;
         };
-        let high = rtc.ram.read(0x60) & (1 << 30) != 0; // EXT_WAKEUP0_LV
         if (self.periph.gpio.gpio.input & (1 << pin) != 0) != high {
             return;
         }
         // rtc_sleep.c:249-270: only GPIO/SDIO can reject on classic, not EXT0.
         // An already active EXT0 level therefore immediately wakes, not SLP_REJECT.
         self.wake(1);
+    }
+}
+
+impl crate::periph::Peripherals {
+    /// The domain of the RTC peripherals (RTC_IO, SENS) has power in deep sleep: RTC_CNTL_PWC_REG PD_EN
+    /// (bit 20), FORCE_PU (19), FORCE_PD (18).
+    pub(crate) fn rtc_peripherals_on(&self) -> bool {
+        let pwc = self.rtc.0.ram.read(0x80);
+        !(pwc & (1 << 18) != 0 || pwc & (1 << 20) != 0 && pwc & (1 << 19) == 0)
     }
 }
 

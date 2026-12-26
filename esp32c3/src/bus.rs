@@ -7,6 +7,7 @@
 mod pins;
 
 use crate::periph::{Peripherals, PERIPH_BASE, PERIPH_END};
+use esp_soc::power::{Pads, SleepNotes, RTC_RF_POWER};
 use riscv_rv32::bus::{Bus, Fault};
 
 pub const SRAM_SIZE: usize = 400 * 1024;
@@ -131,6 +132,10 @@ pub struct SocBus {
     /// Jumperly patch J57: the pads of the circuit's I2C targets, for a program that does I2C on them
     /// itself (`crate::jumperly`).
     pub soft_i2c: Option<esp_soc::soft_i2c::SoftPads>,
+    /// Jumperly patch J69: the time with the radio on and in deep sleep.
+    pub power: esp_soc::power::PowerUse,
+    /// Jumperly patch J69: the sleeps the model lacks, for the host log.
+    pub sleep_notes: esp_soc::power::SleepNotes,
 }
 
 impl SocBus {
@@ -146,7 +151,7 @@ impl SocBus {
             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
             periph: Peripherals::new(mac), board: Box::new(esp_soc::NoBoard), uart_pins: false, board_edges: false, pins_active: false,
             cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(),
-            pin_watch: None, rmt_tap: None, pwm_tap: None, i2c_host: false, spi_host: false, slice_yield: false, pin_cut: Default::default(), soft_i2c: None,
+            pin_watch: None, rmt_tap: None, pwm_tap: None, i2c_host: false, spi_host: false, slice_yield: false, pin_cut: Default::default(), soft_i2c: None, power: Default::default(), sleep_notes: Default::default(),
         }
     }
 
@@ -163,6 +168,43 @@ impl SocBus {
         if let Some(w) = &mut self.pin_watch {
             let first = w.events.len();
             if w.check(&self.periph, self.cycles) { self.slice_yield = true; self.pin_cut.note(first); }
+        }
+    }
+
+    /// Jumperly patch J69: a hold latch, or the power of the digital domain, may have changed what the pads show.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn note_pads(&mut self) {
+        let asleep = self.power.asleep();
+        if let Some(w) = &mut self.pin_watch { w.set_pads(&self.periph, Pads { held: crate::jumperly::holds(&self.periph, asleep), asleep }); }
+        self.note_pin_write();
+    }
+
+    /// Jumperly patch J69: the digital domain lost its power, and with it the radio, the PWM outputs and
+    /// every pad without a hold.
+    pub(crate) fn fall_asleep(&mut self) {
+        self.power.fall_asleep(self.cycles);
+        if let Some(tap) = &mut self.pwm_tap { if tap.reset(self.cycles) { self.slice_yield = true; } }
+        self.note_pads();
+    }
+
+    /// Jumperly patch J69: a write to RTC_CNTL, for what the chip's supply and its pads depend on
+    /// (`esp_soc::power`).
+    #[cold]
+    #[inline(never)]
+    fn note_power(&mut self, a: u32, v: u32) {
+        match a {
+            0x6000_8034 => self.power.radio(v & RTC_RF_POWER == RTC_RF_POWER, self.cycles),   // RTC_CNTL_ANA_CONF_REG
+            // RTC_CNTL_DIG_ISO_REG, RTC_CNTL_PAD_HOLD_REG, RTC_CNTL_DIG_PAD_HOLD_REG
+            0x6000_808c | 0x6000_80d0 | 0x6000_80d4 => self.note_pads(),
+            // RTC_CNTL_STATE0_REG.SLEEP_EN: a deep sleep (`RtcCntl::enter_deep_sleep`), or a light one
+            0x6000_8018 if v & (1 << 31) != 0 && !self.periph.rtc.deep_sleep => self.sleep_notes.tell(SleepNotes::LIGHT),
+            0x6000_8018 if v & (1 << 31) != 0 => {
+                // RTC_CNTL_WAKEUP_STATE_REG.WAKEUP_ENA [31:15], RTC_TIMER_TRIG_EN its bit 3
+                if self.periph.rtc.ram.read(0x3c) >> 15 & !(1 << 3) != 0 { self.sleep_notes.tell(SleepNotes::WAKE); }
+                self.fall_asleep();
+            }
+            _ => {}
         }
     }
 
@@ -278,6 +320,7 @@ impl SocBus {
         }
         if matches!(a >> 12, 0x60004 | 0x60009) { self.note_pin_write(); }   // Jumperly patch J9: GPIO, IO_MUX
         if a == 0x6002_4020 { self.note_select(); }                          // Jumperly patch J56: SPI2 MISC
+        if a >> 12 == 0x60008 { self.note_power(a, v); }     // Jumperly patch J69
         if self.pwm_tap.is_some() && pwm_commit(a, v) { self.note_pwm(); }   // Jumperly patch J4
         if self.periph.i2c.deferred { self.slice_yield = true; }             // Jumperly patch J6
         if let Some(port) = match a { 0x60000000 => Some(0), 0x60010000 => Some(1), _ => None } {

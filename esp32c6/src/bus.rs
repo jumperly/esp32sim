@@ -6,6 +6,7 @@
 //! registers (item index / item content), not a memory-mapped table as on the C3.
 
 use crate::periph::{Peripherals, CPU_SUB_BASE, CPU_SUB_END, PERIPH_BASE, PERIPH_END};
+use esp_soc::power::{Pads, SleepNotes, PMU_RF_POWER};
 use riscv_rv32::bus::{Bus, Fault, PREV_PAGE_BYTES, VPAGE_SHIFT};
 
 /// GPIO matrix output signal of RMT TX channel 0 (soc/gpio_sig_map.h); channel n is this + n.
@@ -101,6 +102,10 @@ pub struct SocBus {
     /// Jumperly patch J57: the pads of the circuit's I2C targets, for a program that does I2C on them
     /// itself (`crate::jumperly`).
     pub soft_i2c: Option<esp_soc::soft_i2c::SoftPads>,
+    /// Jumperly patch J69: the time with the radio on and in deep sleep.
+    pub power: esp_soc::power::PowerUse,
+    /// Jumperly patch J69: the sleeps the model lacks, for the host log.
+    pub sleep_notes: esp_soc::power::SleepNotes,
     /// Jumperly patch J37: RMT frames (cycle, pin, bits) for the host, one per routed pin (J2 / J9).
     pub rmt_tap: Option<Vec<(u64, u8, Vec<bool>)>>,
     /// Jumperly patch J37: Wire and SPI2 transactions wait for the host instead of the board (J6 / J7).
@@ -137,7 +142,7 @@ impl SocBus {
             mmu: [0; MMU_ENTRIES], mmu_index: 0, mmu_power_ctrl: 0,
             periph: Peripherals::new(mac), code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES], board: Box::new(esp_soc::NoBoard), uart_pins: false,
             cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(), board_edges: false,
-            pin_watch: None, pwm_tap: None, slice_yield: false, pin_cut: Default::default(), soft_i2c: None, rmt_tap: None, i2c_host: false, spi_host: false, notes: None,   // Jumperly patch J37
+            pin_watch: None, pwm_tap: None, slice_yield: false, pin_cut: Default::default(), soft_i2c: None, power: Default::default(), sleep_notes: Default::default(), rmt_tap: None, i2c_host: false, spi_host: false, notes: None,   // Jumperly patch J37
         }
     }
 
@@ -155,6 +160,23 @@ impl SocBus {
             let first = w.events.len();
             if w.check(&self.periph, self.cycles) { self.slice_yield = true; self.pin_cut.note(first); }
         }
+    }
+
+    /// Jumperly patch J69: a hold latch, or the power of the digital domain, may have changed what the pads show.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn note_pads(&mut self) {
+        let asleep = self.power.asleep();
+        if let Some(w) = &mut self.pin_watch { w.set_pads(&self.periph, Pads { held: crate::jumperly::holds(&self.periph, asleep), asleep }); }
+        self.note_pin_write();
+    }
+
+    /// Jumperly patch J69: the digital domain lost its power, and with it the radio, the PWM outputs and
+    /// every pad without a hold.
+    pub(crate) fn fall_asleep(&mut self) {
+        self.power.fall_asleep(self.cycles);
+        if let Some(tap) = &mut self.pwm_tap { if tap.reset(self.cycles) { self.slice_yield = true; } }
+        self.note_pads();
     }
 
     /// Jumperly patch J56: a transfer of the host started or ended: its chip select may have moved.
@@ -307,9 +329,12 @@ impl SocBus {
         }
         if matches!(a >> 12, 0x60090 | 0x60091) { self.note_pin_write(); }   // Jumperly patch J37: IO_MUX, GPIO (reg_base.h:47-48)
         if a == 0x6008_1020 { self.note_select(); }                          // Jumperly patch J56: SPI2 MISC
+        // Jumperly patch J69: PMU_RF_PWC_REG, LP_AON_GPIO_HOLD0_REG.
+        if a == 0x600b_0154 { self.power.radio(v & PMU_RF_POWER == PMU_RF_POWER, self.cycles); }
+        if a == 0x600b_102c { self.note_pads(); }
         if self.pwm_tap.is_some() && pwm_commit(a, v) { self.note_pwm(); }   // Jumperly patch J37
         if self.periph.i2c.deferred { self.slice_yield = true; }             // Jumperly patch J37 (J6): the host runs it
-        if let Some(n) = &mut self.notes { n.check(a, v); }                  // Jumperly patch J37: sleep, TWAI; J39: LP UART
+        if let Some(n) = &mut self.notes { n.check(a, v); }                  // Jumperly patch J37: TWAI; J39: LP UART
         if self.periph.sha.dma_pending { self.sha_dma_write(a); }
         if matches!(a >> 12, 0x60015 | 0x60080) || a == PERIPH_BASE + 0x960ac { self.parlio_dma_write(a); }
         if a >> 12 == 0x60017 { self.sdio_slc_write(); }
@@ -356,8 +381,13 @@ impl SocBus {
     #[cold]
     #[inline(never)]
     fn pmu_sleep_request(&mut self) {
-        if self.periph.read32(0x600b_0068) & (1 << 31) == 0 || self.periph.lpsys.ram.read(crate::periph::LpSys::AON + 0x24) & 1 == 0 { return; }
+        if self.periph.read32(0x600b_0068) & (1 << 31) == 0 || self.periph.lpsys.ram.read(crate::periph::LpSys::AON + 0x24) & 1 == 0 {
+            self.sleep_notes.tell(SleepNotes::LIGHT);   // Jumperly patch J69
+            return;
+        }
         let wake_ena = self.periph.read32(0x600b_0128);
+        if wake_ena & !(1 << 4) != 0 { self.sleep_notes.tell(SleepNotes::WAKE); }   // Jumperly patch J69: the LP timer's bit
+        self.fall_asleep();
         let lp = &mut self.periph.lpsys;
         lp.deep_sleep = true;
         lp.wake_ena = wake_ena;
