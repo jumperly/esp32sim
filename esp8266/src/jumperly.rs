@@ -163,10 +163,10 @@ impl PinWatch {
 /// more after FRC1 (it never runs there).
 pub const TIMER_EDGE_CYCLES: u64 = 20 * crate::periph::CPU_HZ / 1_000_000;
 
-/// The WDEV register the SDK writes with bit 31 set to start a transmit queue (0x3FF20DC4: a
-/// `WiFi.begin()` sends its first frame there, the `esp8266-wifi-off` fixture's only write to the
-/// 0x3FF20DC0 block; Blink, Serial and every other fixture never write it). Found by tracing,
-/// not documented.
+/// The WDEV register the SDK writes with bit 31 set to start transmit queue 0 (0x3FF20DC4): a scan,
+/// `WiFi.begin()`, ESP-NOW and an access point's beacons all send from there (`esp8266-wifi-nobody`);
+/// Blink, Serial and every other fixture without Wi-Fi never write it. Found by tracing, not
+/// documented.
 pub const WDEV_TX_START: u32 = crate::periph::WDEV_BASE + 0xDC4;
 
 /// The host log line when the guest starts its radio.
