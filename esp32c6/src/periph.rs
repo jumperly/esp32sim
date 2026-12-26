@@ -94,11 +94,20 @@ pub struct Intc {
     pub lines: esp_periph::intmtx::Lines,
     /// INTPRI_CPU_INTR_FROM_CPU_0..3
     pub sw_int: u32,
+    /// Jumperly patch J70: bit 0 of the CLINT's MSIP, the machine software interrupt.
+    pub msip: bool,
     ram: RegRam,
 }
 impl Default for Intc { fn default() -> Self { Self::new() } }
 impl Intc {
-    pub fn new() -> Self { Intc { lines: Default::default(), sw_int: 0, ram: RegRam::new() } }
+    pub fn new() -> Self { Intc { lines: Default::default(), sw_int: 0, msip: false, ram: RegRam::new() } }
+
+    /// Jumperly patch J70: what the CPU is to take. The machine software interrupt, ID 3, stands behind every pending
+    /// external line, and the threshold does not mask it (ESP32-C6 TRM v1.2, 1.6.2 and 1.7.1); the core gates it with
+    /// `mie.MSIE`. esp-rtos switches its threads with it.
+    pub fn irq(&self) -> Option<u32> {
+        self.lines.pending().or(self.msip.then_some(riscv_rv32::exec::IRQ_LOCAL | 3))
+    }
 
     /// INTPRI register order.
     pub fn intpri_read(&self, off: u32) -> u32 {
@@ -695,12 +704,13 @@ impl Peripherals {
     }
 
     /// The CPU-subsystem window (0x20001000): the machine-level PLIC is the interrupt controller;
-    /// the user-level PLIC and the CLINT read back what was written.
+    /// of the CLINT only MSIP (0x800) acts (Jumperly patch J70); its timer, its user-level half and the user-level
+    /// PLIC read back what was written.
     pub fn cpu_sub_read(&mut self, off: u32) -> u32 {
-        if off < 0x400 { self.intc.plic_read(off) } else { self.cpu_sub.read(off) }
+        match off { 0..0x400 => self.intc.plic_read(off), 0x800 => self.intc.msip as u32, _ => self.cpu_sub.read(off) }
     }
     pub fn cpu_sub_write(&mut self, off: u32, v: u32) {
-        if off < 0x400 { self.intc.plic_write(off, v) } else { self.cpu_sub.write(off, v) }
+        match off { 0..0x400 => self.intc.plic_write(off, v), 0x800 => self.intc.msip = v & 1 != 0, _ => self.cpu_sub.write(off, v) }
     }
 
     /// Advance every clocked device by `cycles` CPU cycles (16 MHz systimer, 80 MHz APB-domain

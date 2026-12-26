@@ -31,7 +31,7 @@ impl Soc for C6 {
         c.pc = entry;
         c.x[2] = 0x4087_E000;                 // a stack the bootloader would have left us
     }
-    fn irqs(bus: &SocBus, out: &mut [Option<u32>]) { out[0] = bus.periph.intc.lines.pending(); }
+    fn irqs(bus: &SocBus, out: &mut [Option<u32>]) { out[0] = bus.periph.intc.irq(); }
     /// Jumperly patch J58: a round has begun.
     #[inline(always)]
     fn select_core(bus: &mut SocBus, _core: usize) { bus.pin_cut.enter(); }
