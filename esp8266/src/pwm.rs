@@ -4,7 +4,9 @@
 //! attached with `ETS_FRC_TIMER1_NMI_INTR_ATTACH`). A host that took every edge would end a slice
 //! per edge and still not see a brightness; `PwmDetector` measures the edges instead and reports
 //! a steady waveform as a `PwmOut` (frequency, duty), the event the LEDC tap of the other chips
-//! sends (`esp32c3::pwm::PwmOut`), with the pin number as the signal.
+//! sends (`esp32c3::pwm::PwmOut`), with the pin number as the signal. Jumperly patch J61: the PWM
+//! generator of the NONOS SDK (`pwm.c`, which MicroPython's port carries as `esppwm.c`, so its
+//! `machine.PWM`) runs on interrupt 9 and sets its pins with the ROM's `gpio_output_set`.
 //!
 //! The rules (design ruling 2; the tolerances are fractions of the period):
 //! - a period runs from a rising edge to the next; it matches another when its length is within
@@ -18,9 +20,9 @@
 //! - no edge for more than 2 periods ends `pwm` mode (`poll`): `PwmOut { enabled: false }` with
 //!   the pin's level in `idle_high`, stamped where the silence began counting as such;
 //! - an edge the bus does not attribute to the waveform timer (`note_direct_edge`: written by the
-//!   sketch, not by the FRC1 NMI) ends `pwm` mode at once and resets the measurement, so OneWire
-//!   slots, DHT start pulses, `shiftOut`, NeoPixel bit-banging and other `digitalWrite` patterns
-//!   stay edges whatever their timing (`SocBus::note_pin_write` classifies the edges).
+//!   sketch, not by one of the two generators) ends `pwm` mode at once and resets the measurement,
+//!   so OneWire slots, DHT start pulses, `shiftOut`, NeoPixel bit-banging and other `digitalWrite`
+//!   patterns stay edges whatever their timing (`SocBus::note_pin_write` classifies the edges).
 //!
 //! While a pin is in `pwm` mode the bus does not hand its edges to the pin watch.
 use crate::jumperly::PINS;

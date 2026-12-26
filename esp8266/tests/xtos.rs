@@ -4,6 +4,9 @@
 //! may clobber every register; afterwards the interrupted code finds a0 and a2..a15, a1, SAR and
 //! PS as it left them, or as the handler rewrote them in the frame.
 use emu_core::{Bus, Core};
+use esp8266::jumperly::PinWatch;
+use esp8266::pwm::{PwmDetector, PwmOut};
+use esp_soc::RunUntil;
 use esp8266::{rom, Machine};
 use xtensa_lx7::state::{ps, sr};
 
@@ -132,4 +135,75 @@ fn a_c_exception_handler_rewrites_the_frame_and_the_faulting_code_resumes_from_i
     c.set_ar(0, 0x1000);
     assert_preserved(&m, 0x55);
     assert_eq!(m.bus.read32(SP - 256 + 76).unwrap(), 3, "LOAD_STORE_ERROR");
+}
+
+/// Jumperly patch J61: `isr` serves FRC1 on interrupt 9 every 250 us and toggles GPIO4; its
+/// argument points at the masks for the next edge (to set, to clear), at the address of
+/// `gpio_output_set` and at the GPIO registers. What the PWM detector reported in 5 ms, and how
+/// many edges of the pin went to the pin watch.
+fn toggles_gpio4_from_frc1(isr: &[u8]) -> (Vec<PwmOut>, usize) {
+    let mut m = machine();
+    for (i, v) in [1 << 4, 0, rom::addr_of("gpio_output_set"), 0x6000_0300].into_iter().enumerate() {
+        m.bus.write32(OUT + 4 * i as u32, v).unwrap();
+    }
+    m.bus.load_bytes(HANDLER, isr).unwrap();
+    m.bus.load_bytes(MAIN, &[0x06, 0xff, 0xff /* j . */]).unwrap();
+    m.bus.rom.isr[9] = (HANDLER, OUT);
+    m.bus.write32(0x6000_0310, 1 << 4).unwrap();            // GPIO_ENABLE_W1TS
+    m.bus.pin_watch = Some(PinWatch::new(&m.bus.periph, 1 << 4));
+    m.bus.pwm_tap = Some(PwmDetector::new());
+    m.bus.write32(0x3ff0_0004, 1 << 1).unwrap();            // TM1_EDGE_INT_ENABLE
+    m.bus.write32(0x6000_0608, 1 << 7 | 1 << 6).unwrap();   // FRC1 CTRL: on, reload
+    m.bus.write32(0x6000_0600, 20_000).unwrap();            // FRC1 LOAD: 250 us at 80 MHz
+    let c = &mut m.cores[0];
+    c.set_pc(MAIN);
+    c.write_sr(sr::INTENABLE, 1 << 9).unwrap();
+    while !matches!(m.run_until_cycle(400_000), RunUntil::Reached) {}
+    let edges = m.bus.pin_watch.as_ref().unwrap().events.len();
+    (m.bus.take_pwm().into_iter().map(|(_, p)| p).collect(), edges)
+}
+
+/// The PWM generator of the NONOS SDK (`pwm.c`; MicroPython's port carries it as `esppwm.c`) sets
+/// its pins with the ROM's `gpio_output_set` from FRC1's handler on interrupt 9: that is PWM, as
+/// the Arduino core's generator in the NMI is.
+#[test]
+fn the_sdks_pwm_generator_is_pwm() {
+    let (pwm, edges) = toggles_gpio4_from_frc1(&[
+        0x12, 0xc1, 0xf0, // addi a1, a1, -16
+        0x02, 0x61, 0x00, // s32i a0, a1, 0
+        0x62, 0x22, 0x00, // l32i a6, a2, 0
+        0x32, 0x22, 0x01, // l32i a3, a2, 4
+        0x32, 0x62, 0x00, // s32i a3, a2, 0
+        0x62, 0x62, 0x01, // s32i a6, a2, 4
+        0x02, 0x22, 0x02, // l32i a0, a2, 8
+        0x60, 0x26, 0x20, // or a2, a6, a6
+        0x42, 0xa0, 0x10, // movi a4, 1 << 4
+        0x52, 0xa0, 0x00, // movi a5, 0
+        0xc0, 0x00, 0x00, // callx0 a0
+        0x02, 0x21, 0x00, // l32i a0, a1, 0
+        0x12, 0xc1, 0x10, // addi a1, a1, 16
+        0x80, 0x00, 0x00, // ret
+    ]);
+    assert_eq!(pwm.len(), 1, "{pwm:?}");
+    assert!(pwm[0].enabled && pwm[0].signal == 4, "{pwm:?}");
+    assert!((pwm[0].freq - 2000.0).abs() <= 1.0 && (pwm[0].duty - 0.5).abs() <= 0.001, "{pwm:?}");
+    assert!(edges <= 10, "{edges} edges went to the circuit beside the PWM");
+}
+
+/// A program's own handler of FRC1 writes the GPIO registers (`digitalWrite()` in a
+/// `timer1_attachInterrupt()` handler, `set_high()` of `esp8266-hal`): its edges stay edges.
+#[test]
+fn a_programs_own_timer_handler_makes_edges() {
+    let (pwm, edges) = toggles_gpio4_from_frc1(&[
+        0x62, 0x22, 0x00, // l32i a6, a2, 0
+        0x32, 0x22, 0x01, // l32i a3, a2, 4
+        0x32, 0x62, 0x00, // s32i a3, a2, 0
+        0x62, 0x62, 0x01, // s32i a6, a2, 4
+        0x72, 0x22, 0x03, // l32i a7, a2, 12
+        0x62, 0x67, 0x01, // s32i a6, a7, 4: GPIO_OUT_W1TS
+        0x32, 0x67, 0x02, // s32i a3, a7, 8: GPIO_OUT_W1TC
+        0x80, 0x00, 0x00, // ret
+    ]);
+    assert!(pwm.is_empty(), "{pwm:?}");
+    assert!((19..=20).contains(&edges), "{edges}");
 }
