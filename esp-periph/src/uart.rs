@@ -17,6 +17,8 @@ const INT_RXFIFO_OVF: u32 = 1 << 4;
 /// with no idle delay: raised while the FIFO holds bytes, so the driver's ISR drains them.
 const INT_RXFIFO_TOUT: u32 = 1 << 8;
 const INT_TX_DONE: u32 = 1 << 14;
+/// Jumperly patch J73: a break has been sent.
+const INT_TX_BRK_DONE: u32 = 1 << 12;
 /// TXFIFO_EMPTY and TX_DONE: always true here, so INT_CLR cannot take them down.
 const INT_ALWAYS: u32 = INT_TXFIFO_EMPTY | INT_TX_DONE;
 
@@ -38,11 +40,13 @@ pub struct UartLayout {
     pub autobaud_clock_hz: u32,
     /// Jumperly patch J63: UART_REG_UPDATE is bit 31 of UART_ID_REG (0x80), as on the S3 and C3.
     pub id_reg_update: bool,
+    /// Jumperly patch J73: CONF0 (CONF0_SYNC on the C6) TXD_BRK, or 0 on a chip without TX_BRK_DONE.
+    pub txd_brk: u32,
 }
 impl UartLayout {
-    pub const S3: UartLayout = UartLayout { thrhd_mask: 0x3ff, rxfifo_rst: 1 << 17, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0, id_reg_update: true };
-    pub const C3: UartLayout = UartLayout { thrhd_mask: 0x1ff, rxfifo_rst: 1 << 17, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0, id_reg_update: true };
-    pub const C6: UartLayout = UartLayout { thrhd_mask: 0xff, rxfifo_rst: 1 << 22, rxfifo_cnt_mask: 0xff, autobaud_en: 1 << 19, autobaud_regs: 0x7c, autobaud_clock_hz: 40_000_000, id_reg_update: false };
+    pub const S3: UartLayout = UartLayout { thrhd_mask: 0x3ff, rxfifo_rst: 1 << 17, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0, id_reg_update: true, txd_brk: 1 << 8 };
+    pub const C3: UartLayout = UartLayout { thrhd_mask: 0x1ff, rxfifo_rst: 1 << 17, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0, id_reg_update: true, txd_brk: 1 << 8 };
+    pub const C6: UartLayout = UartLayout { thrhd_mask: 0xff, rxfifo_rst: 1 << 22, rxfifo_cnt_mask: 0xff, autobaud_en: 1 << 19, autobaud_regs: 0x7c, autobaud_clock_hz: 40_000_000, id_reg_update: false, txd_brk: 1 << 6 };
 }
 
 // ------------------------------------------------------------------ UART
@@ -156,6 +160,9 @@ impl Uart {
         let source = if self.ram.read(0x20) & (1 << 27) != 0 { 80_000_000u64 } else { 1_000_000 };
         (divisor != 0).then(|| (source * 16 / divisor) as u32)
     }
+    /// Jumperly patch J73: with TXD_BRK set a break follows the data. It takes no time, like the data, and nobody at
+    /// the other end hears of it.
+    fn send_break(&mut self) { if self.ram.read(0x20) & self.layout.txd_brk != 0 { self.int_raw |= INT_TX_BRK_DONE; } }
     fn autobaud_on(&self) -> bool { self.layout.autobaud_en != 0 && self.ram.read(0x20) & self.layout.autobaud_en != 0 }
     /// One bit time of the sender, in UART core-clock cycles, less one: the ROM's `((low + high) << 3) + 16` is then
     /// 16 * clock / baud. Host bytes have no line rate, so this reports esptool's sync rate, 115200.
@@ -189,14 +196,16 @@ impl Uart {
     }
     pub fn write(&mut self, off: u32, v: u32) {
         match off {
-            0x0 => self.tx_out.push(v as u8),
+            0x0 => { self.tx_out.push(v as u8); self.send_break(); }
             0xc => self.int_ena = v,
             0x10 => { self.int_raw &= !v | INT_ALWAYS; self.refresh_rx_full(); }
             0x20 => {
                 if v & self.layout.rxfifo_rst != 0 { self.rx.clear(); }
                 let ab = self.layout.autobaud_en;
-                if ab != 0 && v & ab != 0 && self.ram.read(off) & ab == 0 { self.edges = 0; }   // detector restarts
+                let before = self.ram.read(off);
+                if ab != 0 && v & ab != 0 && before & ab == 0 { self.edges = 0; }   // detector restarts
                 self.ram.write(off, v);
+                if v & !before & self.layout.txd_brk != 0 { self.send_break(); }
             }   // CONF0 rxfifo_rst
             0x24 => { self.ram.write(off, v); self.refresh_rx_full(); }
             0x80 if self.layout.id_reg_update => self.ram.write(off, v & !(1 << 31)),   // UART_REG_UPDATE: hardware clears it
@@ -269,6 +278,30 @@ mod tests {
         u.write(0x20, 1 << 27);
         u.write(0x14, 1 << 16);
         assert_eq!(u.classic_baud(), Some(1220));
+    }
+
+    /// Jumperly patch J73: `uart_write_bytes_with_break` of ESP-IDF v5.5.5 (esp_driver_uart/src/uart.c:1611-1618) sets
+    /// TXD_BRK behind its data and waits for TX_BRK_DONE without a time limit; its handler takes TXD_BRK back.
+    #[test]
+    fn a_break_ends_like_the_data_before_it() {
+        for (layout, txd_brk) in [(UartLayout::S3, 1 << 8), (UartLayout::C3, 1 << 8), (UartLayout::C6, 1 << 6)] {
+            let mut u = Uart::new(layout);
+            u.write(0x20, 0x1c);
+            u.write(0x0, 0x55);
+            assert_eq!(u.read(0x4) & INT_TX_BRK_DONE, 0, "no break without TXD_BRK");
+            u.write(0x20, 0x1c | txd_brk);
+            u.write(0xc, INT_TX_BRK_DONE);
+            assert!(u.irq(), "{layout:?}");
+            u.write(0x20, 0x1c);
+            u.write(0x10, INT_TX_BRK_DONE);
+            assert!(!u.irq(), "one break, one interrupt");
+            u.write(0x20, 0x1c | txd_brk);
+            u.write(0x10, INT_TX_BRK_DONE);
+            u.write(0x20, 0x1d | txd_brk);
+            assert!(!u.irq(), "another field of CONF0 sends no break");
+            u.write(0x0, 0xaa);
+            assert!(u.irq(), "with TXD_BRK set every transmission ends with a break");
+        }
     }
 
     /// The Linux esp32_uart driver's receive path: threshold 1, RXFIFO_FULL enabled, count from
