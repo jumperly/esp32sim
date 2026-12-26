@@ -9,13 +9,16 @@
 //! dwc2_type.h, dwc2_common.c and dcd_dwc2.c. What differs between instances is `Dwc2Config`.
 //!
 //! The core answers transactions the link asks of it (a SETUP, an IN token, an OUT data packet)
-//! at once from its endpoint registers, moving the payload through DMA; the link decides when
-//! they happen. Slave mode (the data FIFOs from 0x1000) and host mode are not modelled.
+//! at once from its endpoint registers, moving the payload through DMA or, in slave mode, through
+//! the data FIFOs from 0x1000 (`fifo`); the link decides when they happen. Host mode is not
+//! modelled.
+mod fifo;
 pub mod link;
 pub use link::{BusEvent, Completion, Handshake, InReply, LinkFault, LinkStats, Outcome, PortStatus, Request, Speed, UsbFunction, UsbLink, UsbTiming};
 use crate::device::{Device, WriteEffect};
 use crate::regram::RegRam;
 use emu_core::ClockDomain;
+use fifo::{Fifos, RxKind};
 
 /// The memory the core's DMA reaches, as the SDMMC host's IDMAC sees it.
 pub use crate::sdmmc::SdmmcMemory as DmaMemory;
@@ -86,6 +89,8 @@ pub mod reg {
     pub const DIEP0: u32 = 0x900; pub const DOEP0: u32 = 0xb00; pub const EP_STRIDE: u32 = 0x20;
     pub const EPCTL: u32 = 0x00; pub const EPINT: u32 = 0x08; pub const EPTSIZ: u32 = 0x10; pub const EPDMA: u32 = 0x14; pub const DTXFSTS: u32 = 0x18; pub const EPDMAB: u32 = 0x1c;
     pub const PCGCCTL: u32 = 0xe00;
+    /// the push/pop windows of the data FIFOs, 4 KiB for each of 16 endpoints
+    pub const FIFOS: u32 = 0x1000; pub const FIFOS_END: u32 = 0x1_0fff;
 }
 
 /// GOTGCTL: the overrides of the session signals, the connector ID and the session-valid inputs.
@@ -100,6 +105,8 @@ pub mod gotgctl {
 pub const GOTGINT_SEDET: u32 = 1 << 2;
 pub const GAHBCFG_GINT: u32 = 1 << 0;
 pub const GAHBCFG_DMAEN: u32 = 1 << 5;
+/// GAHBCFG.NPTxFEmpLvl: TXFE tells a FIFO completely empty (1) or half empty (0).
+pub const GAHBCFG_TXFELVL: u32 = 1 << 7;
 /// GUSBCFG: the PHY selection survives a core soft reset; FHMOD forces host mode, FDMOD device mode.
 pub mod gusbcfg {
     pub const PHYIF16: u32 = 1 << 3; pub const ULPI_UTMI_SEL: u32 = 1 << 4; pub const FSINTF: u32 = 1 << 5; pub const PHYSEL: u32 = 1 << 6;
@@ -113,7 +120,7 @@ pub mod grstctl {
 }
 /// GINTSTS / GINTMSK bits.
 pub mod gint {
-    pub const OTGINT: u32 = 1 << 2; pub const SOF: u32 = 1 << 3; pub const GINAKEFF: u32 = 1 << 6; pub const BOUTNAKEFF: u32 = 1 << 7;
+    pub const OTGINT: u32 = 1 << 2; pub const SOF: u32 = 1 << 3; pub const RXFLVL: u32 = 1 << 4; pub const GINAKEFF: u32 = 1 << 6; pub const BOUTNAKEFF: u32 = 1 << 7;
     pub const ESUSP: u32 = 1 << 10; pub const USBSUSP: u32 = 1 << 11; pub const USBRST: u32 = 1 << 12; pub const ENUMDNE: u32 = 1 << 13;
     pub const IEPINT: u32 = 1 << 18; pub const OEPINT: u32 = 1 << 19; pub const RSTDET: u32 = 1 << 23; pub const SRQINT: u32 = 1 << 30;
     pub const WKUINT: u32 = 1 << 31;
@@ -142,7 +149,7 @@ pub mod epctl {
 /// DIEPINTn / DOEPINTn bits.
 pub mod epint {
     pub const XFRC: u32 = 1 << 0; pub const EPDISD: u32 = 1 << 1; pub const AHBERR: u32 = 1 << 2; pub const SETUP: u32 = 1 << 3;
-    pub const OTEPDIS: u32 = 1 << 4; pub const INEPNE: u32 = 1 << 6; pub const B2BSTUP: u32 = 1 << 6; pub const TXFE: u32 = 1 << 7;
+    pub const OTEPDIS: u32 = 1 << 4; pub const INTKNTXFEMP: u32 = 1 << 4; pub const INEPNE: u32 = 1 << 6; pub const B2BSTUP: u32 = 1 << 6; pub const TXFE: u32 = 1 << 7;
     pub const BBLEERR: u32 = 1 << 12; pub const NAK: u32 = 1 << 13; pub const STPKTRX: u32 = 1 << 15;
 }
 /// DOEPTSIZ0.STUPCNT (30:29): back-to-back SETUP packets endpoint 0 may still take.
@@ -164,6 +171,8 @@ pub struct Dwc2 {
     grxfsiz: u32, gnptxfsiz: u32, gdfifocfg: u32, dieptxf: [u32; 15], pcgcctl: u32,
     dcfg: u32, dctl: u32, diepmsk: u32, doepmsk: u32, daintmsk: u32, diepempmsk: u32,
     ep_in: [Ep; 16], ep_out: [Ep; 16],
+    /// Jumperly patch J67: the data FIFOs of slave mode
+    fifo: Fifos,
     ram: RegRam,
     /// what the cable presents: B-session valid, the speed the last bus reset ended in, SOFs since
     vbus: bool,
@@ -195,7 +204,7 @@ impl Dwc2 {
     pub fn new(cfg: Dwc2Config) -> Self {
         let mut d = Dwc2 { cfg, gotgctl: 0, gotgint: 0, gahbcfg: 0, gusbcfg: 0, grstctl: 0, gintsts: 0, gintmsk: 0, grxfsiz: 0, gnptxfsiz: 0, gdfifocfg: 0,
             dieptxf: [0; 15], pcgcctl: 0, dcfg: 0, dctl: 0, diepmsk: 0, doepmsk: 0, daintmsk: 0, diepempmsk: 0,
-            ep_in: [Ep::default(); 16], ep_out: [Ep::default(); 16], ram: RegRam::new(), vbus: false, speed: None, sof_since: None,
+            ep_in: [Ep::default(); 16], ep_out: [Ep::default(); 16], fifo: Fifos::default(), ram: RegRam::new(), vbus: false, speed: None, sof_since: None,
             sof_ack: 0, suspended: false, setup_phase: false, setup_stash: None, pullup_seen: false, now: 0, link: None, pending: false,
             held: false, phy: true, frame: 0, stats: Dwc2Stats::default(), log: false };
         d.set_speed(None);
@@ -233,6 +242,7 @@ impl Dwc2 {
         self.ep_in[0].ctl = epctl::USBAEP;
         self.ep_out[0].ctl = epctl::USBAEP;
         self.setup_phase = false; self.setup_stash = None;
+        self.fifo = Fifos::default();
         self.stats.resets += 1;
     }
 
@@ -333,11 +343,62 @@ impl Dwc2 {
         e.tsiz = (e.tsiz & !(xm | pm << PKTCNT_SHIFT)) | (xfer & xm) | (pkt & pm) << PKTCNT_SHIFT;
     }
 
-    /// The bytes of IN endpoint `ep`'s TX FIFO (DIEPCTLn.TxFNum selects DIEPTXFn; endpoint 0 has GNPTXFSIZ).
+    /// The TX FIFO of IN endpoint `ep`: DIEPCTLn.TxFNum.
+    fn tx_fifo(&self, ep: usize) -> usize { if ep == 0 { 0 } else { ((self.ep_in[ep].ctl & epctl::TXFNUM) >> 22) as usize } }
+
+    /// The bytes of IN endpoint `ep`'s TX FIFO (TxFNum selects DIEPTXFn; endpoint 0 has GNPTXFSIZ).
     fn tx_fifo_bytes(&self, ep: usize) -> usize {
-        let n = if ep == 0 { 0 } else { (self.ep_in[ep].ctl & epctl::TXFNUM) >> 22 } as usize;
+        let n = self.tx_fifo(ep);
         let f = if n == 0 { self.gnptxfsiz } else { self.dieptxf[n - 1] };
         (f >> 16) as usize * 4
+    }
+
+    /// Jumperly patch J67: the driver moves the payload through the FIFOs itself.
+    fn slave(&self) -> bool { self.gahbcfg & GAHBCFG_DMAEN == 0 }
+
+    /// DIEPINTn.TXFE: in slave mode the level of the FIFO; with DMA it is empty between transactions.
+    fn txfe(&self, ep: usize) -> bool {
+        let used = self.fifo.tx_words(self.tx_fifo(ep));
+        !self.slave() || if self.gahbcfg & GAHBCFG_TXFELVL != 0 { used == 0 } else { used * 8 <= self.tx_fifo_bytes(ep) }
+    }
+
+    /// GRXSTSP: the entry leaves the receive FIFO, and what it tells reaches its endpoint.
+    fn pop_rx(&mut self) -> u32 {
+        let Some((status, kind, ep, left)) = self.fifo.pop() else { return 0 };
+        if left > 0 { self.fifo_error(format_args!("{left} bytes of a packet were not read from the receive FIFO")); }
+        let o = &mut self.ep_out[ep];
+        match kind {
+            RxKind::SetupDone => { o.int |= epint::SETUP; o.ctl &= !epctl::EPENA; }
+            RxKind::OutDone => { o.int |= epint::XFRC; o.ctl &= !epctl::EPENA; }
+            RxKind::SetupData | RxKind::OutData | RxKind::GlobalOutNak => {}
+        }
+        status
+    }
+
+    /// A read of a FIFO window; XferSize counts down as the payload of an OUT packet leaves the FIFO.
+    fn read_fifo(&mut self) -> u32 {
+        if !self.slave() { return 0; }
+        let Some((word, n, kind, ep)) = self.fifo.read_word() else { self.fifo_error(format_args!("the receive FIFO was read empty")); return 0 };
+        if kind == RxKind::OutData { let (xfer, pkt) = self.tsiz(ep, true); self.set_tsiz(ep, true, xfer.saturating_sub(n as u32), pkt); }
+        word
+    }
+
+    /// A write to the FIFO window of IN endpoint `ep`; XferSize counts down as the payload comes.
+    fn write_fifo(&mut self, ep: usize, v: u32) {
+        if !self.slave() || ep >= self.cfg.in_eps { return; }
+        let ((xfer, pkt), mps, fifo) = (self.tsiz(ep, false), self.mps(ep, false), self.tx_fifo(ep));
+        if xfer == 0 || mps == 0 || (self.fifo.tx_words(fifo) + 1) * 4 > self.tx_fifo_bytes(ep) {
+            self.fifo_error(format_args!("a word too many for the TX FIFO of IN{ep} ({xfer} bytes to go)"));
+            return;
+        }
+        let n = self.fifo.write_word(fifo, v, xfer as usize, mps);
+        self.set_tsiz(ep, false, xfer - n as u32, pkt);
+    }
+
+    #[cold]
+    fn fifo_error(&mut self, what: std::fmt::Arguments) {
+        self.stats.fifo_errors += 1;
+        if self.log { eprintln!("[usb_otg] {what}"); }
     }
 
     /// DAINT: an endpoint's bit is set while its interrupt register has a bit DIEPMSK/DOEPMSK lets
@@ -346,7 +407,7 @@ impl Dwc2 {
         let mut v = 0;
         for n in 0..self.cfg.eps {
             let i = self.ep_in[n].int;
-            if i & self.diepmsk & 0x7f7f != 0 || (i & epint::TXFE != 0 && self.diepempmsk & (1 << n) != 0) { v |= 1 << n; }
+            if i & self.diepmsk & 0x7f7f != 0 || (self.diepempmsk & (1 << n) != 0 && self.slave() && self.txfe(n)) { v |= 1 << n; }
             if self.ep_out[n].int & self.doepmsk & 0xffff != 0 { v |= 1 << (16 + n); }
         }
         v
@@ -356,7 +417,8 @@ impl Dwc2 {
         let mut v = self.gintsts & gint::W1C;
         if self.gotgint != 0 { v |= gint::OTGINT; }
         if self.dctl & dctl::GINSTS != 0 { v |= gint::GINAKEFF; }
-        if self.dctl & dctl::GONSTS != 0 { v |= gint::BOUTNAKEFF; }
+        if self.dctl & dctl::GONSTS != 0 && !self.fifo.waits(RxKind::GlobalOutNak) { v |= gint::BOUTNAKEFF; }
+        if self.fifo.rx_level() { v |= gint::RXFLVL; }
         let d = self.daint() & self.daintmsk;
         if d & 0xffff != 0 { v |= gint::IEPINT; }
         if d >> 16 != 0 { v |= gint::OEPINT; }
@@ -426,7 +488,9 @@ impl Dwc2 {
         } else {
             self.grstctl = 0;
         }
-        // The flushes finish at once (the model keeps no FIFO contents); TxFNum reads back.
+        if v & grstctl::RXFFLSH != 0 { self.fifo.flush_rx(); }
+        if v & grstctl::TXFFLSH != 0 { self.fifo.flush_tx(((v & grstctl::TXFNUM) >> 6) as usize); }
+        // The flushes finish at once; TxFNum reads back.
         self.grstctl = (self.grstctl & (grstctl::CSRST | grstctl::CSRSTDONE)) | (v & grstctl::TXFNUM) | grstctl::AHBIDL;
     }
 
@@ -437,6 +501,7 @@ impl Dwc2 {
         if v & dctl::SGONAK != 0 { d |= dctl::GONSTS; }
         if v & dctl::CGONAK != 0 { d &= !dctl::GONSTS; }
         let wake = d & dctl::RWUSIG != 0 && self.dctl & dctl::RWUSIG == 0;
+        if self.slave() && d & dctl::GONSTS != 0 && self.dctl & dctl::GONSTS == 0 { self.fifo.push(RxKind::GlobalOutNak, 0, false, &[]); }
         self.dctl = d;
         if d & dctl::GONSTS != 0 { for n in 1..self.cfg.eps { self.finish_disable(n, true); } }
         self.notify_pullup();
@@ -452,6 +517,7 @@ impl Dwc2 {
     }
 
     fn deliver_setup(&mut self, mem: &mut dyn DmaMemory, pkt: [u8; 8]) {
+        if self.slave() { self.push_setup(pkt); return; }
         let o = &mut self.ep_out[0];
         let cnt = o.tsiz >> STUPCNT_SHIFT & 3;
         // Past three back-to-back SETUPs the last slot is written again (B2BSTUP).
@@ -459,6 +525,16 @@ impl Dwc2 {
         if mem.write(at, &pkt).is_err() { o.int |= epint::AHBERR; self.stats.dma_faults += 1; return; }
         if cnt > 0 { o.dma = o.dma.wrapping_add(8); o.tsiz = (o.tsiz & !(3 << STUPCNT_SHIFT)) | (cnt - 1) << STUPCNT_SHIFT; }
         o.int |= epint::STPKTRX;
+    }
+
+    /// Jumperly patch J67: a SETUP goes into the receive FIFO whether endpoint 0 is enabled or not,
+    /// and whether there is room: its words are kept for it.
+    fn push_setup(&mut self, pkt: [u8; 8]) {
+        let o = &mut self.ep_out[0];
+        let cnt = o.tsiz >> STUPCNT_SHIFT & 3;
+        if cnt == 0 { o.int |= epint::B2BSTUP; }
+        o.tsiz = (o.tsiz & !(3 << STUPCNT_SHIFT)) | cnt.saturating_sub(1) << STUPCNT_SHIFT;
+        self.fifo.push(RxKind::SetupData, 0, false, &pkt);
     }
 
     /// The token after a SETUP ends its setup phase: SETUP (DOEPINT0 bit 3), and the core gives
@@ -471,6 +547,7 @@ impl Dwc2 {
             self.deliver_setup(mem, pkt);
         }
         self.setup_phase = false;
+        if self.slave() { self.fifo.push(RxKind::SetupDone, 0, false, &[]); return true; }
         self.ep_out[0].int |= epint::SETUP;
         self.ep_out[0].ctl &= !epctl::EPENA;
         true
@@ -522,7 +599,7 @@ impl UsbFunction for Dwc2 {
         self.ep_in[0].pid = true;
         self.ep_out[0].pid = true;
         self.setup_phase = true;
-        if self.ep_out[0].ctl & epctl::EPENA != 0 { self.deliver_setup(mem, pkt); } else { self.setup_stash = Some(pkt); }
+        if self.slave() || self.ep_out[0].ctl & epctl::EPENA != 0 { self.deliver_setup(mem, pkt); } else { self.setup_stash = Some(pkt); }
         if self.log { eprintln!("[usb_otg] SETUP {:02x?}", pkt); }
     }
 
@@ -539,18 +616,26 @@ impl UsbFunction for Dwc2 {
             self.stats.naks += 1;
             return InReply::Nak;
         }
-        let len = (xfer as usize).min(mps).min(max);
-        let mut data = vec![0u8; len];
-        if len > 0 && mem.read(e.dma, &mut data).is_err() {
+        let slave = self.slave();
+        // In slave mode XferSize counts what the driver still has to write: a packet goes when it is
+        // whole in the FIFO, and an empty one when nothing is to come.
+        if slave && !self.fifo.tx_ready(self.tx_fifo(n)) && xfer > 0 {
+            self.ep_in[n].int |= epint::NAK | epint::INTKNTXFEMP;
+            self.stats.naks += 1;
+            return InReply::Nak;
+        }
+        let mut data = if slave { self.fifo.take(self.tx_fifo(n)) } else { vec![0u8; (xfer as usize).min(mps).min(max)] };
+        let len = data.len();
+        if !slave && len > 0 && mem.read(e.dma, &mut data).is_err() {
             self.ep_in[n].int |= epint::AHBERR;
             self.stats.dma_faults += 1;
             return InReply::Nak;
         }
         let pid = e.pid;
         let x = &mut self.ep_in[n];
-        x.dma = x.dma.wrapping_add(len as u32);
+        if !slave { x.dma = x.dma.wrapping_add(len as u32); }
         if x.ctl & epctl::EPTYP != epctl::EPTYP_ISO { x.pid = !x.pid; }
-        self.set_tsiz(n, false, xfer - len as u32, pkt - 1);
+        self.set_tsiz(n, false, if slave { xfer } else { xfer - len as u32 }, pkt - 1);
         if pkt == 1 { let x = &mut self.ep_in[n]; x.int |= epint::XFRC; x.ctl &= !epctl::EPENA; }
         self.stats.packets_in += 1;
         self.stats.bytes_in += len as u64;
@@ -580,6 +665,7 @@ impl UsbFunction for Dwc2 {
             return Handshake::Ack;
         }
         let mps = self.mps(n, true);
+        if self.slave() { return self.push_out(n, data1, data); }
         let len = data.len().min(xfer as usize);
         if len > 0 && mem.write(e.dma, &data[..len]).is_err() {
             self.ep_out[n].int |= epint::AHBERR;
@@ -603,6 +689,31 @@ impl UsbFunction for Dwc2 {
     fn remote_wakeup(&self) -> bool { self.dctl & dctl::RWUSIG != 0 }
 }
 
+impl Dwc2 {
+    /// Jumperly patch J67: an OUT packet the endpoint takes goes into the receive FIFO, or is NAKed when
+    /// there is no room. A short packet or the last of the count ends the transfer: the endpoint
+    /// NAKs from now on, and the driver is told when it pops the entry behind the packet.
+    fn push_out(&mut self, n: usize, data1: bool, data: &[u8]) -> Handshake {
+        let ((xfer, pkt), mps) = (self.tsiz(n, true), self.mps(n, true));
+        let data = if data.len() > mps { self.ep_out[n].int |= epint::BBLEERR; &data[..mps] } else { data };
+        if !self.fifo.rx_has_room(self.grxfsiz as usize, data.len()) {
+            self.ep_out[n].int |= epint::NAK;
+            self.stats.naks += 1;
+            return Handshake::Nak;
+        }
+        self.fifo.push(RxKind::OutData, n, data1, data);
+        self.set_tsiz(n, true, xfer, pkt - 1);
+        let x = &mut self.ep_out[n];
+        if x.ctl & epctl::EPTYP != epctl::EPTYP_ISO { x.pid = !x.pid; }
+        let done = pkt == 1 || data.len() < mps;
+        if done { x.ctl |= epctl::NAKSTS; self.fifo.push(RxKind::OutDone, n, false, &[]); }
+        self.stats.packets_out += 1;
+        self.stats.bytes_out += data.len() as u64;
+        if self.log { eprintln!("[usb_otg] OUT{} {} bytes DATA{}{}", n, data.len(), data1 as u8, if done { ", transfer complete" } else { "" }); }
+        Handshake::Ack
+    }
+}
+
 impl Device for Dwc2 {
     fn read(&mut self, off: u32) -> u32 {
         use reg::*;
@@ -613,11 +724,10 @@ impl Device for Dwc2 {
                 // control OUT 0's packet size is control IN 0's
                 EPCTL if n == 0 && out => (e.ctl & !3) | (self.ep_in[0].ctl & 3),
                 EPCTL => e.ctl | if n > 0 { (e.pid as u32) << 16 } else { 0 },
-                // TXFE: the TX FIFO is empty between transactions
-                EPINT => e.int | if out { 0 } else { epint::TXFE },
+                EPINT => e.int | if !out && self.txfe(n) { epint::TXFE } else { 0 },
                 EPTSIZ => e.tsiz,
                 EPDMA => e.dma,
-                DTXFSTS if !out => (self.tx_fifo_bytes(n) / 4) as u32,
+                DTXFSTS if !out => (self.tx_fifo_bytes(n) / 4).saturating_sub(self.fifo.tx_words(self.tx_fifo(n))) as u32,
                 _ => 0,
             };
         }
@@ -630,11 +740,13 @@ impl Device for Dwc2 {
             GRSTCTL => self.grstctl,
             GINTSTS => self.gintsts_now(),
             GINTMSK => self.gintmsk,
-            GRXSTSR | GRXSTSP => 0,
+            GRXSTSR => self.fifo.peek(),
+            GRXSTSP => self.pop_rx(),
+            FIFOS..=FIFOS_END => self.read_fifo(),
             GRXFSIZ => self.grxfsiz,
             GNPTXFSIZ => self.gnptxfsiz,
-            // non-periodic TX queue: four free entries, the FIFO empty
-            GNPTXSTS => 4 << 16 | self.gnptxfsiz >> 16,
+            // non-periodic TX queue: four free entries, and the room in the FIFO
+            GNPTXSTS => 4 << 16 | (self.gnptxfsiz >> 16).saturating_sub(self.fifo.tx_words(0) as u32),
             GSNPSID => self.cfg.gsnpsid,
             0x044..=0x050 => self.cfg.ghwcfg[((off - GHWCFG1) / 4) as usize],
             GDFIFOCFG => self.gdfifocfg,
@@ -693,6 +805,7 @@ impl Device for Dwc2 {
             DAINTMSK => self.daintmsk = v,
             DIEPEMPMSK => self.diepempmsk = v & 0xffff,
             PCGCCTL => self.pcgcctl = v,
+            FIFOS..=FIFOS_END => self.write_fifo(((off - FIFOS) >> 12) as usize, v),
             _ => self.ram.write(off, v),
         }
         WriteEffect::NONE
@@ -723,3 +836,5 @@ impl Device for Dwc2 {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod fifo_tests;
