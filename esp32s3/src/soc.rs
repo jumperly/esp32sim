@@ -214,6 +214,7 @@ impl esp_soc::SocBus for SocBus {
         if let Some(link) = old.usb_otg.link.take() { p.usb_otg.stats = old.usb_otg.stats; p.usb_otg.reattach(old.usb_otg.now, link); }
         p.rtc.ram.write(0x38, cause | (cause << 6));
         p.rtc.ram.write(0x98, 0);                       // watchdog disarmed by the reset; the ROM re-arms it
+        p.rtc.after_reset(0x34);                        // Jumperly patch J69
         if p.usb_phy_to_otg() { p.route_usb_phy(); }    // RTC_CNTL_USB_CONF survives the reset, and with it the PHY's owner
         esp_periph::Dispatch::refresh_optional(p, periph::USB_OTG_BLOCK);
         p.i2s0.pcm = old.i2s0.pcm; p.i2s0.frames_out = old.i2s0.frames_out; p.i2s1.pcm = old.i2s1.pcm; p.i2s1.frames_out = old.i2s1.frames_out;   // keep the captured audio continuous
@@ -228,7 +229,8 @@ impl esp_soc::SocBus for SocBus {
         self.periph.misc.log_all = self.debug.has("mmio");
         esp_soc::soft_i2c::SoftI2cBus::reset_soft_i2c(self);   // Jumperly patch J57
         self.power.reset(self.cycles);   // Jumperly patch J69: awake, the radio off
-        self.note_pads();   // Jumperly patch J2: the reset released every pin; report it (J69: but the held ones)
+        self.note_pads();        // Jumperly patch J69: the held pads stay as they are
+        self.note_pin_write();   // Jumperly patch J2: the reset released every other pin; report it
         cause
     }
     fn sw_reset(&self) -> bool { self.periph.rtc.sw_reset }

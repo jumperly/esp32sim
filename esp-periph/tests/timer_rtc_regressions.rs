@@ -53,6 +53,33 @@ fn rtc_watchdog_interrupt_stage_sets_the_documented_raw_bit() {
     }
 }
 
+/// WDT_PAUSE_IN_SLP, bit 9 of WDTCONFIG0 and on by default: IDF v5.5.5 soc/esp32s3/register/soc/rtc_cntl_reg.h:2052,
+/// soc/esp32c3/register/soc/rtc_cntl_reg.h:1642 (Jumperly patch J69).
+#[test]
+fn rtc_watchdog_can_pause_in_deep_sleep() {
+    for (new, base, dig_pwc) in [(RtcCntl::new as fn() -> RtcCntl, 0x98, 0x90), (RtcCntl::new_c3, 0x90, 0x88)] {
+        for pause in [true, false] {
+            let mut rtc = new();
+            rtc.write(base + 0x18, UNLOCK);
+            rtc.write(base + 4, 10);
+            rtc.write(base, RESET_STAGE0 | u32::from(pause) << 9);
+            rtc.tick(6);
+            rtc.write(dig_pwc, 1 << 31);
+            rtc.write(0x18, 1 << 31);
+            assert!(rtc.deep_sleep);
+            rtc.tick(100);
+            assert_eq!(rtc.sw_reset, !pause, "asleep, pause {pause}");
+            if pause {
+                rtc.deep_sleep = false;
+                rtc.tick(3);
+                assert!(!rtc.sw_reset);
+                rtc.tick(1);
+                assert!(rtc.sw_reset, "awake it counts on");
+            }
+        }
+    }
+}
+
 #[test]
 fn s3_watchdog_unlock_address_does_not_unlock_c3() {
     let mut rtc = RtcCntl::new_c3();

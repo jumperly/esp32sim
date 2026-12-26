@@ -180,6 +180,7 @@ impl esp_soc::SocBus for SocBus {
         self.periph.rtc.0.ram.write(0x38, cause | cause << 6);
         // ESP-IDF v5.5.4 esp32/rtc_cntl_reg.h:1615: WDTCONFIG0, not S3's +0x98.
         self.periph.rtc.0.ram.write(0x8c, 0);
+        self.periph.rtc.0.after_reset(0x30);   // Jumperly patch J69
         self.periph.rtc.0.reset_cause = cause;
         self.board.guest_reset(self.cycles, cause);
         self.attach_board_devices();
@@ -189,7 +190,8 @@ impl esp_soc::SocBus for SocBus {
         self.periph.misc.log_all = self.debug.has("mmio");
         esp_soc::soft_i2c::SoftI2cBus::reset_soft_i2c(self);   // Jumperly patch J57
         self.power.reset(self.cycles);   // Jumperly patch J69: awake, the radio off
-        self.note_pads();   // Jumperly patch J28: the reset released every pin; report it (J69: but the held ones)
+        self.note_pads();        // Jumperly patch J69: the held pads stay as they are
+        self.note_pin_write();   // Jumperly patch J28: the reset released every other pin; report it
         cause
     }
     fn sw_reset(&self) -> bool {

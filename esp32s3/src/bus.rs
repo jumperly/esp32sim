@@ -999,8 +999,12 @@ impl SocBus {
     #[inline(never)]
     pub(crate) fn note_pads(&mut self) {
         let asleep = self.power.asleep();
-        if let Some(w) = &mut self.pin_watch { w.set_pads(&self.periph, Pads { held: crate::jumperly::holds(&self.periph, asleep), asleep }); }
-        self.note_pin_write();
+        let pads = Pads { held: crate::jumperly::holds(&self.periph, asleep), asleep };
+        if let Some(w) = self.pin_watch.as_mut().filter(|w| w.pads() != pads) {
+            let first = w.events.len();
+            if w.set_pads(&self.periph, pads, self.pwm_tap.as_ref(), self.cycles) { self.slice_yield = true; self.pin_cut.note(first); }
+            self.note_pin_write();
+        }
     }
 
     /// Jumperly patch J69: the digital domain lost its power, and with it the radio, the PWM outputs and

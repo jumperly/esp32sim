@@ -71,6 +71,13 @@ impl PwmTap {
         }
         any
     }
+
+    /// Jumperly patch J69: the level a pad has on `signal` when its latch closes: the one a running output holds for
+    /// longer (all the time at 0 and 100 %), the idle level of a stopped one; `None` for any other signal.
+    pub fn level(&self, signal: u32) -> Option<bool> {
+        let out = self.last.iter().find(|out| out.signal == signal)?;
+        Some(if out.enabled { out.duty >= 0.5 } else { out.idle_high })
+    }
 }
 
 #[cfg(test)]

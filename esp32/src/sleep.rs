@@ -40,7 +40,9 @@ impl SocBus {
             i2s.clock_enabled = false;
         }
         self.deep_sleep = true;
-        self.fall_asleep();   // Jumperly patch J69
+        // Jumperly patch J69
+        if !self.periph.rtc_peripherals_on() && self.periph.adc.dacs_off() { self.slice_yield = true; }
+        self.fall_asleep();
         self.ext0_wake();
         self.timer_wake();
     }

@@ -12,6 +12,14 @@ mod chip {
     pub const RADIO: (u32, u32, u32) = (0x3ff4_8030, 0xf880_0000, 0x2080_0000);
     /// GPIO4 is TOUCH_PAD0, GPIO18 a digital pad.
     pub const RTC_PAD: u8 = 4;
+    /// RTC_CNTL_STATE0_REG: SLEEP_EN, bit 31.
+    pub const SLEEP: u32 = RTC + 0x18;
+    /// The LEDC with its clock of DPORT, the high-speed timer 0 (5 kHz at 8 bits), the matrix signal of its channel 0
+    /// and the pads' selectors (src/pwm.rs).
+    pub const LEDC: u32 = 0x3ff5_9000;
+    pub const LEDC_TIMER: &[(u32, u32)] = &[(0x3ff0_00c0, 1 << 11), (0x3ff0_00c4, 0), (LEDC + 0x140, 8 | 16_000 << 5 | 1 << 25)];
+    pub const PWM_SIGNAL: u32 = 71;
+    pub const OUT_SEL: u32 = GPIO + 0x530;
     pub const DIGITAL_PAD: u8 = 18;
     pub const DIGITAL_HOLDS_ASLEEP: bool = false;
     /// A wake source the model lacks, in the wake enables: RTC_EXT1_TRIG_EN.
@@ -90,6 +98,25 @@ fn a_pull_of_an_rtc_pad_stays_with_the_rtc_peripherals() {
         chip::sleep(&mut m, 50, 0);
         let shown: Vec<_> = std::mem::take(&mut m.bus.pin_watch.as_mut().unwrap().events).into_iter().map(|(_, pin, s)| (pin, s & 0xffff)).collect();
         assert_eq!(shown, [(4, pull), (18, 0)], "PWC {pwc:#x}");
+    }
+}
+
+/// `dacWrite(25, 128)` (RTC_IO_PAD_DAC1_REG: PDAC1_DAC, XPD_DAC, DAC_XPD_FORCE): the converter goes off with the RTC
+/// peripherals, which ESP-IDF powers down for a timer wake, and stays with them otherwise.
+#[test]
+fn a_dac_is_off_in_deep_sleep_without_the_rtc_peripherals() {
+    for (pwc, off) in [(1 << 20, true), (0, false)] {
+        let mut m = driving();
+        m.bus.write32(0x3ff4_8484, 128 << 19 | 1 << 18 | 1 << 17 | 1 << 10).unwrap();
+        assert_eq!(m.bus.periph.adc.take_dac_changes(), [(25, 1656)]);
+        m.bus.write32(0x3ff4_8080, pwc).unwrap();
+        esp_soc::SocBus::take_slice_yield(&mut m.bus);
+        chip::sleep(&mut m, 50, 0);
+        assert!(esp_soc::SocBus::take_slice_yield(&mut m.bus), "the host is told now");
+        let told = if off { vec![(25, u32::MAX)] } else { vec![] };
+        assert_eq!(m.bus.periph.adc.take_dac_changes(), told, "PWC {pwc:#x}");
+        wake(&mut m);
+        assert!(m.bus.periph.adc.take_dac_changes().is_empty(), "the next program finds it so");
     }
 }
 

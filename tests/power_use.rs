@@ -54,9 +54,17 @@ fn driving() -> chip::Machine {
     m
 }
 
-/// The pads' changes since the last call: the pad, its drive.
-fn changes(m: &mut chip::Machine) -> Vec<(u8, u32)> {
-    std::mem::take(&mut m.bus.pin_watch.as_mut().unwrap().events).into_iter().map(|(_, pin, s)| (pin, s & HIGH)).collect()
+/// The pads' changes since the last call: the pad, its state.
+fn states(m: &mut chip::Machine) -> Vec<(u8, u32)> {
+    std::mem::take(&mut m.bus.pin_watch.as_mut().unwrap().events).into_iter().map(|(_, pin, s)| (pin, s)).collect()
+}
+
+/// The same with no more than the drive.
+fn changes(m: &mut chip::Machine) -> Vec<(u8, u32)> { states(m).into_iter().map(|(pin, s)| (pin, s & HIGH)).collect() }
+
+/// `ledcWrite`: `duty` of 256 on channel 0 of the LEDC.
+fn duty(m: &mut chip::Machine, duty: u32) {
+    for (off, v) in [(0x8, duty << 4), (0xc, 1 << 31), (0, 1 << 2 | 1 << 4)] { m.bus.write32(chip::LEDC + off, v).unwrap(); }
 }
 
 #[test]
@@ -79,6 +87,11 @@ fn the_radio_counts_while_its_power_is_on() {
     m.reboot();
     run(&mut m, 5000);
     assert_eq!(used(&m), (first + second, 0));
+    // the start of the next program changes other bits of the register (`rtc_init`)
+    let v = m.bus.read32(reg).unwrap();
+    m.bus.write32(reg, v ^ 1 << 22).unwrap();
+    run(&mut m, 5000);
+    assert_eq!(used(&m), (first + second, 0), "a crash with the radio on leaves its switches off");
 }
 
 #[test]
@@ -94,6 +107,21 @@ fn deep_sleep_counts_until_the_wake_and_ends_the_radio() {
     let slept = m.bus.cycles() - from;
     run(&mut m, 5000);
     assert_eq!(used(&m), (radio, slept));
+}
+
+/// A watchdog's or a debugger's reset in deep sleep: awake, the request to sleep gone, for the next program sets
+/// other bits of that register.
+#[test]
+fn a_reset_ends_deep_sleep_and_its_request() {
+    let mut m = chip::machine();
+    chip::sleep(&mut m, 1 << 30, 0);
+    m.bus.request_reset(16);
+    m.reboot();
+    let v = m.bus.read32(chip::SLEEP).unwrap();
+    assert_eq!(v & 1 << 31, 0);
+    let (_, slept) = used(&m);
+    run(&mut m, 5000);
+    assert_eq!(used(&m), (0, slept));
 }
 
 #[test]
@@ -118,6 +146,38 @@ fn a_held_pad_keeps_its_state() {
         assert!(changes(&mut m).is_empty(), "GPIO{pad}");
         chip::hold(&mut m, pad, false);
         assert_eq!(changes(&mut m), [(pad, LOW)], "GPIO{pad}");
+    }
+}
+
+/// A PWM output on a pad with a hold (`ledcAttach`, `gpio_hold_en`): the latch keeps the level of its moment, the one
+/// the wave has for longer here, so the host hears of a plain pad. Neither a new duty nor deep sleep, which ends
+/// the PWM, moves it.
+#[test]
+fn a_held_pwm_pad_keeps_a_level() {
+    let pad = PADS[0];
+    let carrying = |states: Vec<(u8, u32)>| states.last().is_some_and(|&(p, s)| p == pad && s >> 16 == chip::PWM_SIGNAL);
+    for (share, level) in [(256, HIGH), (192, HIGH), (64, LOW), (0, LOW)] {
+        let mut m = driving();
+        m.bus.pwm_tap = Some(Default::default());
+        for &(reg, v) in chip::LEDC_TIMER { m.bus.write32(reg, v).unwrap(); }
+        duty(&mut m, share);
+        m.bus.write32(chip::OUT_SEL + 4 * u32::from(pad), chip::PWM_SIGNAL).unwrap();
+        assert!(carrying(states(&mut m)), "duty {share}");
+        chip::hold(&mut m, pad, true);
+        let held = (pad, esp_soc::power::LET_GO | level);
+        assert_eq!(states(&mut m), [held], "duty {share}");
+        duty(&mut m, 256 - share);
+        assert!(states(&mut m).is_empty());
+        chip::hold(&mut m, pad, false);
+        assert!(carrying(states(&mut m)), "the pad is the wave's again");
+        duty(&mut m, share);
+        chip::hold(&mut m, pad, true);
+        assert_eq!(states(&mut m), [held], "duty {share}");
+        chip::sleep(&mut m, 50, 0);
+        wake(&mut m);
+        assert_eq!(states(&mut m), [(PADS[1], esp_soc::power::LET_GO)], "asleep and after the wake");
+        chip::hold(&mut m, pad, false);
+        assert_eq!(states(&mut m), [(pad, esp_soc::power::LET_GO)]);
     }
 }
 

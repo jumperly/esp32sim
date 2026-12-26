@@ -109,7 +109,8 @@ impl JumperlyChip for esp32s3::Machine {
     /// Jumperly patch J69.
     fn power(&self) -> [f64; 5] { crate::chip::power_of(self, &self.bus.power, esp32s3::jumperly::cpu_mhz(&self.bus.periph)) }
 
-    fn take_notes(&mut self) -> Vec<String> { self.bus.sleep_notes.take() }   // Jumperly patch J69
+    /// Jumperly patch J69, in Jumperly mode only.
+    fn take_notes(&mut self) -> Vec<String> { if self.bus.pin_watch.is_some() { self.bus.sleep_notes.take() } else { Vec::new() } }
 
     fn bus_host(&mut self, i2c: bool, spi: bool) {
         self.bus.i2c_host = i2c;

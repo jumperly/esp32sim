@@ -10,6 +10,14 @@ mod chip {
     /// `c6-wifi-home` of the Arduino core 3.3.12): the PHY on, off.
     pub const RADIO: (u32, u32, u32) = (0x600b_0154, 0xfc00_0000, 0x0c00_0000);
     pub const RTC_PAD: u8 = 5;
+    /// PMU_SLP_WAKEUP_CNTL0_REG: SLEEP_REQ, bit 31.
+    pub const SLEEP: u32 = 0x600b_0120;
+    /// The LEDC with its clock of PCR, its timer 0 (1 kHz at 8 bits), the matrix signal of channel 0 and the pads'
+    /// selectors (src/pwm.rs).
+    pub const LEDC: u32 = 0x6000_7000;
+    pub const LEDC_TIMER: &[(u32, u32)] = &[(0x6009_6034, 1), (0x6009_6038, 1 << 22 | 1 << 20), (LEDC + 0xa0, 80_000 << 5 | 8 | 1 << 26)];
+    pub const PWM_SIGNAL: u32 = 0;
+    pub const OUT_SEL: u32 = GPIO + 0x554;
     pub const DIGITAL_PAD: u8 = 18;
     pub const DIGITAL_HOLDS_ASLEEP: bool = true;
     /// A wake source the model lacks, in the wake enables: PMU_EXT1_WAKEUP_EN.

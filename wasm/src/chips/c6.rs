@@ -213,7 +213,7 @@ impl JumperlyChip for esp32c6::Machine {
 
     fn take_notes(&mut self) -> Vec<String> {
         let mut lines = self.bus.notes.as_mut().map(esp32c6::jumperly::Notes::take).unwrap_or_default();
-        lines.extend(self.bus.sleep_notes.take());   // Jumperly patch J69
+        if self.bus.pin_watch.is_some() { lines.extend(self.bus.sleep_notes.take()); }   // Jumperly patch J69
         lines
     }
 

@@ -796,20 +796,26 @@ cores and their clock.
   not in `waiti` / `wfi`, where FreeRTOS leaves it while its tasks wait, nor held in reset. What the
   memory adds with the S3's cache model does not count. `esp32sim_insns` does not tell this: on the
   RISC-V chips it counts the skipped idle time too. The share of a core's time is its work over the time by the
-  clock of `which` 4. The clock is read from the registers. The classic ESP32 runs at it; the S3, the C3 and
-  the C6 run their programs at the full 240 or 160 MHz whatever the guest sets, so there the share a core
-  would have on the chip can come out above 1: take it for 1.
+  clock of `which` 4. The clock is read from the registers. The classic ESP32 runs at it, but at 40 MHz where
+  the guest sets less; the S3, the C3 and the C6 run their programs at the full 240 or 160 MHz whatever the
+  guest sets. So the share a core would have on the chip can come out above 1: take it for 1. On the C3 and
+  the C6 the rest of the quantum in which a core reaches `wfi` counts too, about 0.1 % of an idle core's time.
 - A pad with its hold latch set (`gpio_hold_en`; on the S3 and the C3 RTC_CNTL_PAD_HOLD_REG and
   RTC_CNTL_DIG_PAD_HOLD_REG, on the C6 LP_AON_GPIO_HOLD0_REG, on the classic RTC_IO) shows
   the state it had when it was set, to `esp32sim_pin_state` and in the events of `esp32sim_pin_watch`, until
   `gpio_hold_dis`: through writes to its registers, a software reset and deep sleep. A digital pad of
-  the S3, the C3 and the classic holds in deep sleep with `gpio_deep_sleep_hold_en` only.
+  the S3, the C3 and the classic holds in deep sleep with `gpio_deep_sleep_hold_en` only. A pad held on a PWM
+  output (LEDC, MCPWM) becomes a plain pad at one level, the one the wave has for longer, and hears no more of
+  it. The switches that hold every pad at once (`gpio_force_hold_all`, `rtc_gpio_force_hold_en_all`) are not
+  modelled.
 - Every other pad lets go of its net when the chip falls asleep, and the PWM outputs end. The classic's RTC
-  pads keep the pulls in RTC_IO while the RTC peripherals have power, for an EXT0 wake by a button.
-- Deep sleep wakes by its RTC timer (on the classic by EXT0 too). A sleep with another wake source
-  enabled logs `[emu] deep sleep: only the RTC timer wakes the chip, other wake sources never fire`,
+  pads keep the pulls in RTC_IO while the RTC peripherals have power, for an EXT0 wake by a button, and its DAC
+  goes on then; it is off in a sleep without them (ESP-IDF's for a timer wake) and after it.
+- Deep sleep wakes by its RTC timer (on the classic by EXT0 too). In Jumperly mode a sleep with another wake
+  source enabled logs `[emu] deep sleep: only the RTC timer wakes the chip, other wake sources never fire`,
   and a light sleep, which no chip has here, `[emu] light sleep: not modelled, the sketch stops in
-  esp_light_sleep_start()`: each once per emulator.
+  esp_light_sleep_start()`: each once per emulator. The classic's line, with or without Jumperly mode and once
+  a sleep, is `[emu] deep sleep: only an EXT0 pin or RTC timer wake is modelled, other wake sources never fire`.
 - `esp32sim_reset` is the board's EN, a power-on reset: the RTC domain starts again too, with the cause
   POWERON (`rst:0x1`), its timer from 0 and no pad held. RTC memory keeps its bytes; ESP-IDF
   initialises RTC_DATA_ATTR variables on such a reset. A guest's `esp_restart` keeps the domain.
@@ -818,7 +824,7 @@ cores and their clock.
 holds and the notes on the registers; `wasm/tests/jumperly.rs`
 (`a_sleeping_chip_counts_its_sleep_and_lets_go_of_its_pads`,
 `a_loop_without_a_pause_keeps_one_core_at_work`,
-`the_radio_of_an_idle_station_is_on_for_the_beacons_only`,
+`the_radio_of_a_station_that_has_joined_is_off_but_for_the_beacons`,
 `the_virtual_bluetooth_takes_no_radio_time`, `c6_sleep_note`) with Arduino sketches: `s3-sleeper`,
 `c3-sleeper`, `c6-sleeper` and `esp32-sleeper` sleep for 2 s with one pad held.
 

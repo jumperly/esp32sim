@@ -11,6 +11,13 @@ mod chip {
     /// `wifi-home` of the Arduino core 3.3.12): the PHY on, off.
     pub const RADIO: (u32, u32, u32) = (0x6000_8034, 0xf840_0000, 0x2040_0000);
     pub const RTC_PAD: u8 = 5;
+    /// RTC_CNTL_STATE0_REG: SLEEP_EN, bit 31.
+    pub const SLEEP: u32 = RTC + 0x18;
+    /// The LEDC, its timer 0 (1 kHz at 8 bits off the crystal), the matrix signal of channel 0 and the pads' selectors.
+    pub const LEDC: u32 = 0x6001_9000;
+    pub const LEDC_TIMER: &[(u32, u32)] = &[(LEDC + 0xd0, 3), (LEDC + 0xa0, 40_000 << 4 | 8 | 1 << 25)];
+    pub const PWM_SIGNAL: u32 = 73;
+    pub const OUT_SEL: u32 = GPIO + 0x554;
     pub const DIGITAL_PAD: u8 = 38;
     pub const DIGITAL_HOLDS_ASLEEP: bool = false;
     /// A wake source the model lacks, in the wake enables: RTC_EXT1_TRIG_EN.
