@@ -2,8 +2,8 @@
 //! eboot at 0 and the app at 0x1000, as `elf2bin.py` writes it. The image is the committed
 //! fixture `fixtures/bin/esp8266-blink.bin` next to this workspace (`ESP8266_BLINK_BIN` or
 //! `JUMPERLY_FIXTURES_DIR` point elsewhere).
-use esp8266::{rom, Machine, Stop};
-use emu_core::Core;
+use esp8266::{periph, rom, Machine, Stop};
+use emu_core::{Bus, Core};
 use esp_soc::{RunUntil, SocBus};
 use std::path::PathBuf;
 
@@ -163,4 +163,114 @@ fn an_unmodelled_rom_entry_leaves_a_note_naming_it() {
     for i in 0..100 { m.bus.rom.note(format!("line {i}")); }
     let notes = m.bus.rom.take_notes();
     assert_eq!((notes.len(), notes[0].as_str(), notes[63].as_str()), (rom::NOTES_CAP, "[emu] rom: line 36", "[emu] rom: line 99"));
+}
+
+/// A machine that has booted an image of one segment, `j .` at 0x40100000 (elf2bin.py `write_bin`).
+fn standing_still() -> Machine {
+    let mut m = esp8266::machine([0x5c, 0xcf, 0x7f, 0, 0x11, 0x22], 4 << 20);
+    let code = [0x06, 0xff, 0xff, 0x00];
+    let mut image = vec![0xe9, 1, 3, 0x40, 0x00, 0x00, 0x10, 0x40, 0x00, 0x00, 0x10, 0x40, 4, 0, 0, 0];
+    image.extend(code);
+    while (image.len() + 1) % 16 != 0 { image.push(0); }
+    image.push(code.iter().fold(0xef, |c, b| c ^ b));
+    m.write_flash(0, &image).unwrap();
+    m.boot_rom();
+    assert!(matches!(m.run(100), Stop::MaxInsns), "{:?}", m.bus.rom.halted());
+    assert_eq!(Core::pc(&m.cores[0]), 0x4010_0000, "the image runs");
+    m
+}
+
+/// The ROM function `name` with `args`, as the guest calls it.
+fn rom_call(m: &mut Machine, name: &str, args: &[u32]) -> u32 {
+    let c = &mut m.cores[0];
+    c.set_ar(0, 0x4010_0000);
+    for (i, &a) in args.iter().enumerate() { c.set_ar(2 + i as u8, a); }
+    c.set_pc(rom::addr_of(name));
+    assert!(rom::dispatch(c, &mut m.bus, 1) > 0, "{name}");
+    c.get_ar(2)
+}
+
+/// What `Uart_Init(0)` (0x40003a14) of the boot ROM leaves to an image that sets up no UART of its
+/// own, as `esp8266-hal` does: 115200 baud from 80 MHz, 8N1, one byte is enough for the receive
+/// interrupt and that interrupt is enabled in the UART; U0TXD without its pull-up, and GPIO2 a
+/// second U0TXD (function 4) that keeps its pull-up.
+#[test]
+fn the_rom_leaves_uart0_with_its_receive_interrupt_enabled() {
+    const UART0: u32 = periph::PERIPH_BASE;
+    const IO_MUX: u32 = periph::PERIPH_BASE + 0x800;
+    let mut m = standing_still();
+    let p = &mut m.bus.periph;
+    assert_eq!(p.read32(UART0 + 0x14), 694, "CLKDIV: 80 MHz / 115200");
+    assert_eq!(p.read32(UART0 + 0x20), 3 << 2, "CONF0: 8 data bits, no parity");
+    assert_eq!(p.read32(UART0 + 0x24), 1, "CONF1: RXFIFO_FULL_THRHD 1");
+    assert_eq!(p.read32(UART0 + 0x0c), 1, "INT_ENA: RXFIFO_FULL");
+    assert_eq!(p.read32(IO_MUX + 0x18), 0, "U0TXD: function 0, no pull-up");
+    assert_eq!(p.read32(IO_MUX + 0x38), 1 << 8 | 1 << 7, "GPIO2: function 4 (U0TXD), pull-up");
+    // INTENABLE is 0, so the line alone is what a received byte raises
+    assert_eq!(p.refresh_lines().0 >> 5 & 1, 0);
+    p.uart[0].host_input(b"x");
+    assert_eq!(p.refresh_lines().0 >> 5 & 1, 1, "one byte asks for interrupt 5");
+    assert_eq!(p.read32(UART0), u32::from(b'x'));
+    p.write32(UART0 + 0x10, 1);
+    assert_eq!(p.refresh_lines().0 >> 5 & 1, 0, "read and cleared");
+}
+
+/// The ROM's own calls on a UART: `Uart_Init(1)` sets UART1 up, `uart_div_modify` changes the
+/// divisor and resets the FIFOs, so bytes that wait are gone.
+#[test]
+fn the_roms_uart_calls_set_the_divisor_and_reset_the_fifos() {
+    const UART1: u32 = periph::UART1_BASE;
+    let mut m = standing_still();
+    assert_eq!((m.bus.periph.read32(UART1 + 0x14), m.bus.uart_baud(1)), (0, None), "not set up");
+    rom_call(&mut m, "Uart_Init", &[1]);
+    let p = &mut m.bus.periph;
+    assert_eq!((p.read32(UART1 + 0x14), p.read32(UART1 + 0x20), p.read32(UART1 + 0x24), p.read32(UART1 + 0x0c)), (694, 3 << 2, 1, 1));
+    p.uart[0].host_input(b"lost");
+    assert_eq!(p.read32(periph::PERIPH_BASE + 0x1c) & 0xff, 4, "STATUS RXFIFO_CNT");
+    rom_call(&mut m, "rom_uart_div_modify", &[0, 8333]);
+    let p = &mut m.bus.periph;
+    assert_eq!((p.read32(periph::PERIPH_BASE + 0x14), p.read32(periph::PERIPH_BASE + 0x20)), (8333, 3 << 2));
+    assert_eq!(p.read32(periph::PERIPH_BASE + 0x1c) & 0xff, 0, "the FIFO is empty");
+}
+
+/// A UART's line rate is its divisor's from the clock the chip runs on: twice the 26 MHz crystal
+/// after a reset, which makes the ROM's 694 the known 74880 baud, and 80 MHz once the program has
+/// started the PLL: through the ROM (libphy) or through the internal I2C bus's own register, as
+/// `esp8266-hal`'s reset handler does, which leaves the divisor alone.
+#[test]
+fn the_line_rate_follows_the_pll() {
+    // (block 103, host 4): registers 1 and 2 for a 26 MHz crystal
+    const PLL: [(u32, u32); 2] = [(1, 0x88), (2, 0x91)];
+    let mut m = standing_still();
+    assert_eq!(m.bus.uart_baud(0), Some(74_880));
+    for (reg, v) in PLL { m.bus.write32(0x6000_0d10, 1 << 24 | v << 16 | reg << 8 | 103).unwrap(); }
+    assert_eq!(m.bus.uart_baud(0), Some(80_000_000 / 694));
+    rom_call(&mut m, "rom_uart_div_modify", &[0, 8333]);
+    assert_eq!(m.bus.uart_baud(0), Some(9600));
+    // a chip reset starts from the crystal again
+    m.bus.request_reset(rom::boot::RST_EXT);
+    m.reboot();
+    assert_eq!(m.bus.uart_baud(0), None, "before the ROM has run");
+    m.run(100);
+    assert_eq!(m.bus.uart_baud(0), Some(74_880));
+    for (reg, v) in PLL { rom_call(&mut m, "rom_i2c_writeReg", &[103, 4, reg, v]); }
+    assert_eq!(m.bus.uart_baud(0), Some(80_000_000 / 694));
+}
+
+/// The internal I2C bus by its controller's register, `0x60000d00 + 4 * host`: the ROM's
+/// `rom_i2c_writeReg` (0x400072d8) stores `1 << 24 | value << 16 | register << 8 | block` there,
+/// `rom_i2c_readReg` (0x40007268) the same word without bit 24 and finds the value in bits 16..23;
+/// bit 25 is busy. Both ways reach the same registers.
+#[test]
+fn the_analog_registers_answer_at_their_controllers_register_too() {
+    const HOST4: u32 = 0x6000_0d10;
+    let mut m = standing_still();
+    m.bus.write32(HOST4, 1 << 24 | 0xa5 << 16 | 9 << 8 | 103).unwrap();
+    assert_eq!(m.bus.read32(HOST4).unwrap() >> 25 & 1, 0, "not busy");
+    assert_eq!(rom_call(&mut m, "rom_i2c_readReg", &[103, 4, 9]), 0xa5);
+    rom_call(&mut m, "rom_i2c_writeReg", &[103, 4, 10, 0x3c]);
+    m.bus.write32(HOST4, 10 << 8 | 103).unwrap();
+    assert_eq!(m.bus.read32(HOST4).unwrap() >> 16 & 0xff, 0x3c);
+    m.bus.write32(HOST4 - 4, 10 << 8 | 103).unwrap();
+    assert_eq!(m.bus.read32(HOST4 - 4).unwrap() >> 16 & 0xff, 0, "another host");
 }

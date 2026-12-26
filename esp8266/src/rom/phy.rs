@@ -7,6 +7,7 @@
 //! lsb, data)`; they and the same functions called by name keep the registers as plain storage.
 //! There is no radio: every other slot logs its first call and returns 0.
 use super::{arg, ret, Lx106, SocBus};
+use crate::periph::PERIPH_BASE;
 use emu_core::Bus;
 
 /// Where `phy_get_romfuncs` returns the table (digitake esp8266-emulator src/rom.c:39, its stubs
@@ -90,6 +91,30 @@ pub fn i2c_write_mask(core: &mut Lx106, bus: &mut SocBus) {
     let old = bus.rom.i2c.get(&k).copied().unwrap_or(0);
     bus.rom.i2c.insert(k, (old & !(mask << lsb)) | ((data & mask) << lsb));
     ret(core, bus, 0);
+}
+
+/// Jumperly patch J59: the internal I2C bus's register of each host, `0x60000d00 + 4 * host`, which
+/// the ROM's functions work with (`rom_i2c_writeReg` 0x400072d8, `rom_i2c_readReg` 0x40007268,
+/// github.com/trebisky/esp8266 reverse/bootrom/boot.txt) and a program may write itself.
+pub const I2C_HOSTS: std::ops::Range<u32> = PERIPH_BASE + 0xd00..PERIPH_BASE + 0xd20;
+/// Its bits: the value in 16..23, the register in 8..15, the block in 0..7; bit 24 set writes the
+/// value, clear reads it into bits 16..23. Bit 25 is busy, which is over at once here.
+const I2C_WRITE_BIT: u32 = 1 << 24;
+
+/// The guest stored `w` in the host's register at `addr` (in `I2C_HOSTS`).
+pub fn i2c_register(bus: &mut SocBus, addr: u32, w: u32) {
+    let (block, host, reg) = (w & 0xff, (addr - I2C_HOSTS.start) / 4, w >> 8 & 0xff);
+    if w & I2C_WRITE_BIT != 0 { bus.rom.i2c.insert(key(block, host, reg), (w >> 16) as u8); return; }
+    let v = i2c_value(bus, block, host, reg);
+    bus.periph.write32(addr, w & 0xffff | u32::from(v) << 16);
+}
+
+/// Jumperly patch J59: whether the program has started the PLL, which takes the chip from twice its
+/// 26 MHz crystal to 80 MHz: registers 1 and 2 of block 103, host 4, as libphy sets them through the
+/// ROM and `esp8266-hal` 0.5.1 (src/rtccntl.rs, `CRYSTAL_26MHZ`) through `i2c_register`.
+pub fn pll_80mhz(bus: &SocBus) -> bool {
+    let reg = |r| bus.rom.i2c.get(&key(103, 4, r)).copied();
+    reg(1) == Some(0x88) && reg(2) == Some(0x91)
 }
 
 /// `rom_chip_v5_enable_cca` / `rom_chip_v5_disable_cca` (clear channel assessment) and

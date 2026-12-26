@@ -921,8 +921,12 @@ The Jumperly ABI (`wasm/src/chips/esp8266.rs`, `esp8266/src/jumperly.rs`):
   count (`esp32sim_cycles`) and the RTC counter (0x6000071C) keep going.
 - Console ports 0 (UART0) and 1 (UART1, transmit only: `esp32sim_uart_in` on port 1 takes nothing);
   `esp32sim_uart_pins` follows the IO_MUX functions (0: 1 / 3, or 15 / 13 swapped; 1: 2 / none);
-  `esp32sim_uart_baud` is 80 MHz over the divider the sketch wrote, and 74880 for UART0 before that
-  (the ROM's banner rate).
+  `esp32sim_uart_baud` is the APB clock over CLKDIV. Jumperly patch J59: that clock is 80 MHz once
+  the program has started the PLL (registers 1 and 2 of the internal I2C bus's block 103, through the
+  ROM's `rom_i2c_writeReg` or by the bus's own register 0x60000D10) and twice the 26 MHz crystal
+  before, so the ROM's divider 694 is 74880 baud for its banner and 115200 for a program that starts
+  the PLL and leaves the divider (`esp8266-hal`). UART0 is as the ROM's `Uart_Init` leaves it: the
+  divider, 8 data bits, a receive threshold of 1 with its interrupt enabled, GPIO2 on U0TXD.
 - **PWM from the software waveform.** The chip has no PWM block: `analogWrite`, `tone` and `Servo`
   toggle pins from the FRC1 NMI. An output whose edges follow the timer (within 20 us of FRC1 running
   out) and repeat for 4 periods within 1 % in length and duty, between 40 Hz and 100 kHz, becomes a

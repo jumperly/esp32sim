@@ -323,6 +323,7 @@ impl SocBus {
         if self.in_round && (a == FRC1_LOAD || a == FRC1_CTRL) { self.frc1_rearmed = true; }
         if a == SPI0_CMD && w != 0 { self.spi0_command(w); }
         if a == SPI1_CMD { self.spi1_transfer(); }
+        if crate::rom::phy::I2C_HOSTS.contains(&a) { crate::rom::phy::i2c_register(self, a, w); }   // Jumperly patch J59
         if self.jumperly_hooks() { self.note_pin_write(a, w); }   // Jumperly patch J29
         if let Some(cause) = self.periph.reset.take() { self.chip_reset(cause); }
     }
