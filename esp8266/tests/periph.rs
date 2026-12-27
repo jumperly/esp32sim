@@ -265,9 +265,10 @@ fn exc_fixture_dumps_and_restarts() {
 }
 
 /// `esp8266-sleep`: `ESP.deepSleep(2e6)` 1 s after the start. The SDK programs the RTC sleep timer
-/// and enters deep sleep; when the timer runs out the RTC pulls GPIO16 low for 100 us. Wired to
-/// RST, that pulse resets the chip (the test does what the wire would: an external reset), which
-/// the ROM reports as DEEPSLEEP_RESET and the SDK, from its RTC record, as REASON_DEEP_SLEEP_AWAKE.
+/// and enters deep sleep; when the timer runs out the RTC pulls GPIO16 low, and it stays low until
+/// the chip is reset. Wired to RST, that level resets the chip (the test does what the wire would:
+/// an external reset), which the ROM reports as DEEPSLEEP_RESET and the SDK, from its RTC record,
+/// as REASON_DEEP_SLEEP_AWAKE.
 #[test]
 fn sleep_fixture_wakes_through_gpio16_to_rst() {
     let mut m = machine("esp8266-sleep");
@@ -279,15 +280,16 @@ fn sleep_fixture_wakes_through_gpio16_to_rst() {
     let slept = (until - entered) as f64 / periph::CPU_HZ as f64;
     assert!((slept - 2.0).abs() < 0.01, "{slept}");
     let insns = m.insns();
-    run(&mut m, until as f64 / periph::CPU_HZ as f64 + 0.001, false);
+    run(&mut m, until as f64 / periph::CPU_HZ as f64 + 0.05, false);
     assert!(m.insns() - insns < 100, "the core is off: {} instructions", m.insns() - insns);
     let pulse: Vec<(u64, bool)> = m.bus.take_gpio_events().iter().filter(|e| e.1 == 16).map(|e| (e.0, e.2)).collect();
-    assert_eq!(pulse, [(until, false), (until + 100 * US, true)]);
-    assert_eq!(m.bus.gpio_output() >> 16, 1);
+    assert_eq!(pulse, [(until, false)], "low until a reset, however slowly RST follows it");
+    assert_eq!(m.bus.gpio_output() >> 16, 0);
     assert!(m.bus.deep_sleep(), "no wire to RST: it sleeps on");
     m.bus.request_reset(boot::RST_EXT);
     m.reboot();
-    run(&mut m, until as f64 / periph::CPU_HZ as f64 + 0.5, false);
+    assert!(!m.bus.deep_sleep());
+    run(&mut m, until as f64 / periph::CPU_HZ as f64 + 0.55, false);
     let text = uart0(&m);
     assert!(m.bus.rom.unknown.is_empty(), "{:?}", unknown(&m));
     assert!(text.contains("wake=Power On\n"), "{text}");

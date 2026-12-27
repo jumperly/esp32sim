@@ -475,17 +475,14 @@ const RTC_WAKE_TIMER: u32 = 1 << 3;
 const RTC_POWER_DOWN: u32 = 0x740;
 const RTC_COUNTER: u32 = 0x71C;
 const RTC_WAKE: u32 = 0x728;
-/// How long the RTC pulls GPIO16 (XPD_DCDC) low when the deep-sleep timer runs out: model
-/// choice (design §3); wired to RST, the pulse resets the chip.
-pub const WAKE_PULSE_CYCLES: u64 = 100 * CPU_HZ / 1_000_000;
 
-/// A deep sleep: the digital domain is off; the RTC timer ends it with a low pulse on GPIO16.
+/// A deep sleep: the digital domain is off; the RTC timer ends it by pulling GPIO16 (XPD_DCDC) low.
+/// Wired to RST, that resets the chip, however long RST takes to follow: the pin stays low until the
+/// reset (model choice, docs/esp8266.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeepSleep {
-    /// the cycle the timer runs out (`None`: no timer, `deepSleep(0)`)
+    /// the cycle the timer runs out (`None`: no timer, `deepSleep(0)`, or it has run out)
     pub until: Option<u64>,
-    /// the end of the GPIO16 pulse, while it lasts
-    pub pulse_end: Option<u64>,
 }
 
 /// The RTC block (0x700..0x7FF; esp8266_peri.h:170-174). Register memory, except: 0x71C, the
@@ -1029,7 +1026,7 @@ impl Peripherals {
         self.wdev.txq.clear();   // Jumperly patch J62
         self.wdev.tx_until = u64::MAX;
         self.pulses = 0;
-        self.rtc.sleep = Some(DeepSleep { until, pulse_end: None });
+        self.rtc.sleep = Some(DeepSleep { until });
         self.gpio.set_xpd(Some(true), self.now);
     }
 
@@ -1066,7 +1063,7 @@ impl Peripherals {
 
     /// The cycle of the next timer, watchdog or deep-sleep event (u64::MAX: none).
     pub fn next_event(&self) -> u64 {
-        let sleep = self.rtc.sleep.map_or(u64::MAX, |s| s.pulse_end.or(s.until).unwrap_or(u64::MAX));
+        let sleep = self.rtc.sleep.and_then(|s| s.until).unwrap_or(u64::MAX);
         self.frc1.next.min(self.frc2.next).min(self.wdt.next()).min(self.wdev.timer1.unwrap_or(u64::MAX)).min(self.wdev.tx_until).min(sleep)
     }
 
@@ -1089,18 +1086,9 @@ impl Peripherals {
         if reset { self.reset = Some(RST_WDT); }
         self.wdev.advance(now);
         self.wdev.advance_tx(now);   // Jumperly patch J62
-        if let Some(mut s) = self.rtc.sleep {
-            if let Some(end) = s.pulse_end.filter(|&e| e <= now) {
-                s.pulse_end = None;
-                self.gpio.set_xpd(Some(true), end);
-            }
-            if let Some(at) = s.until.filter(|&t| t <= now) {
-                s.until = None;
-                self.gpio.set_xpd(Some(false), at);
-                s.pulse_end = Some(at + WAKE_PULSE_CYCLES);
-                if s.pulse_end.unwrap() <= now { s.pulse_end = None; self.gpio.set_xpd(Some(true), at + WAKE_PULSE_CYCLES); }
-            }
-            self.rtc.sleep = Some(s);
+        if let Some(at) = self.rtc.sleep.and_then(|s| s.until).filter(|&t| t <= now) {
+            self.rtc.sleep = Some(DeepSleep { until: None });
+            self.gpio.set_xpd(Some(false), at);
         }
         true
     }

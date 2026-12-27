@@ -377,8 +377,8 @@ impl SocBus {
     /// Whether the chip is in deep sleep.
     pub fn deep_sleep(&self) -> bool { self.periph.rtc.sleep.is_some() }
 
-    /// When the deep-sleep timer runs out (it then pulls GPIO16 low for
-    /// `periph::WAKE_PULSE_CYCLES`); `None` when awake, after it ran out, or with no timer.
+    /// When the deep-sleep timer runs out (it then pulls GPIO16 low until the chip is reset);
+    /// `None` when awake, after it ran out, or with no timer.
     pub fn deep_sleep_until(&self) -> Option<u64> { self.periph.rtc.sleep.and_then(|s| s.until) }
 
     /// The boot mode at reset release: the host's `--strap`, or the strapping pins' levels, which
