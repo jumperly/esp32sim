@@ -4383,3 +4383,49 @@ fn the_virtual_bluetooth_takes_no_radio_time() {
         assert_eq!(power_ms(&e, 0, mhz), 0.0, "{chip}");
     }
 }
+
+// ------------------------------------------------------------------ Jumperly patch J75: the ESP8266's radio, deep sleep, the pads
+
+/// The sketch `esp8266-sleeper` with the SDK of the Arduino core. The radio has its power for the first milliseconds
+/// of the start and from `WiFi.mode(WIFI_STA)` to `WiFi.forceSleepBegin()`: `WiFi.mode(WIFI_OFF)` alone leaves it on.
+/// In deep sleep the pads that the sketch left driven and its PWM let go of their nets, GPIO16 stays high until the
+/// timer runs out, and the chip sleeps on until something resets it.
+#[test]
+fn an_esp8266_counts_its_radio_and_its_sleep_and_lets_go_of_its_pads() {
+    take_native_log();
+    let pads = |e: &Emu| [2, 4, 5, 12, 16].map(|pin| (unsafe { esp32sim_pin_state(e.0, pin) }) & (OUT | ENABLE));
+    let ms = |e: &Emu| [0, 1].map(|which| power_ms(e, which, ESP8266_MHZ));
+    let work = |e: &Emu| (unsafe { esp32sim_power(e.0, 2) }) / (ESP8266_MHZ as f64 * 1000.0);
+    let mut e = Emu::boot_esp8266("sleeper");
+    let (_, text) = run_chip(&mut e, ESP8266_MHZ, 0, 100_000, "idle");
+    assert!(text.contains("wake=Power On"), "{text}");
+    let (from, worked) = (e.cycles(), work(&e));
+    run_chip(&mut e, ESP8266_MHZ, 0, 1_000_000, "radio");
+    let start = ms(&e)[0];
+    assert!((2.0..10.0).contains(&start), "{start} ms");
+    let waiting = (work(&e) - worked) * (ESP8266_MHZ * 1000) as f64 / (e.cycles() - from) as f64;
+    assert!(waiting < 0.02, "delay() leaves the core to wait: {waiting}");
+    assert_eq!([4, 5].map(|which| unsafe { esp32sim_power(e.0, which) }), [80.0, 0.0]);
+    run_chip(&mut e, ESP8266_MHZ, 0, 2_000_000, "off");
+    run_chip(&mut e, ESP8266_MHZ, 0, 1_000_000, "sleep");
+    let radio = ms(&e)[0] - start;
+    assert!((1250.0..1500.0).contains(&radio), "{radio} ms from the mode to the end of the 250 ms after it");
+    assert_eq!(pads(&e), [ENABLE, OUT | ENABLE, ENABLE, ENABLE, 0]);
+    assert!(pwm_events(&mut e).last().is_some_and(|w| w.1 == 12 && w.2));
+
+    let (_, text) = run_chip(&mut e, ESP8266_MHZ, 0, 1_100_000, "");                       // the SDK sleeps 100 ms after the call
+    assert_eq!((text.trim(), pads(&e)), ("", [0, 0, 0, 0, OUT | ENABLE]));
+    assert!(pwm_events(&mut e).last().is_some_and(|w| w.1 == 12 && !w.2));
+    let asleep = ms(&e)[1];
+    assert!((995.0..1005.0).contains(&asleep), "{asleep} ms");
+    run_chip(&mut e, ESP8266_MHZ, 0, 1_500_000, "");
+    assert_eq!((ms(&e)[1] - asleep, pads(&e)), (1500.0, [0, 0, 0, 0, ENABLE]), "GPIO16 is low and nothing resets the chip");
+
+    assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);
+    let (_, text) = run_chip(&mut e, ESP8266_MHZ, 0, 100_000, "idle");
+    assert!(text.contains("wake=Deep-Sleep Wake"), "{text}");
+    run_chip(&mut e, ESP8266_MHZ, 0, 100_000, "");
+    let after = ms(&e);
+    assert_eq!((after[1] - asleep, pads(&e)), (1500.0, [ENABLE, OUT | ENABLE, ENABLE, ENABLE, 0]));
+    assert!((2.0..10.0).contains(&(after[0] - radio - start)), "{after:?}: the start");
+}

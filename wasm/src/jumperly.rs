@@ -241,12 +241,12 @@ pub unsafe extern "C" fn esp32sim_reset_cause(e: *mut Emu, cause: u32) -> u32 {
     1
 }
 
-/// Jumperly patch J69: what the chip's supply current depends on. `which` 0 and 1 are cycles since the
+/// Jumperly patch J69, J75: what the chip's supply current depends on. `which` 0 and 1 are cycles since the
 /// machine was made (as `esp32sim_cycles`): the time with the radio's power on (ESP-IDF turns it on to
 /// receive and to transmit), the time in deep sleep. 2 and 3: what cores 0 and 1 have worked and not
 /// waited for an interrupt, in cycles of the CPU's clock. 4: that clock, MHz, as the guest has set it;
-/// the S3, the C3 and the C6 run at their full clock all the same (docs/wasm.md). 0 for the ESP8266,
-/// for another `which` and for a chip without the Jumperly ABI.
+/// the S3, the C3 and the C6 run at their full clock all the same (docs/wasm.md). 0 for another `which`
+/// and for a chip without the Jumperly ABI.
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access.

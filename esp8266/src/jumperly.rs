@@ -10,6 +10,7 @@ use crate::bus::SocBus;
 use crate::periph::{Peripherals, DPORT_BASE, IO_MUX_OFFSET, PERIPH_BASE};
 use crate::pwm::PwmOut;
 use crate::soft_i2c::{HostFn, SoftI2c};
+use esp_soc::power::LET_GO;
 
 /// GPIO0..GPIO16 (GPIO6..11 are the flash pins inside the module).
 pub const PINS: usize = 17;
@@ -59,6 +60,18 @@ const GP16_PULLDOWN: u32 = 1 << 3;
 const IOSWAP: u32 = DPORT_BASE + 0x28;
 const IOSWAPU0: u32 = 1 << 2;
 
+/// Jumperly patch J75: the switches of the radio's power in the RTC block, a register that no document names and
+/// that looks like the ancestor of the ESP32's RTC_CNTL_ANA_CONF_REG. The NONOS SDK writes 0xfe00_0000 for a
+/// radio in use, 0xd600_0000 for modem sleep (the start of a sketch without Wi-Fi, `WiFi.forceSleepBegin()`) and 0
+/// before deep sleep; 0xf000_0000 and 0xf200_0000 come on the way up (traced under `esp8266-sleeper`).
+const RTC_ANA: u32 = PERIPH_BASE + 0x710;
+const RF_POWER: u32 = 1 << 29 | 1 << 27;
+/// The write that starts a sleep (`Peripherals::enter_deep_sleep`).
+const RTC_SLEEP: u32 = PERIPH_BASE + 0x708;
+
+/// Jumperly patch J75: the CPU's clock, MHz.
+pub fn cpu_mhz(p: &Peripherals) -> u32 { if p.cpu2x() { 160 } else { 80 } }
+
 /// The IO_MUX function of GPIO`pin` (0..15).
 fn function(p: &Peripherals, pin: usize) -> u32 {
     let mux = p.io_mux.read(PERIPH_BASE + 0x800 + IO_MUX_OFFSET[pin]);
@@ -90,9 +103,10 @@ pub fn signal(p: &Peripherals, pin: usize) -> u32 {
 /// The drive state of `pin` (0..=16). The pads have no input enable of their own (esp8266_peri.h
 /// lists none): the input is always on. GPIO0..15 have no pull-down (the IO_MUX bit 6 is not a
 /// pad pull on this chip; Arduino offers INPUT_PULLDOWN_16 only), GPIO16 has no pull-up. In deep
-/// sleep the RTC drives GPIO16 (XPD_DCDC).
+/// sleep the RTC drives GPIO16 (XPD_DCDC) and the others let go.
 pub fn pin_state(p: &Peripherals, pin: usize) -> u32 {
     let g = &p.gpio;
+    if pin < 16 && g.xpd.is_some() { return LET_GO; }   // Jumperly patch J75
     let mut s = state::INPUT_ENABLE;
     if pin < 16 {
         let bit = 1 << pin;
@@ -199,8 +213,10 @@ pub struct HostState {
     pub round_events: Option<usize>,
 }
 
-/// The guest's open-drain drive: GPIO0..15 with ENABLE set and OUT clear are driven low.
-fn driven_low(p: &Peripherals) -> u64 { u64::from(p.gpio.enable & !p.gpio.out & 0xffff) }
+/// The guest's open-drain drive: GPIO0..15 with ENABLE set and OUT clear are driven low, but in deep sleep.
+fn driven_low(p: &Peripherals) -> u64 {
+    if p.gpio.xpd.is_some() { 0 } else { u64::from(p.gpio.enable & !p.gpio.out & 0xffff) }
+}
 
 /// Jumperly patch J57: no soft I2C pairs; `Wire` takes its pins from GPIO0..15 (`GPES`, `GPEC`), and
 /// without controllers `sda | scl << 8` is the bus.
@@ -247,6 +263,19 @@ impl SocBus {
             WDEV_TX_START if v & 1 << 31 != 0 && !self.jumperly.wifi_noted => {
                 self.jumperly.wifi_noted = true;
                 self.jumperly.notes.push(WIFI_NOTE);
+            }
+            _ => {}
+        }
+    }
+
+    /// Jumperly patch J75: a write to the RTC block, for what the supply of the chip depends on
+    /// (`esp_soc::power`): the radio, and deep sleep, which ends it and the PWM outputs.
+    pub(crate) fn note_power(&mut self, addr: u32, v: u32) {
+        match addr {
+            RTC_ANA => self.power.radio(v & RF_POWER == RF_POWER, self.cycles),
+            RTC_SLEEP if self.deep_sleep() && !self.power.asleep() => {
+                self.power.fall_asleep(self.cycles);
+                if let Some(d) = &mut self.pwm_tap { if d.reset(self.cycles) { self.slice_yield = true; } }
             }
             _ => {}
         }

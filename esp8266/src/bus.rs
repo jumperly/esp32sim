@@ -139,6 +139,8 @@ pub struct SocBus {
     /// answer (another pin of this chip on the same net) before the guest reads it.
     pub(crate) pin_cut: bool,
     pub jumperly: crate::jumperly::HostState,
+    /// Jumperly patch J75: the time with the radio on and in deep sleep.
+    pub power: esp_soc::power::PowerUse,
     /// Jumperly patch J45: the 4 KiB flash sectors the guest programmed or erased since the host
     /// last took them (`flash_write`, `flash_erase_sector`, `flash_erase_block`, SPI0's CE), for
     /// the host to save. The host's load (`write_flash`) marks none; a reset keeps them, as it
@@ -167,6 +169,7 @@ impl SocBus {
             sw_reset: false, reset_kind: ResetKind::Jump, strap: None, strap_kept: false, spi_host: false, host_event: false, clock_half: 0, lines: 0,
             debug: Default::default(), in_round: false, frc1_rearmed: false, code_ver: vec![0; CODE_PAGES],
             pin_watch: None, pwm_tap: None, soft_i2c: None, slice_yield: false, pin_cut: false, jumperly: Default::default(),   // Jumperly patch J29, J35
+            power: Default::default(),
             flash_sectors: Default::default(),   // Jumperly patch J45
         }
     }
@@ -324,6 +327,7 @@ impl SocBus {
         if a == SPI0_CMD && w != 0 { self.spi0_command(w); }
         if a == SPI1_CMD { self.spi1_transfer(); }
         if crate::rom::phy::I2C_HOSTS.contains(&a) { crate::rom::phy::i2c_register(self, a, w); }   // Jumperly patch J59
+        if a >> 8 == 0x60_0007 { self.note_power(a, w); }   // Jumperly patch J75
         if self.jumperly_hooks() { self.note_pin_write(a, w); }   // Jumperly patch J29
         if let Some(cause) = self.periph.reset.take() { self.chip_reset(cause); }
     }

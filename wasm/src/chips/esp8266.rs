@@ -57,6 +57,8 @@ impl JumperlyChip for ::esp8266::Machine {
     fn spi_pads(&self, host: u8) -> [Option<u8>; 3] { if u32::from(host) == HSPI_HOST { self.bus.spi_pads() } else { [None; 3] } }
     fn uart_baud(&self, port: u8) -> Option<u32> { self.bus.uart_baud(port) }
 
+    fn power(&self) -> [f64; 5] { crate::chip::power_of(self, &self.bus.power, ::esp8266::jumperly::cpu_mhz(&self.bus.periph)) }
+
     /// UART0 takes what fits in its FIFO; UART1 has no receiver on the module and takes nothing.
     fn uart_in(&mut self, port: u32, data: &[u8]) -> Option<u32> {
         match port {
