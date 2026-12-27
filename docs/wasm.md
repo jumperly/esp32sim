@@ -806,9 +806,10 @@ sleep, the work of the cores and their clock.
   for a joined station. The clocks of the PHY tell less: the start of every sketch leaves them on on
   the S3 and the C3. Transmitting is not told from receiving.
 - On the ESP8266 the switches are bits 27 and 29 of RTC 0x6000_0710, which no document names
-  ([esp8266.md](esp8266.md#model-choices)). The NONOS SDK turns them on for 5 ms at the start of a sketch and
-  from `WiFi.mode(WIFI_STA)`, `WiFi.begin()`, a scan or an access point to `WiFi.forceSleepBegin()`; no
-  station connects there, so the radio of one that looks for its network stays on.
+  ([esp8266.md](esp8266.md#model-choices)). The NONOS SDK turns them on at the start, until the sketch first
+  waits in `delay()`, and from `WiFi.mode(WIFI_STA)`, `WiFi.begin()`, a scan or an access point to
+  `WiFi.forceSleepBegin()`; no station connects there, so the radio of one that looks for its network
+  stays on.
 - The virtual Bluetooth controller stands in above the PHY, so a sketch that advertises or scans with it
   gets no radio time.
 - A core works while it runs instructions, each at the price of `esp32sim_set_approximate_jit_timing`, and
