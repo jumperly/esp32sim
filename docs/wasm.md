@@ -788,13 +788,13 @@ reset keeps; on the classic 25.00, 60.00, -10.56, -17.78, 123.89 and 36.67.
 
 ## Supply current, sleep and held pads
 
-Jumperly patch J69, on the S3, the C3, the C6 and the classic ESP32. A host that models what the board
-is supplied from needs what the current of the chip depends on most: the radio, deep sleep, the work of the
-cores and their clock.
+Jumperly patch J69, on the S3, the C3, the C6 and the classic ESP32, and J75 on the ESP8266. A host that
+models what the board is supplied from needs what the current of the chip depends on most: the radio, deep
+sleep, the work of the cores and their clock.
 
 | Export | Contract |
 | --- | --- |
-| `esp32sim_power(e, which)` | Since the machine was made, `which` 0 and 1 on the clock of `esp32sim_cycles`: 0 the time the radio had its power, 1 the time in deep sleep. 2 and 3: the work of cores 0 and 1, in cycles of the CPU's clock. 4: that clock now, MHz. A chip reset keeps the counts. 0 for the ESP8266, another `which` and a chip without the Jumperly ABI. Take the difference between two calls. |
+| `esp32sim_power(e, which)` | Since the machine was made, `which` 0 and 1 on the clock of `esp32sim_cycles`: 0 the time the radio had its power, 1 the time in deep sleep. 2 and 3: the work of cores 0 and 1, in cycles of the CPU's clock. 4: that clock now, MHz. A chip reset keeps the counts. 0 for another `which` and a chip without the Jumperly ABI. Take the difference between two calls. |
 
 - The radio's time goes by the power switches of its analog part, RTC_CNTL_RFRX_PBUS_PU and
   RTC_CNTL_TXRF_I2C_PU of RTC_CNTL_ANA_CONF_REG (0x6000_8034, the classic's 0x3ff4_8030), on the C6
@@ -805,14 +805,19 @@ cores and their clock.
   by a timer of the MAC that is not modelled. A host that wants the current of the beacons adds it itself
   for a joined station. The clocks of the PHY tell less: the start of every sketch leaves them on on
   the S3 and the C3. Transmitting is not told from receiving.
+- On the ESP8266 the switches are bits 27 and 29 of RTC 0x6000_0710, which no document names
+  ([esp8266.md](esp8266.md#model-choices)). The NONOS SDK turns them on at the start, until the sketch first
+  waits in `delay()`, and from `WiFi.mode(WIFI_STA)`, `WiFi.begin()`, a scan or an access point to
+  `WiFi.forceSleepBegin()`; no station connects there, so the radio of one that looks for its network
+  stays on.
 - The virtual Bluetooth controller stands in above the PHY, so a sketch that advertises or scans with it
   gets no radio time.
 - A core works while it runs instructions, each at the price of `esp32sim_set_approximate_jit_timing`, and
   not in `waiti` / `wfi`, where FreeRTOS leaves it while its tasks wait, nor held in reset. What the
   memory adds with the S3's cache model does not count. `esp32sim_insns` does not tell this: on the
   RISC-V chips it counts the skipped idle time too. The share of a core's time is its work over the time by the
-  clock of `which` 4. The clock is read from the registers. The classic ESP32 runs at it, but at 40 MHz where
-  the guest sets less; the S3, the C3 and the C6 run their programs at the full 240 or 160 MHz whatever the
+  clock of `which` 4. The clock is read from the registers. The ESP8266 runs at it (80 MHz, 160 with CPU2X).
+  The classic ESP32 does too, but at 40 MHz where the guest sets less; the S3, the C3 and the C6 run their programs at the full 240 or 160 MHz whatever the
   guest sets. So the share a core would have on the chip can come out above 1: take it for 1. On the C3 and
   the C6 the rest of the quantum in which a core reaches `wfi` counts too, about 0.1 % of an idle core's time.
 - A pad with its hold latch set (`gpio_hold_en`; on the S3 and the C3 RTC_CNTL_PAD_HOLD_REG and
@@ -823,7 +828,8 @@ cores and their clock.
   output (LEDC, MCPWM) becomes a plain pad at one level, the one the wave has for longer, and hears no more of
   it. The switches that hold every pad at once (`gpio_force_hold_all`, `rtc_gpio_force_hold_en_all`) are not
   modelled.
-- Every other pad lets go of its net when the chip falls asleep, and the PWM outputs end. The classic's RTC
+- Every other pad lets go of its net when the chip falls asleep, and the PWM outputs end; on the ESP8266,
+  which holds none, all but GPIO16. The classic's RTC
   pads keep the pulls in RTC_IO while the RTC peripherals have power, for an EXT0 wake by a button, and its DAC
   goes on then; it is off in a sleep without them (ESP-IDF's for a timer wake) and after it.
 - Deep sleep wakes by its RTC timer (on the classic by EXT0 too). In Jumperly mode a sleep with another wake
@@ -841,7 +847,9 @@ holds and the notes on the registers; `wasm/tests/jumperly.rs`
 `a_loop_without_a_pause_keeps_one_core_at_work`,
 `the_radio_of_a_station_that_has_joined_is_off_but_for_the_beacons`,
 `the_virtual_bluetooth_takes_no_radio_time`, `c6_sleep_note`) with Arduino sketches: `s3-sleeper`,
-`c3-sleeper`, `c6-sleeper` and `esp32-sleeper` sleep for 2 s with one pad held.
+`c3-sleeper`, `c6-sleeper` and `esp32-sleeper` sleep for 2 s with one pad held. The ESP8266 has its own two:
+`esp8266/tests/power_use.rs` and `an_esp8266_counts_its_radio_and_its_sleep_and_lets_go_of_its_pads` with the
+sketch `esp8266-sleeper`.
 
 ## ADC pads
 

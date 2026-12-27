@@ -64,9 +64,8 @@ pub(crate) trait JumperlyChip {
     fn bus_pending(&self) -> bool { false }
     /// I2S controller `port` for the host's receive side (J17), None when the chip has no host I2S.
     fn i2s(&mut self, port: u32) -> Option<&mut esp_periph::I2s> { let _ = port; None }
-    /// Jumperly patch J69: what the supply current depends on, by the `which` of `esp32sim_power` (`power_of`);
-    /// zeros for a chip without the model (the ESP8266).
-    fn power(&self) -> [f64; 5] { [0.0; 5] }
+    /// Jumperly patch J69, J75: what the supply current depends on, by the `which` of `esp32sim_power` (`power_of`).
+    fn power(&self) -> [f64; 5];
     /// Elapsed cycles the device models have not seen yet.
     fn pending_cycles(&self) -> u64 { 0 }
     /// Deliver the bus's deferred device time; the cycle count after it.

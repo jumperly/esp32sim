@@ -356,30 +356,31 @@ pub struct Gpio {
 const RTC_CALIB_VALUE: u32 = (1 << 31) | (26 * 256 * 1_000_000 / RTC_HZ) as u32;
 
 impl Gpio {
-    /// The levels the chip drives: (pins driven, levels). An open-drain pin drives only its 0.
+    /// The levels the chip drives: (pins driven, levels). An open-drain pin drives only its 0. In deep sleep
+    /// GPIO0..15 have no power and drive nothing (Jumperly patch J75).
     fn drive(&self) -> (u32, u32) {
         let od = self.pin.iter().enumerate().fold(0, |m, (p, &c)| m | u32::from(c & PIN_OPEN_DRAIN != 0) << p);
         let mut driven = self.enable & 0xffff & !(od & self.out);
         let mut level = self.out & 0xffff;
         match self.xpd {
-            Some(l) => { driven |= 1 << 16; level |= u32::from(l) << 16; }
+            Some(l) => { driven = 1 << 16; level = u32::from(l) << 16; }
             None if self.gp16[1] & 1 != 0 => { driven |= 1 << 16; level |= (self.gp16[0] & 1) << 16; }
             None => {}
         }
         (driven, level & driven)
     }
     /// The output levels the chip drives high: GPIO_OUT & GPIO_ENABLE for GPIO0..15, bit 16 for
-    /// GPIO16 (its RTC output when enabled, or the XPD_DCDC level in deep sleep).
+    /// GPIO16 (its RTC output when enabled, or the XPD_DCDC level in deep sleep, when the others let go).
     pub fn output(&self) -> u32 {
-        let gp16 = self.xpd.unwrap_or(self.gp16[1] & 1 != 0 && self.gp16[0] & 1 != 0);
-        (self.out & self.enable & 0xffff) | u32::from(gp16) << 16
+        if let Some(l) = self.xpd { return u32::from(l) << 16; }
+        (self.out & self.enable & 0xffff) | (self.gp16[1] & self.gp16[0] & 1) << 16
     }
     /// Re-derive the pad levels; edges and levels set the interrupt status of their pins.
     pub(crate) fn update_levels(&mut self) {
         let (driven, out) = self.drive();
         let host = self.host_driven & !driven;
         let floating = !(driven | host) & 0x1_ffff;
-        let up = self.pullup & 0xffff;
+        let up = if self.xpd.is_some() { 0 } else { self.pullup & 0xffff };
         let down = if self.gp16[3] & GP16_PULLDOWN != 0 { 1 << 16 } else { 0 };
         let level = out | (self.host_level & host) | (floating & up) | (self.level & floating & !up & !down);
         let (rose, fell) = (level & !self.level, !level & self.level);
@@ -1016,8 +1017,8 @@ impl Peripherals {
         }
     }
 
-    /// The digital domain powers down: its timers and the watchdog stop, and the RTC drives
-    /// GPIO16 (XPD_DCDC) high until its timer runs out at `until`.
+    /// The digital domain powers down: its timers and the watchdog stop, GPIO0..15 let go, and the RTC
+    /// drives GPIO16 (XPD_DCDC) high until its timer runs out at `until`.
     pub fn enter_deep_sleep(&mut self, until: Option<u64>) {
         self.frc1.next = u64::MAX;
         self.frc2.next = u64::MAX;
