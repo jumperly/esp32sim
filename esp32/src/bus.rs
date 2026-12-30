@@ -194,7 +194,7 @@ impl SocBus {
     }
     /// Jumperly patch J28: the power-on reset samples the strapping pins from the circuit too. Until
     /// the first instruction runs (the ROM reads GPIO_STRAP_REG first thing) the host's inputs
-    /// re-latch the strap; afterwards only a chip reset does (`reboot`). Without a host circuit
+    /// re-latch the strap; afterwards only a system reset does (`reboot`). Without a host circuit
     /// (no pin watch) the strap stays the board's wiring.
     pub(crate) fn sample_power_on_strap(&mut self) {
         if self.cycles == 0 && self.pin_watch.is_some() {
@@ -1636,6 +1636,27 @@ mod tests {
         b.gpio_release_input(0);
         b.reboot([0; 6]);
         assert_eq!(b.periph.gpio.gpio.strap, 0x13);
+    }
+
+    /// Jumperly patch J76: a system reset alone samples the strapping pins (ESP32 datasheet v5.3, section 3; the reset
+    /// types of the TRM's table 7.1-1). A program that restarts itself, or wakes from deep sleep by IO0 itself (EXT0), starts
+    /// again with IO0 low.
+    #[test]
+    fn only_a_system_reset_samples_the_strapping_pins() {
+        use esp_soc::SocBus as _;
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        b.pin_watch = Some(PinWatch::new(&b.periph, 1));
+        b.cycles = 1;
+        for (cause, io0_low) in [(3, 0x13), (5, 0x13), (7, 0x13), (9, 0x13), (12, 0x13), (13, 0x13), (1, 0x03), (15, 0x03), (16, 0x03)] {
+            b.gpio_float_input(0);
+            b.request_reset(1);
+            b.reboot([0; 6]);
+            assert_eq!(b.periph.gpio.gpio.strap, 0x13);
+            b.gpio_set_input(0, false);
+            b.request_reset(cause);
+            b.reboot([0; 6]);
+            assert_eq!(b.periph.gpio.gpio.strap, io0_low, "cause {cause}");
+        }
     }
 
     /// Jumperly patch J28: a pad the circuit leaves floating reads low (or its own IO_MUX pull) but

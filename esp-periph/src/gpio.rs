@@ -20,6 +20,8 @@ pub struct Gpio {
     pub strap: u32,
     pull_up: u64, pull_down: u64,
     external_mask: u64, external_levels: u64,
+    /// Jumperly patch J76: the pads the host drives low only because its net floats (`float`).
+    floating: u64,
     pub int_ena_pins: u64,
     matrix_input_pins: u64,
     /// GPIO matrix input-select bit: 6 on C3, 7 on S3/C6.
@@ -30,7 +32,7 @@ impl Gpio {
     /// A GPIO with `pins` pins, at most `GPIO_MAX_PINS` (the P4's 57).
     pub fn with_pins(pins: u8) -> Self {
         assert!(pins as usize <= GPIO_MAX_PINS, "{pins} GPIO pins, at most {GPIO_MAX_PINS}");
-        Gpio { out: 0, enable: 0, input: (1u64 << pins) - 1, status: 0, pin: [0; GPIO_MAX_PINS], func_in_sel: [0x3c; 256], func_out_sel: [0x100; GPIO_MAX_PINS], ram: RegRam::new(), pins, changes: Vec::new(), strap: 0x0f, input_changes: Vec::new(), pull_up: 0, pull_down: 0, external_mask: 0, external_levels: 0, int_ena_pins: 0, matrix_input_pins: 0, input_select: 0x80 } }
+        Gpio { out: 0, enable: 0, input: (1u64 << pins) - 1, status: 0, pin: [0; GPIO_MAX_PINS], func_in_sel: [0x3c; 256], func_out_sel: [0x100; GPIO_MAX_PINS], ram: RegRam::new(), pins, changes: Vec::new(), strap: 0x0f, input_changes: Vec::new(), pull_up: 0, pull_down: 0, external_mask: 0, external_levels: 0, floating: 0, int_ena_pins: 0, matrix_input_pins: 0, input_select: 0x80 } }
     /// The bits of this GPIO's pins.
     fn mask(&self) -> u64 { (1u64 << self.pins) - 1 }
     /// A PIN register by pin number (INT_TYPE 9:7, INT_ENA 17:13), for pins past the S3 map.
@@ -58,6 +60,7 @@ impl Gpio {
         if pin >= self.pins { return false; }
         let mask = 1u64 << pin;
         self.external_mask |= mask;
+        self.floating &= !mask;
         if level { self.external_levels |= mask; } else { self.external_levels &= !mask; }
         self.resolve(mask, u64::MAX)
     }
@@ -66,7 +69,15 @@ impl Gpio {
         if pin >= self.pins { return false; }
         let mask = 1u64 << pin;
         self.external_mask &= !mask;
+        self.floating &= !mask;
         self.resolve(mask, u64::MAX)
+    }
+    /// Jumperly patch J76: nothing in the host's circuit drives `pin`; what it reads stays (`set_input`).
+    pub fn float(&mut self, pin: u8) { self.floating |= 1u64 << pin & self.external_mask; }
+    /// Jumperly patch J76: the level the host's circuit gives `pin`, None where nothing drives it.
+    pub fn driven(&self, pin: u8) -> Option<bool> {
+        let mask = 1u64 << pin;
+        (self.external_mask & !self.floating & mask != 0).then_some(self.external_levels & mask != 0)
     }
     /// IDF v5.5.4 components/soc/esp32{c3,c6,s3}/register/soc/io_mux_reg.h:42-50.
     pub fn set_pad(&mut self, pin: u8, v: u32) {
@@ -83,6 +94,7 @@ impl Gpio {
     pub fn restore_external(&mut self, old: &Self) {
         self.external_mask = old.external_mask;
         self.external_levels = old.external_levels;
+        self.floating = old.floating;
         self.resolve(self.external_mask, u64::MAX);
         self.input_changes.clear();
     }

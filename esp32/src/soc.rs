@@ -172,9 +172,12 @@ impl esp_soc::SocBus for SocBus {
         self.periph.wifi.link = old.wifi.link.surviving_reboot();
         self.periph.wifi.log = old.wifi.log;
         self.periph.misc.log_unknown = old.misc.log_unknown;
-        // Jumperly patch J28: with a host circuit the strapping pins are sampled at every chip reset
-        // (the power-on reset: `SocBus::sample_power_on_strap`).
-        self.periph.gpio.gpio.strap = if self.pin_watch.is_some() { self.periph.strap_from_pads() } else { old.gpio.gpio.strap };
+        // Jumperly patch J28: with a host circuit the strapping pins are sampled at every system reset
+        // (before the first run: `SocBus::sample_power_on_strap`). Jumperly patch J76: at no other, so
+        // `esp_restart()` with IO0 held starts the program again. Table 7.1-1 of the TRM (v5.9): power-on or
+        // EN 1, brown-out 15, the RTC watchdog's system reset 16.
+        let system_reset = matches!(cause, esp_periph::RST_POWERON | 15 | esp_periph::RST_RTCWDT_RTC);
+        self.periph.gpio.gpio.strap = if system_reset && self.pin_watch.is_some() { self.periph.strap_from_pads() } else { old.gpio.gpio.strap };
         self.periph.rtc.0.ram = old.rtc.0.ram;
         self.periph.rtc.0.slow_ticks = old.rtc.0.slow_ticks;
         self.periph.rtc.0.ram.write(0x38, cause | cause << 6);

@@ -3,6 +3,7 @@
 //! SPI2 and SPI3 bridges, the host I2S receive side, octal flash.
 use crate::chip::{host_transfer, read_flash, soft_i2c_host, write_efuse_mac, HostI2c, JumperlyChip, PwmEvent};
 use esp_soc::soft_i2c::SoftI2cBus;
+use esp_soc::strap::StrapBus;
 use esp_soc::SocBus;
 use esp32s3::jumperly::{pin_state, PinWatch, PINS};
 
@@ -17,6 +18,7 @@ impl JumperlyChip for esp32s3::Machine {
     fn jumperly_mode(&mut self) {
         self.web = None;
         self.console.raw = Some(Default::default());
+        self.bus.reset_straps(true);   // Jumperly patch J76: before the pin watch looks at the pads
         self.bus.pin_watch = Some(PinWatch::new(&self.bus.periph, ALL_PINS));
         self.bus.rmt_tap = Some(Vec::new());
         self.bus.pwm_tap = Some(Default::default());
@@ -40,9 +42,10 @@ impl JumperlyChip for esp32s3::Machine {
     }
 
     fn gpio_set_input(&mut self, pin: u8, level: Option<bool>) {
-        let level = level.unwrap_or(false);
-        let level = self.bus.soft_i2c_input(pin, level).unwrap_or(level);   // Jumperly patch J57
-        self.bus.gpio_set_input(pin, level);
+        match self.bus.soft_i2c_input(pin, level == Some(true)).or(level) {   // Jumperly patch J57
+            Some(level) => self.bus.gpio_set_input(pin, level),
+            None => self.bus.gpio_float_input(pin),   // Jumperly patch J76
+        }
     }
 
     /// Jumperly patch J57.

@@ -887,6 +887,56 @@ the C6: 0..3.1 V read 0..4095 at 11 dB); it is gone. Sources, method and a table
 `wasm/tests/jumperly.rs` `analog_read_follows_the_pad_voltage`,
 `esp32_analog_read_follows_the_pad_voltage`, `c6_adc_reads_like_a_typical_chip`.
 
+## Strapping pins and download mode
+
+Jumperly patches J28 (the classic ESP32) and J76 (the S3, C3 and C6). The levels of a few pads at a
+reset tell the mask ROM how to start, and in Jumperly mode the chip takes them from the host's
+circuit. BOOT of a board is GPIO0 on the classic and the S3 and GPIO9 on the C3 and the C6. Held low
+it gives download mode: the ROM prints `waiting for download` on UART0, on the S3, C3 and C6 on
+USB-Serial/JTAG (port 3) too, and waits. The protocol of the ROM's serial loader (esptool's SYNC
+and the commands after it) is not exercised.
+
+The latches take the levels
+
+- at the power-on reset: until the first instruction runs (after `esp32sim_boot`, before the first
+  `esp32sim_run`) each `esp32sim_gpio_set_input` latches the strap again, so the host hands the chip
+  its circuit before the first slice;
+- at `esp32sim_reset`, the EN pin of the board. The host lets go of the chip's pads first (their
+  nets float unless the circuit drives them) and hands the chip the circuit's levels, so the strap
+  never sees the chip's own last outputs (an LED on GPIO2 that was lit).
+
+They hold them at every other reset: `ESP.restart()`, a panic, a watchdog of the digital core or a
+wake from deep sleep with BOOT held starts the program, as on silicon (a Chip Reset alone samples the
+pins of the S3, C3 and C6, a system reset those of the classic: the Technical Reference Manuals).
+
+A pad the host drives (level 0 or 1) gives its level. A free one, never set or floating (level 2),
+gives the level it has alone, by its reset pull or as a real board reads it:
+
+| Chip | GPIO_STRAP bits, from bit 0 | An empty circuit | BOOT low |
+| --- | --- | --- | --- |
+| ESP32 | GPIO5, 15, 4, 2, 0, 12 | `boot:0x13 (SPI_FAST_FLASH_BOOT)` | `boot:0x3 (DOWNLOAD_BOOT(UART0/UART1/SDIO_REI_REO_V2))` |
+| ESP32-S3 | GPIO2, 1, 46, 0, 45, 3 | `boot:0x8 (SPI_FAST_FLASH_BOOT)` | `boot:0x0 (DOWNLOAD(USB/UART0))` |
+| ESP32-C3 | GPIO2, 3, 8, 9 | `boot:0xd (SPI_FAST_FLASH_BOOT)` | `boot:0x5 (DOWNLOAD(USB/UART0/1))` |
+| ESP32-C6 | -, - (reads 1), GPIO8, 9, 15, 4, 5 | `boot:0x6e (SPI_FAST_FLASH_BOOT)` | `boot:0x66 (DOWNLOAD(USB/UART0/SDIO_REI_FEO))` |
+
+Download mode on the C3 and the C6 wants GPIO8 high. Both low is an invalid combination in the
+manuals ("can trigger unexpected behavior"); the ROM then does what its code says, and not the program.
+
+The pads with a pull at reset have it from the reset until the program sets them: GPIO0 up, GPIO45
+and GPIO46 down on the S3, GPIO9 up on the C3 and the C6. `esp32sim_pin_state` shows it before the
+first run and after a reset, so a host that solves its circuit can count it in: without it an LED
+from GPIO9 to ground would hold the pad at 0 V. The classic's pulls are in its strap alone.
+
+Not modelled: `RTC_CNTL_FORCE_DOWNLOAD_BOOT` of the S3 and C3 and `LP_AON_FORCE_DOWNLOAD_BOOT` of
+the C6, by which a program restarts into download mode without BOOT. Outside Jumperly mode the strap
+is the board's wiring as upstream has it (`--strap`).
+
+Tests: `esp32{s3,c3,c6}/tests/strap_pins.rs` (one file for the three, `tests/strap_pins.rs`), the
+strap tests in `esp32/src/bus.rs`, and `wasm/tests/jumperly.rs`
+`boot_held_at_a_reset_puts_every_chip_into_download_mode`,
+`boot_held_while_the_program_restarts_the_chip_changes_nothing` and `esp32_*strap*` on the real
+mask ROMs.
+
 ## Classic ESP32 in the browser
 
 Jumperly patch J28. `esp32sim_new("esp32", …)` builds the classic ESP32 (ESP32-D0WDQ6, two Xtensa
@@ -904,31 +954,21 @@ high-speed group 71..78; ESP32Servo and `tone()` use LEDC on this chip), the ADC
 typical chip, [ADC pads](#adc-pads)) on ADC1 (GPIO32..39) and ADC2 (GPIO0, 2, 4, 12..15,
 25..27; the Arduino core itself returns 0 for ADC2 while Wi-Fi runs), the I2C bridge on both
 controllers, the SPI bridge on HSPI (host 2) and VSPI (host 3, Arduino's default `SPI`), the I2S host on ports 0 and 1, BLE, Wi-Fi, the LAN and
-`esp32sim_reset`. Every reset takes the strapping byte from the circuit: a pad the host drives
-(`esp32sim_gpio_set_input` level 0 or 1) gives its level, a free one — never set, or floating
-(level 2) — its reset pull (GPIO0, 5, 15 up; 2, 4, 12 down), so an empty circuit boots
-`boot:0x13 (SPI_FAST_FLASH_BOOT)` and IO0 held low at the reset
-`boot:0x3 (DOWNLOAD_BOOT(UART0/UART1/SDIO_REI_REO_V2))`, where the ROM prints `waiting for
-download` and waits (the SDIO slave DMA block reads its links parked, the rest of the SDIO slave
-is not modelled). The power-on reset too: until the first instruction runs (after `esp32sim_boot`,
-before the first `esp32sim_run`), each `esp32sim_gpio_set_input` latches the strap again, so a host
-that hands the chip its circuit before the first slice boots IO0-low into download mode. The
-host's reset is the board's EN: the host lets go of the chip's pads first (their nets float unless
-the circuit drives them) and hands the chip the circuit's levels, so the strap never sees the
-chip's own last outputs (an LED on GPIO2 that was lit). As a power-on reset it starts the RTC domain
-again, the DACs' power (below) with it; a guest's software reset (`esp_restart`) keeps the domain.
+`esp32sim_reset`. The strapping pins follow the circuit, IO0 held low at a reset gives download
+mode ([Strapping pins and download mode](#strapping-pins-and-download-mode); there the SDIO slave
+DMA block reads its links parked, the rest of the SDIO slave is not modelled). As a power-on reset
+the host's reset starts the RTC domain again, the DACs' power (below) with it; a guest's software
+reset (`esp_restart`) keeps the domain.
 
 | Export | Contract |
 | --- | --- |
-| `esp32sim_gpio_set_input(e, pin, level)` | The level the circuit puts on `pin`: 0 low, 1 high, 2 floating (nothing drives the net). A floating pad reads low (or its own IO_MUX pull) as level 0 did before, but on the classic it is no driven pad: the strap at a reset takes its reset pull. It stays floating across a chip reset. On the S3, the C3 and the C6, 2 is level 0. 1 for another level, a pin past the chip's or a chip without the ABI. |
+| `esp32sim_gpio_set_input(e, pin, level)` | The level the circuit puts on `pin`: 0 low, 1 high, 2 floating (nothing drives the net). A floating pad reads low (on the classic its own IO_MUX pull) as level 0 did before, but it is no driven pad: the strap at a reset takes the level the pad has alone. It stays floating across a chip reset. 1 for another level, a pin past the chip's or a chip without the ABI. |
 | `esp32sim_dac_take(e)` | The DAC output changes since the last call: their count; per change `u32` GPIO (25 = DAC1, 26 = DAC2) and `u32` millivolts LE, `(code * 3300 + 127) / 255` (code 128 → 1656, 255 → 3300); `u32::MAX` once when an output turns off (`dacDisable`, or `esp32sim_reset`: the host's reset is a power-on reset and powers both DACs down; a guest's `esp_restart` keeps them). A change written to PAD_DAC1/2 or SAR_DAC_CTRL2 ends the slice in Jumperly mode. 0 and an empty buffer for a chip without a DAC (S3, C3, C6). |
 | `esp32sim_touch_set(e, gpio, touched)` | A finger on touch pad `gpio` (`touched` nonzero) or not: T0..T9 = GPIO 4, 0, 2, 15, 13, 12, 14, 27, 33, 32; `touchRead` counts drop while it is touched. 0 ok; 1 for another pin or another chip (S3, C3, C6). Survives a chip reset (RTC domain); Jumperly mode is not needed. |
 
 Limits: the ROM is the ECO3 one (banner `ets Jul 29 2019 12:21:46`); a board with an older silicon
 revision (v1.x prints `ets Jun  8 2016 00:22:57`) runs the same sketches, but its ROM banner and
-`esp_chip_info` revision differ from the emulator's. Download mode stops at `waiting for download`:
-the ROM's serial loader protocol (esptool's SYNC and the commands after it) is not exercised.
-Octal flash is refused (`esp32sim_flash_octal` → 1); MCPWM has no PWM tap on the classic.
+`esp_chip_info` revision differ from the emulator's. Octal flash is refused (`esp32sim_flash_octal` → 1); MCPWM has no PWM tap on the classic.
 Deep sleep wakes by the RTC timer and by EXT0; what the pads show meanwhile and what the host log says
 of the rest is in [Supply current, sleep and held pads](#supply-current-sleep-and-held-pads).
 
@@ -1232,9 +1272,6 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   a host learns of it from its own reset call. The sketch boots and advertises again.
 - Not yet: host I2S, octal flash, DAC, touch; the MCPWM is not tapped.
 - Known limits, kept as they are:
-  - The strapping pins do not follow the circuit: BOOT (GPIO9) held low through a reset boots
-    normally, and there is no download mode. `reboot` keeps the strap value (board wiring in
-    `esp32c6/src/soc.rs`), and no ABI call sets it (`set_strap`).
   - After a host reset between two runs `slice_yield` stays set, so the next `esp32sim_run`
     returns at once with only the reset's release events, as on the C3.
   - The full pin watch (`C6_ALL_PINS`, GPIO0..30) also reports the flash pins GPIO24..30 and the
