@@ -173,6 +173,7 @@ impl esp_soc::SocBus for SocBus {
         // copy kept of them; a pin the host never drove reads as the fresh chip's released pad,
         // where the copy would keep the level the guest's own output or pulls gave it before the reset
         // (wasm/tests/jumperly.rs `c6_reset_keeps_a_high_host_input`, `c6_gpio_input_and_interrupt`).
+        if self.pin_watch.is_some() { esp_soc::strap::StrapPins::C6.reset(&mut p.gpio, &mut p.io_mux, cause == esp_periph::RST_POWERON); }   // Jumperly patch J76
         // The access point and the network behind it are the world outside the chip.
         p.wifi_mac.link = old.wifi_mac.link.surviving_reboot();
         self.mmu = [0; MMU_ENTRIES];
@@ -221,6 +222,7 @@ impl esp_soc::SocBus for SocBus {
     fn gpio_set_input(&mut self, pin: u8, level: bool) {
         self.irq_dirty |= self.periph.gpio.set_input(pin, level);
         if let Some(ev) = &mut self.gpio_events { ev.push((self.cycles, pin, level)); }
+        esp_soc::strap::StrapBus::power_on_strap(self);   // Jumperly patch J76
     }
     fn set_flash_size(&mut self, bytes: usize) {
         self.flash = vec![0xff; bytes];

@@ -148,6 +148,13 @@ impl PinWatch {
     }
 }
 
+/// Jumperly patch J76: the strapping pins follow the circuit (`esp_soc::strap`).
+impl esp_soc::strap::StrapBus for crate::bus::SocBus {
+    const STRAPS: esp_soc::strap::StrapPins = esp_soc::strap::StrapPins::S3;
+    fn strap_pads(&mut self) -> (&mut esp_periph::Gpio, &mut esp_periph::RegRam) { (&mut self.periph.gpio, &mut self.periph.io_mux) }
+    fn has_circuit(&self) -> bool { self.pin_watch.is_some() }
+}
+
 /// Jumperly patch J57: software I2C on the pads (`esp_soc::soft_i2c`).
 impl esp_soc::soft_i2c::SoftI2cBus for crate::bus::SocBus {
     const SOFT_PADS: u64 = esp_soc::pins::ChipPins::S3.valid;

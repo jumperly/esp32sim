@@ -99,8 +99,8 @@ pub unsafe extern "C" fn esp32sim_pin_events_take(e: *mut Emu) -> u32 {
 }
 
 /// Set the level the circuit applies to `pin`'s input: 0 low, 1 high, 2 floating (nothing drives
-/// the net; Jumperly patch J28). A floating pad reads low; on the classic ESP32 it is no driven pad,
-/// so the strap at a reset takes its reset pull. Returns 1 for another level, pin or chip.
+/// the net; Jumperly patches J28, J76). A floating pad reads low, but it is no driven pad: the strap
+/// at a reset takes the level the pad has alone. Returns 1 for another level, pin or chip.
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access.

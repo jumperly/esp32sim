@@ -189,7 +189,10 @@ impl esp_soc::SocBus for SocBus {
         p.spi1.flash_sectors = std::mem::take(&mut old.spi1.flash_sectors);   // Jumperly patch J44: the host has not taken them yet
         p.gpio.restore_external(&old.gpio);
         p.gpio.strap = old.gpio.strap;      // strapping pins are board wiring, not chip state
-        if self.pin_watch.is_some() { p.gpio.input = old.gpio.input; }   // Jumperly patch J9: the outside circuit is not reset with the chip
+        if self.pin_watch.is_some() {
+            p.gpio.input = old.gpio.input;   // Jumperly patch J9: the outside circuit is not reset with the chip
+            esp_soc::strap::StrapPins::C3.reset(&mut p.gpio, &mut p.io_mux, cause == esp_periph::RST_POWERON);   // Jumperly patch J76
+        }
         // Publish the cause where the ROM reads it, so the boot banner says RTC_SW_CPU_RST like
         // real silicon rather than POWERON.
         p.rtc.ram.write(0x38, cause | (cause << 6));
@@ -239,6 +242,7 @@ impl esp_soc::SocBus for SocBus {
         self.irq_dirty |= self.periph.gpio.set_input(pin, level);
         self.periph.gpio.input_changes.clear();
         if let Some(ev) = &mut self.gpio_events { ev.push((self.cycles, pin, level)); }
+        esp_soc::strap::StrapBus::power_on_strap(self);   // Jumperly patch J76
     }
     fn set_flash_size(&mut self, bytes: usize) {
         self.flash = vec![0xff; bytes];

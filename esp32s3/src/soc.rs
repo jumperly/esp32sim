@@ -197,7 +197,10 @@ impl esp_soc::SocBus for SocBus {
         p.rtc.chip_temp = old.rtc.chip_temp;     // Jumperly patch J30: the die does not cool down with a reset
         p.gpio.restore_external(&old.gpio);
         p.gpio.strap = old.gpio.strap;
-        if self.pin_watch.is_some() { p.gpio.input = old.gpio.input; }   // Jumperly patch J2: the outside circuit is not reset with the chip
+        if self.pin_watch.is_some() {
+            p.gpio.input = old.gpio.input;   // Jumperly patch J2: the outside circuit is not reset with the chip
+            esp_soc::strap::StrapPins::S3.reset(&mut p.gpio, &mut p.io_mux, cause == esp_periph::RST_POWERON);   // Jumperly patch J76
+        }
         p.misc.log_unknown = old.misc.log_unknown; p.spi1.log = old.spi1.log;
         p.spi0.jedec = old.spi0.jedec; p.spi1.jedec = old.spi1.jedec;   // the flash chip is not reset: its ID keeps the --flash-mb capacity
         p.spi1.flash_sectors = std::mem::take(&mut old.spi1.flash_sectors);   // Jumperly patch J44: the host has not taken them yet
@@ -290,6 +293,7 @@ impl esp_soc::SocBus for SocBus {
         }
         self.refresh_tick_budget();
         if let Some(ev) = &mut self.gpio_events { ev.push((self.cycles, pin, level)); }
+        esp_soc::strap::StrapBus::power_on_strap(self);   // Jumperly patch J76
     }
     fn set_flash_size(&mut self, bytes: usize) {
         self.flash = vec![0xff; bytes];

@@ -3485,7 +3485,8 @@ fn c6_chip_temp() {
 /// soc/esp32c6/register/soc/pmu_reg.h:2257-2264, `pmu_ll_hp_set_sleep_enable`,
 /// hal/esp32c6/include/hal/pmu_ll.h:464-467), which is not modelled: the sketch stops there and the host
 /// log has the note once (Jumperly patch J69: a deep sleep, D0 high, wakes by its timer and gets none).
-/// The guest prints the same outside Jumperly mode; a sketch that never sleeps gets no note.
+/// The guest prints the same outside Jumperly mode, where the strap word is upstream's constant 0xf (J76); a
+/// sketch that never sleeps gets no note.
 #[test]
 fn c6_sleep_note() {
     for (deep, mode) in [(false, "sleep light"), (true, "sleep deep")] {
@@ -3502,7 +3503,7 @@ fn c6_sleep_note() {
         assert_eq!(log.iter().filter(|l| *l == LIGHT_SLEEP_NOTE).count(), usize::from(!deep), "{mode}: {log:?}");
         assert!(!log.iter().any(|l| l.starts_with("[emu] twai") || l.starts_with("[emu] deep sleep")), "{log:?}");
         let mut plain = Emu::boot_c6_plain("c6-sleep", drive);
-        let plain_text = plain.outbox_usb(4_500_000).replace("\r\n", "\n");
+        let plain_text = plain.outbox_usb(4_500_000).replace("\r\n", "\n").replace("boot:0xf ", "boot:0x6e ");
         let lines = |t: &str| t.lines().filter(|l| !l.is_empty()).take(if deep { 5 } else { usize::MAX }).map(String::from).collect::<Vec<_>>();
         assert_eq!(lines(&plain_text), lines(&text), "{mode}: the same guest outside Jumperly mode");
     }
@@ -4381,6 +4382,62 @@ fn the_virtual_bluetooth_takes_no_radio_time() {
         run_chip(&mut e, mhz, ble_console(chip), 3_000_000, "ble: advertising");
         run_chip(&mut e, mhz, ble_console(chip), 1_000_000, "");
         assert_eq!(power_ms(&e, 0, mhz), 0.0, "{chip}");
+    }
+}
+
+// ------------------------------------------------------------------ Jumperly patch J76: the strapping pins follow the circuit
+
+/// BOOT of the board on the four chips: GPIO0, on the C3 and the C6 GPIO9.
+fn hold_boot(e: &Emu, chip: &str, level: u32) {
+    let pin = if chip == "s3" || chip == "esp32" { 0 } else { 9 };
+    assert_eq!(unsafe { esp32sim_gpio_set_input(e.0, pin, level) }, 0);
+}
+/// The ROM waits for a download, and tells it on UART0 and on USB-Serial/JTAG; the program has not started.
+fn waits_for_a_download(e: &mut Emu, chip: &str, mhz: u64) {
+    let (_, mut text) = run_chip(e, mhz, 0, 300_000, "waiting for download");
+    text += &run_chip(e, mhz, 0, 700_000, "").1;
+    let banner = match chip { "s3" => "(DOWNLOAD(USB/UART0))", "c3" => "(DOWNLOAD(USB/UART0/1))", "c6" => "(DOWNLOAD(USB/UART0/SDIO_REI_FEO))", _ => "(DOWNLOAD_BOOT(UART0/UART1/SDIO_REI_REO_V2))" };
+    let usb = e.uart(3);
+    assert!(text.contains(banner) && !text.contains("boot="), "{chip}: {text}");
+    assert_eq!(usb.contains("waiting for download"), chip != "esp32", "{chip}: {usb}");
+    assert!(!usb.contains("boot="), "{chip}: {usb}");
+}
+
+/// BOOT held while the board gets its power or while RESET is let go: download mode, on the real mask ROMs. Without BOOT
+/// the next reset starts the program.
+#[test]
+fn boot_held_at_a_reset_puts_every_chip_into_download_mode() {
+    for (chip, _, mhz, port) in POWER_CHIPS {
+        let mut e = boot_chip(chip, &format!("{chip}-sleeper"), |_| {});
+        hold_boot(&e, chip, 0);
+        waits_for_a_download(&mut e, chip, mhz);
+        for level in [1, 2] {
+            hold_boot(&e, chip, level);
+            e.uart(port);
+            assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);
+            let (_, text) = run_chip(&mut e, mhz, port, 1_000_000, "idle");
+            assert!(text.contains("(SPI_FAST_FLASH_BOOT)") && text.contains("boot=1 wake=0"), "{chip}: {text}");
+            hold_boot(&e, chip, 0);
+            assert_eq!(unsafe { esp32sim_reset(e.0) }, 0);
+            waits_for_a_download(&mut e, chip, mhz);
+        }
+    }
+}
+
+/// The latches sample at that reset alone: a wake from deep sleep and `ESP.restart()` with BOOT held start the program.
+#[test]
+fn boot_held_while_the_program_restarts_the_chip_changes_nothing() {
+    for (chip, _, mhz, port) in POWER_CHIPS {
+        let mut e = boot_chip(chip, &format!("{chip}-sleeper"), |_| {});
+        run_chip(&mut e, mhz, port, 1_000_000, "idle");
+        hold_boot(&e, chip, 0);
+        let (_, text) = run_chip(&mut e, mhz, port, 4_500_000, "idle");
+        assert!(text.contains("boot=2 wake=4"), "{chip}: {text}");
+        let mut e = boot_chip(chip, &format!("{chip}-storage"), |_| {});                    // it restarts itself three times
+        run_chip(&mut e, mhz, port, 1_500_000, "boot=1");
+        hold_boot(&e, chip, 0);
+        let (_, text) = run_chip(&mut e, mhz, port, 4_000_000, "boot=4");
+        assert!(!text.contains("DOWNLOAD"), "{chip}: {text}");
     }
 }
 
