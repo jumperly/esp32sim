@@ -507,6 +507,53 @@ pub unsafe extern "C" fn esp32sim_spi_pins(e: *mut Emu, host: u32) -> u32 {
     pads.iter().rev().fold(0, |word, pad| word << 8 | u32::from(pad.unwrap_or(255)))
 }
 
+/// Jumperly patch J77: the MOSI bit clock in Hz (80 MHz, or PCR-selected on C6), or zero without
+/// such a GP-SPI block. ESP-IDF v5.5.5 components/soc/{esp32,esp32s3,esp32c3,esp32c6}/register/soc/
+/// spi_reg.h SPI_CLOCK_REG: CLK_EQU_SYSCLK at 31, CLKDIV_PRE at 18 (13 bits on classic, 4 on the
+/// others), CLKCNT_N at 12. Arduino ESP8266 3.1.2 esp8266_peri.h SPI1CLK uses the classic fields.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_spi_hz(e: *mut Emu, host: u32) -> u32 {
+    // SAFETY: the caller provides exclusive access to a live emulator.
+    let e = unsafe { &mut *e };
+    let Some(c) = e.m.chip_mut() else { return 0 };
+    let Some((clock, pre)) = c.spi_clock(host) else { return 0 };
+    let source = c.spi_source();
+    if clock & (1 << 31) != 0 { return source; }
+    source / (((clock >> 18 & pre) + 1) * ((clock >> 12 & 63) + 1))
+}
+
+/// Jumperly patch J77: one if the host must reverse each TX byte to get MOSI in time order.
+/// SPI_CTRL_REG (0x08) SPI_WR_BIT_ORDER, bit 26 on ESP32/C3 and field value 1 at bit 25 on S3/C6
+/// (ESP-IDF v5.5.5 components/soc/{esp32,esp32c3,esp32s3,esp32c6}/register/soc/spi_reg.h).
+/// On ESP8266 the HSPI bridge performs this conversion itself.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_spi_reverse(e: *mut Emu, host: u32) -> u32 {
+    // SAFETY: the caller provides exclusive access to a live emulator.
+    let e = unsafe { &mut *e };
+    e.m.chip_mut().is_some_and(|c| c.spi_reverse(host)) as u32
+}
+
+/// Jumperly patch J77: PARITY, PARITY_EN, BIT_NUM and STOP_BIT_NUM in CONF0 bits 0..5 and TXD_INV
+/// in bit 8. ESP-IDF v5.5.5 components/soc/{esp32,esp32s3,esp32c3,esp32c6}/register/soc/uart_reg.h:
+/// 0x20, TXD_INV bit 22 except C6 CONF0_SYNC bit 16. ESP8266 Arduino 3.1.2 esp8266_peri.h UCTXI=22.
+/// A missing port returns zero, including stop code zero (no valid format).
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_uart_format(e: *mut Emu, port: u32) -> u32 {
+    // SAFETY: the caller provides exclusive access to a live emulator.
+    let e = unsafe { &mut *e };
+    let Some((conf, inv)) = e.m.chip_mut().and_then(|c| c.uart_conf(port)) else { return 0 };
+    (conf & 63) | ((conf >> inv & 1) << 8)
+}
+
 /// Jumperly patch J21: the baud UART `port` is set to (its clock source and dividers), 0 when it is
 /// not configured or there is no such port (S3 and classic ESP32: 0..2; C3 and, Jumperly patch J37,
 /// C6: 0, 1).
@@ -556,6 +603,25 @@ pub unsafe extern "C" fn esp32sim_soft_i2c(e: *mut Emu, sda: u32, scl: u32, on: 
 }
 
 // ------------------------------------------------------------------ Jumperly patch J17: I2S RX
+
+/// Jumperly patch J77: subscribe to TX slots and take the pending ones. Each slot writes
+/// three little-endian u32 values (bit clock in Hz, width, MSB-first word) to the shared
+/// buffer. Returns the slot count. Missing port, stopped clock or disabled host returns zero.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_i2s_tx_take(e: *mut Emu, port: u32, on: u32) -> u32 {
+    // SAFETY: the caller provides exclusive access to a live emulator.
+    let e = unsafe { &mut *e };
+    e.buf.clear();
+    let Some(tx) = e.m.chip_mut().and_then(|c| c.i2s_wire(port)) else { return 0 };
+    tx.enable(on != 0);
+    for slot in tx.slots.drain(..) {
+        for word in slot { e.buf.extend_from_slice(&word.to_le_bytes()); }
+    }
+    (e.buf.len() / 12) as u32
+}
 
 /// Bytes `esp32sim_i2s_rx_need` writes to the buffer: eight u32.
 pub const I2S_RX_INFO_BYTES: usize = 32;
@@ -848,6 +914,71 @@ mod bus_host_tests {
     fn peek(e: *mut Emu, addr: u32) -> u32 {
         use xtensa_lx7::bus::Bus;
         on_bus!(e, bus => bus.read32(addr).unwrap())
+    }
+
+    // Jumperly patch J77: the raw TX stream is independent of host RX support.
+    #[test]
+    fn serial_output_i2s_ports_keep_stereo_slots_and_drain_once() {
+        for (board, ports) in [("none", 2), ("esp32", 2), ("esp32c3", 1), ("esp32c6", 1), ("esp8266", 1)] {
+            let e = emulator(board);
+            // SAFETY: this test owns the emulator until delete.
+            unsafe {
+                for port in 0..ports {
+                    assert_eq!(esp32sim_i2s_tx_take(e, port, 1), 0);
+                    let tx = (*e).m.chip_mut().unwrap().i2s_wire(port).expect(board);
+                    let fmt = esp_periph::i2s::TxFormat::stereo(2_400_000, 16, false).unwrap();
+                    tx.frame(fmt, &[0x49, 0x92, 0xdb, 0x24]);
+                    assert_eq!(esp32sim_i2s_tx_take(e, port, 1), 2);
+                    let bytes = &(*e).buf;
+                    let words: Vec<_> = bytes.as_chunks::<4>().0.iter().copied()
+                        .map(u32::from_le_bytes).collect();
+                    assert_eq!(words, [2_400_000, 16, 0x9249, 2_400_000, 16, 0x24db]);
+                    assert_eq!(esp32sim_i2s_tx_take(e, port, 1), 0);
+                    assert_eq!(esp32sim_i2s_tx_take(e, port, 0), 0);
+                }
+                assert!((*e).m.chip_mut().unwrap().i2s_wire(ports).is_none());
+                assert_eq!(esp32sim_i2s_tx_take(e, u32::MAX, 1), 0);
+                esp32sim_delete(e);
+            }
+        }
+    }
+
+    // Jumperly patch J77: the host sees the actual divisors and the UART format of each chip.
+    #[test]
+    fn serial_output_formats_follow_the_registers() {
+        for (board, spi, host, clock, uart, inv) in [
+            ("none", 0x6002_4000, 2, 0x0c, 0x6000_0000, 22),
+            ("none", 0x6002_5000, 3, 0x0c, 0x6000_0000, 22),
+            ("esp32c3", 0x6002_4000, 2, 0x0c, 0x6000_0000, 22),
+            ("esp32c6", 0x6008_1000, 2, 0x0c, 0x6000_0000, 16),
+            ("esp32", 0x3ff6_4000, 2, 0x18, 0x3ff4_0000, 22),
+            ("esp32", 0x3ff6_5000, 3, 0x18, 0x3ff4_0000, 22),
+            ("esp8266", 0x6000_0100, 1, 0x18, 0x6000_0000, 22),
+        ] {
+            let e = emulator(board);
+            // 80 MHz / 2 / 16; inverted 6N1. Keep TXD_INV out of the word length.
+            poke(e, &[(spi + clock, 1 << 18 | 15 << 12), (uart + 0x20, 1 << inv | 0x14)]);
+            // SAFETY: the live machine is owned by this test until delete.
+            unsafe {
+                if board == "esp32c6" {
+                    assert_eq!(esp32sim_spi_hz(e, host), 1_250_000);
+                    poke(e, &[(0x6009_60c4, 1 << 20 | 1 << 22)]);
+                }
+                assert_eq!(esp32sim_spi_hz(e, host), 2_500_000, "{board}");
+                assert_eq!(esp32sim_uart_format(e, 0), 0x114, "{board}");
+                assert_eq!(esp32sim_uart_format(e, 256), 0);
+                assert_eq!(esp32sim_spi_hz(e, u32::MAX), 0);
+                assert_eq!(esp32sim_spi_reverse(e, u32::MAX), 0);
+                assert_eq!(esp32sim_spi_reverse(e, host), 0);
+                let shift = if matches!(board, "none" | "esp32c6") { 25 } else { 26 };
+                poke(e, &[(spi + 8, 1 << shift)]);
+                assert_eq!(esp32sim_spi_reverse(e, host), u32::from(board != "esp8266"), "{board}");
+                poke(e, &[(spi + clock, 1 << 31), (uart + 0x20, 0x3e)]);
+                assert_eq!(esp32sim_spi_hz(e, host), 80_000_000);
+                assert_eq!(esp32sim_uart_format(e, 0), 0x3e);
+                esp32sim_delete(e);
+            }
+        }
     }
 
     /// Jumperly patch J56: `esp32sim_spi_pins` names the CLK, MOSI and MISO pads of a GP-SPI on every

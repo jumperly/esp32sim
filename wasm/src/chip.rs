@@ -37,6 +37,12 @@ pub(crate) trait JumperlyChip {
     /// Jumperly patch J56: the (CLK, MOSI, MISO) pads of GP-SPI `host` as `host_spi_bus` numbers it.
     fn spi_pads(&self, host: u8) -> [Option<u8>; 3];
     /// UART `port`'s baud, None when not configured or no such port.
+    /// Jumperly patch J77: GP-SPI CLOCK and prescaler mask, UART CONF0 and its TXD_INV position.
+    fn spi_clock(&mut self, host: u32) -> Option<(u32, u32)>;
+    fn spi_source(&mut self) -> u32 { 80_000_000 }
+    // ESP8266 already hands the host bytes in wire order.
+    fn spi_reverse(&mut self, _host: u32) -> bool { false }
+    fn uart_conf(&mut self, port: u32) -> Option<(u32, u32)>;
     fn uart_baud(&self, port: u8) -> Option<u32>;
     /// Bytes from the host into console `port`'s receive side: the number taken, None for a port
     /// the chip does not have (a UART takes what fits in its receive FIFO).
@@ -62,6 +68,10 @@ pub(crate) trait JumperlyChip {
     fn bus_service(&mut self) -> u32;
     /// Jumperly patch J31: whether a transaction waits for `bus_service` (what it would run).
     fn bus_pending(&self) -> bool { false }
+    /// Jumperly patch J77: two unscaled I2S TX slots per frame. TX can exist without host RX.
+    fn i2s_wire(&mut self, port: u32) -> Option<&mut esp_periph::i2s::TxWire> {
+        self.i2s(port).map(|i| &mut i.wire)
+    }
     /// I2S controller `port` for the host's receive side (J17), None when the chip has no host I2S.
     fn i2s(&mut self, port: u32) -> Option<&mut esp_periph::I2s> { let _ = port; None }
     /// Jumperly patch J69, J75: what the supply current depends on, by the `which` of `esp32sim_power` (`power_of`).

@@ -101,7 +101,8 @@ impl esp_soc::SocBus for SocBus {
         };
         // Only while UART input is queued or an INT_ENA latency is pending (one flag test otherwise).
         let timer = if self.uart_busy { timer.into_iter().chain(self.uart_deadline()).min() } else { timer };
-        if self.periph.i2s_rx { Some(timer.unwrap_or(u64::MAX).min(256)) } else { timer }
+        // Jumperly patch J77: pace active TX descriptors through CPU idle too.
+        if self.periph.i2s_rx || self.periph.i2s_tx { Some(timer.unwrap_or(u64::MAX).min(256)) } else { timer }
     }
     fn irq_dirty(&mut self) -> &mut bool { &mut self.irq_dirty }
     fn take_slice_yield(&mut self) -> bool { std::mem::take(&mut self.slice_yield) }   // Jumperly patch J1/J9

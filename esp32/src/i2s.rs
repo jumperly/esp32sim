@@ -36,6 +36,7 @@ pub struct ClassicI2s {
     pub inner: I2s,
     ram: RegRam,
     dma: esp_periph::gdma::GdmaInCh,
+    out: esp_periph::gdma::GdmaOutCh, // Jumperly patch J77
     pub(crate) clock_enabled: bool,
     #[cfg(test)]
     pub(crate) step_calls: u64,
@@ -53,7 +54,7 @@ impl ClassicI2s {
         ram.write(8, CONF_RESET);
         ram.write(0x24, 64);
         ram.write(0x60, LC_CONF_RESET);
-        Self { inner: I2s::new(CPU_HZ), ram, dma: esp_periph::gdma::GdmaInCh { conf1: LC_CONF_RESET & CHECK_OWNER, ..Default::default() }, clock_enabled: false,
+        Self { inner: I2s::new(CPU_HZ), ram, out: Default::default(), dma: esp_periph::gdma::GdmaInCh { conf1: LC_CONF_RESET & CHECK_OWNER, ..Default::default() }, clock_enabled: false,
             #[cfg(test)] step_calls: 0, camera_capable: port == 0, camera: None, camera_mode: false }
     }
     /// RXEOF_NUM (0x24) in words: IDF v5.5.4 hal/esp32/include/hal/i2s_ll.h:639-643.
@@ -177,6 +178,16 @@ impl Device for ClassicI2s {
         }
         match off {
             0x14 | 0x18 => { Device::write(&mut self.inner, off, value); }
+            // Jumperly patch J77: the independent OUT link. START self-clears.
+            0x30 => {
+                self.ram.write(off, value & !(7 << 28));
+                if value & (1 << 28) != 0 { self.out.running = false; }
+                if value & (3 << 29) != 0 {
+                    self.out.desc = 0x3ff0_0000 | (value & 0xfffff);
+                    self.out.buf_pos = 0;
+                    self.out.running = true;
+                }
+            }
             0x34 => {
                 // ESP32 TRM v5.8, section 2.6 (I2S DMA): INLINK_START is
                 // self-cleared by hardware. Consume it synchronously, so a later
@@ -187,10 +198,18 @@ impl Device for ClassicI2s {
                 if value & (1 << 28) != 0 { self.dma.running = false; }
                 if value & (3 << 29) != 0 { self.dma.desc = 0x3ff0_0000 | (value & 0xfffff); self.dma.buf_pos = 0; self.dma.rx_eof_pos = 0; self.dma.running = true; }
             }
-            0x60 => self.dma.conf1 = value & CHECK_OWNER,
+            0x60 => {
+                self.dma.conf1 = value & CHECK_OWNER;
+                // Jumperly patch J77: native OUT_RST, CHECK_OWNER and OUT_AUTO_WRBACK.
+                if value & 2 != 0 { self.out = Default::default(); }
+                self.out.conf1 = value & CHECK_OWNER;
+                self.out.conf0 = (value >> 4) & 4;
+            }
             8 | 0x2c | 0xa8 | 0xac | 0xb0 => self.sync(),
             _ => {}
         }
+        // Jumperly patch J77: keep the TX and RX clock adapters independent.
+        if matches!(off, 8 | 0x20 | 0x2c | 0xa8 | 0xac | 0xb0) { self.sync_tx(); }
         WriteEffect::NONE
     }
     fn irq_sources(&self) -> u64 { self.inner.irq() as u64 }
@@ -235,7 +254,10 @@ impl SocBus {
     #[inline]
     pub(crate) fn i2s_step(&mut self, cycles: u64) {
         for port in 0..2 {
-            if !self.periph.i2s[port].clock_enabled || !self.periph.i2s[port].dma.running { continue; }
+            if !self.periph.i2s[port].clock_enabled { continue; }
+            // Jumperly patch J77: TX and RX can be active together.
+            if self.periph.i2s[port].out.running { self.i2s_tx_step(port, cycles); }
+            if !self.periph.i2s[port].dma.running { continue; }
             #[cfg(test)] { self.periph.i2s[port].step_calls += 1; }
             // Pin-routed sources live on controller 0, as on the other chips.
             let mut bank = self.periph.i2s[0].inner.take_pcm_bank();
@@ -263,9 +285,107 @@ impl SocBus {
     }
 }
 
+// Jumperly patch J77: the classic native OUT engine shares only the descriptor
+// reader with GDMA. IDF 5.5.5 components/soc/esp32/register/soc/i2s_reg.h
+// CONF, FIFO_CONF, LC_CONF, CLKM_CONF, SAMPLE_RATE_CONF, OUT_LINK and INT_RAW.
+impl ClassicI2s {
+    fn sync_tx(&mut self) {
+        let conf = self.ram.read(8);
+        let clk = self.ram.read(0xac);
+        let rate = self.ram.read(0xb0);
+        let (a, b) = ((clk >> 14) & 63, (clk >> 8) & 63);
+        let div = if b == 0 || a < b { 0 } else { b | ((a % b) << 9) | ((a / b - 1) << 18) };
+        let bits = rate >> 12 & 63;
+        let bck = rate & 63;
+        let running = conf & 0x4055 == 0x10 && self.ram.read(0x20) & (1 << 12) != 0
+            && clk & (1 << 21) == 0 && bck != 0 && matches!(bits, 16 | 32)
+            && self.ram.read(0x2c) & 7 == 0 && self.ram.read(0xa8) & (1 << 5) == 0;
+        if running {
+            let half = bits - 1;
+            self.inner.write(0x34, (clk & 255) | (2 << 27) | (1 << 26));
+            self.inner.write(0x3c, div);
+            self.inner.write(0x2c, ((bck - 1) << 7) | (half << 13) | (half << 18));
+            self.inner.write(0x54, 1 << 16 | 3);
+        }
+        self.inner.write(0x24, if running { 4 } else { 0 });
+        if !running { self.inner.frames_due(0); }
+    }
+}
+
+struct NativeOut<'a> {
+    bus: &'a mut SocBus,
+    ch: esp_periph::gdma::GdmaOutCh,
+}
+impl esp_periph::gdma::OutMemory for NativeOut<'_> {
+    fn out_channel(&mut self) -> &mut esp_periph::gdma::GdmaOutCh { &mut self.ch }
+    fn word(&mut self, address: u32) -> Result<u32, Fault> {
+        self.bus.dma_read_word(address).ok_or(Fault::Prohibited)
+    }
+    fn append(&mut self, address: u32, count: usize, out: &mut Vec<u8>) -> Result<(), (u32, Fault)> {
+        let r = dma_range(address, count).ok_or((address, Fault::Prohibited))?;
+        out.extend_from_slice(&self.bus.dram[r]);
+        Ok(())
+    }
+    fn writeback(&mut self, address: u32, value: u32) -> Result<(), Fault> {
+        self.bus.dma_write_word(address, value).then_some(()).ok_or(Fault::Prohibited)
+    }
+}
+
+impl SocBus {
+    fn i2s_tx_step(&mut self, port: usize, cycles: u64) {
+        let i = &mut self.periph.i2s[port];
+        let n = i.inner.frames_due(cycles);
+        if n == 0 { return; }
+        let bits = i.ram.read(0xb0) >> 12 & 63;
+        let conf = i.ram.read(8);
+        let swap = bits == 16 && (conf >> 8 & 1) == (conf >> 16 & 1);
+        let Some(rate) = i.inner.derive_rate() else { return };
+        let Some(fmt) = esp_periph::i2s::TxFormat::stereo(rate * bits * 2, bits, swap) else { return };
+        let mut wire = std::mem::take(&mut i.inner.wire);
+        let ch = i.out;
+        let mut out = NativeOut { bus: self, ch };
+        wire.pump(&mut out, fmt, n);
+        let mut ch = out.ch;
+        let i = &mut self.periph.i2s[port];
+        i.inner.wire = wire;
+        let flags = std::mem::take(&mut ch.int_raw);
+        if flags & 2 != 0 { i.ram.write(0x38, ch.eof_desc); }
+        i.inner.int_raw |= ((flags & 3) << 11) | ((flags & 4) << 12) | ((flags & 8) << 13);
+        i.out = ch;
+        self.irq_dirty |= flags != 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Jumperly patch J77: the classic native OUT engine has its own descriptors and IRQ bits.
+    #[test]
+    fn native_i2s_wire_outputs_both_slots_and_completes_the_descriptor() {
+        let mut b = SocBus::new(0, [0; 6]);
+        for (off, value) in [(0, 0xc000_4004), (4, DRAM_LOW + 12), (8, DRAM_LOW), (12, 0xb6db_9249)] {
+            assert!(b.dma_write_word(DRAM_LOW + off, value));
+        }
+        let i = &mut b.periph.i2s[1];
+        i.clock_enabled = true;
+        i.inner.wire.enable(true);
+        i.write(0xac, 8);
+        i.write(0xb0, 16 << 12 | 8);
+        i.write(0x20, 1 << 12);
+        i.write(0x30, 1 << 29 | DRAM_LOW & 0xfffff);
+        i.write(8, 1 << 16 | 1 << 4);
+        b.i2s_step(CPU_HZ * 32 / 2_500_000);
+        let i = &mut b.periph.i2s[1];
+        assert_eq!(i.inner.wire.slots, [[2_500_000, 16, 0x9249], [2_500_000, 16, 0xb6db]]);
+        assert_eq!(i.read(0x38), DRAM_LOW);
+        assert_eq!(i.read(0xc), 3 << 11);
+        i.write(0x18, 3 << 11);
+        assert_eq!(i.read(0xc), 0);
+        i.write(0x30, 1 << 28);
+        b.i2s_step(CPU_HZ / 100);
+        assert_eq!(b.periph.i2s[1].inner.wire.slots.len(), 2);
+    }
+
     // Replay volatile RMW operations in esp32-camera v2.1.4 ll_cam.c:250-337.
     // Offsets/bits are from the pinned IDF v4.4.7 i2s_reg.h and i2s_struct.h.
     fn rmw(b: &mut SocBus, base: u32, off: u32, clear: u32, set: u32) {

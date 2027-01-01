@@ -14,6 +14,8 @@ impl WriteEffect {
     pub const RX_CONF: WriteEffect = WriteEffect(4);
     /// a clock/reset controller pulsed a peripheral's reset bit: the SoC rebuilds that peripheral
     pub const PERIPH_RESET: WriteEffect = WriteEffect(8);
+    /// Jumperly patch J77: the standard I2S transmitter changed state.
+    pub const TX_CONF: WriteEffect = WriteEffect(16);
     pub fn contains(self, o: WriteEffect) -> bool { self.0 & o.0 != 0 }
 }
 impl std::ops::BitOr for WriteEffect { type Output = WriteEffect; fn bitor(self, o: WriteEffect) -> WriteEffect { WriteEffect(self.0 | o.0) } }

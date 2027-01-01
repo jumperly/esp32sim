@@ -3,6 +3,9 @@ use crate::device::{Device, WriteEffect};
 use crate::regram::RegRam;
 mod rx;
 mod sources;
+// Jumperly patch J77: standard serial TX slots before PCM conversion.
+mod wire;
+pub use wire::{TxFormat, TxWire};
 pub use sources::{parse_wav, PcmPins, PcmSource, PcmSources, RxSignals};
 pub type PcmInput = PcmSource;
 
@@ -21,6 +24,8 @@ pub struct I2s {
     acc: u64,
     /// decoded left-channel samples (host sink)
     pub pcm: Vec<i16>,
+    /// Jumperly patch J77: optional host view of the serial TX slots.
+    pub wire: TxWire,
     pub frames_out: u64,
     /// RX bytes a SoC pump delivered to DMA (diagnostics; the S31 counts here).
     pub bytes_in: u64,
@@ -48,7 +53,7 @@ impl I2s {
         let mut ram = RegRam::new();
         // RX_EOF_NUM resets to 0x40: esp32s3 i2s_reg.h:1059, esp32c3 i2s_reg.h:1005, esp32c6 i2s_reg.h:1226.
         ram.write(0x64, 0x40);
-        I2s { cpu_hz, streaming: false, rx: None, v2: false, v2_clock: (0, 0), v2_rx_clock: (0, 0), v2_sources: [0; 4], rx_conf: 0, tx_conf: 0, int_raw: 0, int_ena: 0, ram, tx_conf1: 0, tx_clkm_conf: 0, tx_clkm_div_conf: 0, tx_tdm_ctrl: 0xffff, sample_rate: 44100, bytes_per_frame: 1, acc: 0, pcm: Vec::new(), frames_out: 0, bytes_in: 0, tx_started_log: false }
+        I2s { cpu_hz, streaming: false, rx: None, v2: false, v2_clock: (0, 0), v2_rx_clock: (0, 0), v2_sources: [0; 4], rx_conf: 0, tx_conf: 0, int_raw: 0, int_ena: 0, ram, tx_conf1: 0, tx_clkm_conf: 0, tx_clkm_div_conf: 0, tx_tdm_ctrl: 0xffff, sample_rate: 44100, bytes_per_frame: 1, acc: 0, pcm: Vec::new(), wire: TxWire::default(), frames_out: 0, bytes_in: 0, tx_started_log: false }
     }
     /// The P4/S31 register layout (IDF master soc/esp32s31/register/soc/i2s_reg.h, IDF v5.5.4
     /// soc/esp32p4/register/hw_ver3/soc/i2s_reg.h): 0x30-0x40 are RX recombination registers there,
@@ -176,7 +181,12 @@ impl Device for I2s {
     fn read(&mut self, off: u32) -> u32 { I2s::read(self, off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect {
         I2s::write(self, off, v);
-        if off == 0x20 { WriteEffect::RX_CONF } else { WriteEffect::NONE }
+        // Jumperly patch J77: refresh pending TX work only on its own control writes.
+        match off {
+            0x20 => WriteEffect::RX_CONF,
+            0x24 => WriteEffect::TX_CONF,
+            _ => WriteEffect::NONE,
+        }
     }
     fn irq_sources(&self) -> u64 { self.irq() as u64 }
 }

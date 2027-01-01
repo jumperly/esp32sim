@@ -9,6 +9,7 @@ pub mod periph;
 pub mod pwm;        // Jumperly patch J29
 pub mod rom;
 pub mod soc;
+pub mod slc;        // Jumperly patch J77
 
 pub use esp_soc::soft_i2c;   // Jumperly patch J29, J57
 pub use esp_soc::Stop;

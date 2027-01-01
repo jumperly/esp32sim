@@ -652,6 +652,21 @@ impl SocBus {
     /// Bus cycles at which the current peripheral clock started.
     pub(crate) fn peripheral_clock_offset(&self) -> u64 { self.cycles - self.periph.clock_cycles() }
 
+    // Jumperly patch J77: TX uses the OUT side of trigger 3, independent of RX.
+    #[inline(never)]
+    fn i2s_tx_step(&mut self, cycles: u64) {
+        let Some(ch) = self.periph.gdma.gdma.out_channel_for(3) else { return };
+        let i = &mut self.periph.i2s0;
+        let frames = i.frames_due(cycles);
+        if frames == 0 { return; }
+        let Some(fmt) = i.wire_format() else { return };
+        let channel = &mut self.periph.gdma.gdma.out[ch];
+        let before = channel.int_raw;
+        let mut mem = CodeOut::new(&mut self.sram, &mut self.code_ver, channel);
+        i.wire.pump(&mut mem, fmt, frames);
+        self.irq_dirty |= channel.int_raw != before;
+    }
+
     // ESP-IDF v5.5.5 components/soc/esp32c3/include/soc/gdma_channel.h:13, I2S0 trigger 3.
     fn i2s_rx_step(&mut self, cycles: u64) {
         let Some(ch) = self.periph.gdma.gdma.in_channel_for(3) else { return };
@@ -717,6 +732,7 @@ impl SocBus {
     #[inline(never)]
     fn pending_work(&mut self, cycles: u32) {
         if self.periph.i2s_rx { self.i2s_rx_step(u64::from(cycles)); }
+        if self.periph.i2s_tx { self.i2s_tx_step(u64::from(cycles)); } // Jumperly patch J77
         if self.periph.ble_lc.enabled() {
             self.periph.ble_lc.service(&mut self.sram);
             self.note_ble_writes();

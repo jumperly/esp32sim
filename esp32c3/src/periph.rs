@@ -190,6 +190,7 @@ pub struct Peripherals {
     pub i2s0: Box<esp_periph::I2s>,
     /// I2S0 RX running, cached from RX_CONF writes for the per-write work refresh.
     pub i2s_rx: bool,
+    pub i2s_tx: bool, // Jumperly patch J77
 }
 
 // Every peripheral, where it sits, and its interrupt source numbers (`src`).
@@ -311,7 +312,7 @@ impl Peripherals {
                 m.generic.entry(0x26).or_default().write(0x14, 0xfffc_e030);
                 m
             }, spi_exec: false, work_pending: false, wifi_irq: false, clock: Self::new_clock(),
-            i2s0: Box::new(esp_periph::I2s::new(CPU_HZ)), i2s_rx: false,
+            i2s0: Box::new(esp_periph::I2s::new(CPU_HZ)), i2s_rx: false, i2s_tx: false,
             last_status: [0; 4], pin_irqs_enabled: false,
         }
     }
@@ -360,9 +361,11 @@ impl Peripherals {
         }
         let fx = mmio::write32(self, addr, v);
         // One test covers both effects, as the SPI test alone did before RX existed.
-        if fx.contains(WriteEffect::SPI_EXEC | WriteEffect::RX_CONF) {
+        if fx.contains(WriteEffect::SPI_EXEC | WriteEffect::RX_CONF | WriteEffect::TX_CONF) {
             self.spi_exec |= fx.contains(WriteEffect::SPI_EXEC);
             if fx.contains(WriteEffect::RX_CONF) { self.i2s_rx = self.i2s0.rx_running(); }
+            // Jumperly patch J77: TX works independently of the RX gate.
+            if fx.contains(WriteEffect::TX_CONF) { self.i2s_tx = self.i2s0.tx_running(); }
         }
         let pin_block = matches!(addr & !0xfff, 0x6001_3000 | 0x6001_6000 | 0x6002_4000);
         if pin_block {
@@ -386,7 +389,7 @@ impl Peripherals {
     /// Recompute after MMIO or host AP configuration, not on idle scheduler rounds.
     pub fn refresh_work(&mut self) {
         self.wifi_irq = self.wifi.irq();
-        self.work_pending = self.ble_lc.enabled() || self.spi_exec || self.aes.dma_pending || !self.wifi.tx_pending.is_empty() || self.wifi.link.on_air() || self.i2s_rx;
+        self.work_pending = self.ble_lc.enabled() || self.spi_exec || self.aes.dma_pending || !self.wifi.tx_pending.is_empty() || self.wifi.link.on_air() || self.i2s_rx || self.i2s_tx; // Jumperly patch J77
     }
 
     /// Advance the fixed clock-tree devices by `cycles` CPU cycles (16 MHz systimer, 80 MHz APB, ~150 kHz
