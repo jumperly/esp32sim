@@ -380,7 +380,9 @@ mod tests {
         assert!(!i.active());
         assert_eq!(Device::write(&mut i, 0x20, 4), WriteEffect::RX_CONF);
         assert!(i.active());
-        assert_eq!(Device::write(&mut i, 0x24, 4), WriteEffect::NONE);
+        // Jumperly patch J77: independent gates for the two directions of the controller.
+        assert_eq!(Device::write(&mut i, 0x24, 4), WriteEffect::TX_CONF);
+        assert_eq!(Device::write(&mut i, 0x28, 0), WriteEffect::NONE);
         Device::write(&mut i, 0x20, 0);
         assert!(i.active());
         Device::write(&mut i, 0x24, 0);

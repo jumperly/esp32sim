@@ -400,6 +400,9 @@ impl SocBus {
         let (frames, bpf, sample_bytes) = { let i2s = if which == 0 { &mut self.periph.i2s0 } else { &mut self.periph.i2s1 }; (i2s.frames_due(cycles), i2s.bytes_per_frame as usize, i2s.sample_bytes()) };
         if frames == 0 || bpf == 0 { return; }
         let Some(ch) = self.periph.gdma.out_channel_for(if which == 0 { 3 } else { 4 }) else { return };
+        // Jumperly patch J77: read the original stereo slots only for a subscribed host.
+        let tx = if which == 0 { &self.periph.i2s0 } else { &self.periph.i2s1 };
+        let wire = if tx.wire.enabled { tx.wire_format() } else { None };
         let mut need = frames as usize * bpf;
         let mut samples: Vec<i16> = Vec::new();
         let mut walk = DescriptorWalk::new(GDMA_DESCRIPTOR_STEP_BUDGET);
@@ -432,6 +435,13 @@ impl SocBus {
                     self.read16_unpriced(addr.wrapping_add((sample_bytes - 2) as u32)).map(|v| v as i16)
                 };
                 let Ok(sample) = sample else { self.fail_dma_out(ch); break 'transfer };
+                // Jumperly patch J77: observe data SRAM only. Never add side effects on MMIO.
+                if let Some(fmt) = wire {
+                    if let Ok(o) = SramDma::offset(addr, bpf) {
+                        let tx = if which == 0 { &mut self.periph.i2s0 } else { &mut self.periph.i2s1 };
+                        tx.wire.frame(fmt, &self.sram[o..o + bpf]);
+                    }
+                }
                 samples.push(sample);
                 i += bpf;
             }

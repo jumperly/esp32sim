@@ -545,6 +545,7 @@ impl Bus for SocBus {
         if self.cycles < self.periph.next_event() { return 0; }
         let frc1 = self.periph.frc1.next;
         self.periph.advance(self.cycles);
+        self.periph.slc.tick(&mut self.dram, self.cycles); // Jumperly patch J77
         // Jumperly patch J29: the waveform's timer. J35: only FRC1 into the NMI, as the Arduino
         // waveform routes it (`ETS_FRC_TIMER1_NMI_INTR_ATTACH`, DPORT 0x00 bit 0 set until its
         // `NMI_Handler` runs); a sketch's own `timer1_attachInterrupt()` takes interrupt 9, and

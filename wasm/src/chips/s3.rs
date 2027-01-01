@@ -57,6 +57,16 @@ impl JumperlyChip for esp32s3::Machine {
 
     fn uart_pins(&self, port: u8) -> (Option<u8>, Option<u8>) { self.bus.periph.uart_pins(port) }
     fn spi_pads(&self, host: u8) -> [Option<u8>; 3] { self.bus.periph.spi_pads(host) }
+    // Jumperly patch J77: serial output format and clock (see esp32sim_uart_format, esp32sim_spi_hz).
+    fn spi_clock(&mut self, host: u32) -> Option<(u32, u32)> {
+        (2..=3).contains(&host).then(|| (self.bus.periph.gpspi(host as u8).read(0x0c), 15))
+    }
+    fn spi_reverse(&mut self, host: u32) -> bool {
+        (2..=3).contains(&host) && self.bus.periph.gpspi(host as u8).read(0x08) & (1 << 25) != 0
+    }
+    fn uart_conf(&mut self, port: u32) -> Option<(u32, u32)> {
+        self.bus.periph.uart.get_mut(port as usize).map(|u| (u.read(0x20), 22))
+    }
     fn uart_baud(&self, port: u8) -> Option<u32> { self.bus.periph.uart_baud(port) }
 
     fn uart_in(&mut self, port: u32, data: &[u8]) -> Option<u32> {

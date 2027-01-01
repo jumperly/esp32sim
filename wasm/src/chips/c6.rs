@@ -99,6 +99,24 @@ impl JumperlyChip for esp32c6::Machine {
 
     fn uart_pins(&self, port: u8) -> (Option<u8>, Option<u8>) { self.bus.periph.uart_pins(port) }
     fn spi_pads(&self, host: u8) -> [Option<u8>; 3] { if host == 2 { self.bus.periph.spi_pads() } else { [None; 3] } }
+    // Jumperly patch J77: I2S0 provides serial TX slots without a host PCM receiver.
+    fn i2s_wire(&mut self, port: u32) -> Option<&mut esp_periph::i2s::TxWire> {
+        (port == 0).then_some(&mut self.bus.periph.optional.i2s0.wire)
+    }
+    // Jumperly patch J77: serial output format and clock (see esp32sim_uart_format, esp32sim_spi_hz).
+    // IDF 5.5.5 pcr_reg.h:1222-1237. The C6 defaults to XTAL, not PLL_F80M.
+    fn spi_source(&mut self) -> u32 {
+        match (self.bus.periph.pcr.read(0xc4) >> 20) & 3 { 0 => 40_000_000, 1 => 80_000_000, _ => 0 }
+    }
+    fn spi_clock(&mut self, host: u32) -> Option<(u32, u32)> {
+        (host == 2).then(|| (self.bus.periph.spi2.read(0x0c), 15))
+    }
+    fn spi_reverse(&mut self, host: u32) -> bool {
+        host == 2 && self.bus.periph.spi2.read(0x08) & (1 << 25) != 0
+    }
+    fn uart_conf(&mut self, port: u32) -> Option<(u32, u32)> {
+        self.bus.periph.uart.get_mut(port as usize).map(|u| (u.read(0x20), 16))
+    }
     fn uart_baud(&self, port: u8) -> Option<u32> { self.bus.periph.uart_baud(port) }
 
     fn uart_in(&mut self, port: u32, data: &[u8]) -> Option<u32> {

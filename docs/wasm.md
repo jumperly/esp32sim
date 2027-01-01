@@ -565,6 +565,32 @@ prints `w_flash` then), so those sectors are among the first taken.
 (NVS, spiffs and otadata[0], none in the apps), reads them, loads them into a new emulator with the
 same image before its boot, and the sketch's first line there is `boot=5 prefs=4 eeprom=4 spiffs=4`.
 
+## Serial output on a data pad
+
+Jumperly patch J77 (`patch/ws2812-serial`). A host following a one-wire LED chain needs the
+bit stream, including idle bits and padding. Reading a console byte, an SPI transaction or
+a mono PCM sample alone loses part of that information. The host can read the following
+when an output pad drives such a receiver.
+
+| Export | Result |
+| --- | --- |
+| `esp32sim_spi_hz(e, host)` | MOSI bit clock in Hz, zero for an unknown host or clock. GP-SPI2 and SPI3 on S3 and classic, SPI2 on C3/C6, HSPI (1) on ESP8266. The C6 uses the PCR clock selection. |
+| `esp32sim_spi_reverse(e, host)` | One if the host must reverse the bits of each byte to put the first MOSI bit at the top. ESP8266 already hands over wire-order bytes. |
+| `esp32sim_uart_format(e, port)` | UART CONF0 bits 0..5 (parity, data length and stop code), with TX inversion at bit 8. A port with no such format returns zero. Use with `esp32sim_uart_baud`. |
+| `esp32sim_i2s_tx_take(e, port, on)` | Set the subscription and drain pending TX slots, returning their count. In the shared buffer each slot occupies three little-endian u32 values giving bit clock in Hz, width in bits, then the right-aligned word with its most significant bit transmitted first. Zero for unsupported ports. Passing zero for `on` discards the queue. |
+
+The S3 and classic expose I2S0 and I2S1. C3, C6 and ESP8266 expose I2S0. Read slots in
+pairs before the next export using the shared buffer. Each subscribed controller retains
+at most 8192 slots. The stream covers standard master stereo, equal 16- or 32-bit slots
+(16 on ESP8266). Other formats, external clocks and pin-level timing are outside this
+interface. Slot words come from the DMA stream before any conversion to PCM.
+On C3/C6 the output follows GDMA and on ESP8266 it follows the SLC RX link feeding
+the transmitter. This adds no host microphone or analog audio channel to those chips.
+
+The tests in `wasm/src/jumperly.rs` check register encodings, host numbering, word order,
+draining and opt-out. Driver inputs use ESP-IDF 5.5.5 (Arduino-ESP32 3.3.12) and the Arduino
+ESP8266 core 3.1.2. The per-chip code cites the corresponding register headers.
+
 ## I2S receive (microphones)
 
 Jumperly patch J17, on upstream's receiver (`esp-periph/src/i2s/rx.rs`: PCM at the DMA boundary,
@@ -1270,7 +1296,7 @@ bootloader at 0x0, as on the C3. Behind `JumperlyChip` (`wasm/src/chips/c6.rs`):
   the other board takes as a disconnection; the virtual central's session is made anew without a
   `disconnected` line in the peer's log (`Session::reset`, as on the S3, C3 and classic ESP32), so
   a host learns of it from its own reset call. The sketch boots and advertises again.
-- Not yet: host I2S, octal flash, DAC, touch; the MCPWM is not tapped.
+- Host I2S covers the standard serial TX stream (J77). Host RX, octal flash, DAC, touch and the MCPWM tap are still missing.
 - Known limits, kept as they are:
   - After a host reset between two runs `slice_yield` stays set, so the next `esp32sim_run`
     returns at once with only the reset's release events, as on the C3.

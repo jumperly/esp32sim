@@ -51,10 +51,21 @@ impl JumperlyChip for ::esp8266::Machine {
     }
 
     /// No input matrix: the pads' functions are fixed (IO_MUX).
+    // Jumperly patch J77: the ESP8266 has one serial audio transmitter.
+    fn i2s_wire(&mut self, port: u32) -> Option<&mut esp_periph::i2s::TxWire> {
+        (port == 0).then_some(&mut self.bus.periph.slc.wire)
+    }
     fn gpio_in_pin(&self, _signal: u32) -> u32 { 255 }
 
     fn uart_pins(&self, port: u8) -> (Option<u8>, Option<u8>) { self.bus.uart_pins(port) }
     fn spi_pads(&self, host: u8) -> [Option<u8>; 3] { if u32::from(host) == HSPI_HOST { self.bus.spi_pads() } else { [None; 3] } }
+    // Jumperly patch J77: serial output format and clock (see esp32sim_uart_format, esp32sim_spi_hz).
+    fn spi_clock(&mut self, host: u32) -> Option<(u32, u32)> {
+        (host == HSPI_HOST).then(|| (self.bus.periph.peek32(0x6000_0118), 0x1fff))
+    }
+    fn uart_conf(&mut self, port: u32) -> Option<(u32, u32)> {
+        self.bus.periph.uart.get_mut(port as usize).map(|u| (u.read(0x20), 22))
+    }
     fn uart_baud(&self, port: u8) -> Option<u32> { self.bus.uart_baud(port) }
 
     fn power(&self) -> [f64; 5] { crate::chip::power_of(self, &self.bus.power, ::esp8266::jumperly::cpu_mhz(&self.bus.periph)) }

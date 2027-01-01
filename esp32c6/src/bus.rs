@@ -761,6 +761,28 @@ impl SocBus {
     /// Bus cycles at which the current peripheral clock started.
     pub(crate) fn peripheral_clock_offset(&self) -> u64 { self.cycles - self.periph.clock_cycles() }
 
+    // Jumperly patch J77: TX uses the OUT side of trigger 3, independent of RX.
+    #[inline(never)]
+    fn i2s_tx_step(&mut self, cycles: u64) {
+        let Some(ch) = self.periph.gdma.gdma.out_channel_for(3) else { return };
+        let i = &mut self.periph.optional.i2s0;
+        // IDF 5.5.5 soc/esp32c6/register/soc/pcr_reg.h:652-685. The same
+        // x/y/z fields as the I2S block, with a different integer divider offset.
+        let clk = self.periph.pcr.read(0x70);
+        i.tx_clkm_conf = ((clk >> 12) & 255) | ((clk >> 20 & 3) << 27) | ((clk >> 22 & 1) << 26);
+        i.tx_clkm_div_conf = self.periph.pcr.read(0x74);
+        let Some(rate) = i.derive_rate() else { return };
+        i.sample_rate = rate;
+        let frames = i.frames_due(cycles);
+        if frames == 0 { return; }
+        let Some(fmt) = i.wire_format() else { return };
+        let channel = &mut self.periph.gdma.gdma.out[ch];
+        let before = channel.int_raw;
+        let out = esp_periph::gdma::SramOut { base: SRAM_LOW, bytes: &mut self.sram, channel };
+        i.wire.pump(&mut VersionedOut { out, ver: &mut self.code_ver[..SRAM_PAGES] }, fmt, frames);
+        self.irq_dirty |= channel.int_raw != before;
+    }
+
     // ESP-IDF v5.5.5 components/soc/esp32c6/include/soc/gdma_channel.h:13, I2S0 trigger 3.
     fn i2s_rx_step(&mut self, cycles: u64) {
         let Some(ch) = self.periph.gdma.gdma.in_channel_for(3) else { return };
@@ -790,6 +812,7 @@ impl SocBus {
     fn pending_work(&mut self, cycles: u32) {
         if self.periph.spi_exec { self.run_spi(); }
         if self.periph.optional.i2s0.rx_running() { self.i2s_rx_step(u64::from(cycles)); }
+        if self.periph.optional.i2s0.tx_running() { self.i2s_tx_step(u64::from(cycles)); } // Jumperly patch J77
     }
 
     /// Each UART's configured baud rate, for pacing queued host input.

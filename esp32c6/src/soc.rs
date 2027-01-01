@@ -85,7 +85,8 @@ impl esp_soc::SocBus for SocBus {
         // Only while UART input is queued or an INT_ENA latency is pending (one flag test otherwise).
         let deadline = if self.uart_busy { deadline.into_iter().chain(self.uart_deadline()).min() } else { deadline };
         // work_pending is false on idle rounds; it covers both SPI and RX.
-        if self.periph.work_pending && self.periph.optional.i2s0.rx_running() { Some(deadline.unwrap_or(u64::MAX).min(256)) } else { deadline }
+        // Jumperly patch J77: pace active TX descriptors through CPU idle too.
+        if self.periph.work_pending && self.periph.optional.i2s0.active() { Some(deadline.unwrap_or(u64::MAX).min(256)) } else { deadline }
     }
     fn irq_dirty(&mut self) -> &mut bool { &mut self.irq_dirty }
     fn take_slice_yield(&mut self) -> bool { std::mem::take(&mut self.slice_yield) }   // Jumperly patch J37

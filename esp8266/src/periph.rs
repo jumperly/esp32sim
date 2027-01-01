@@ -848,7 +848,9 @@ pub struct Peripherals {
     pub wdev: Wdev,
     /// the RF/PHY block: register memory
     pub rf: RegMem,
-    /// the rest of the peripheral page (SLC, I2S, ...)
+    /// Jumperly patch J77: SLC RX_LINK and I2S TX.
+    pub slc: crate::slc::Slc,
+    /// the rest of the peripheral page
     pub other: RegMem,
     pub misc: Misc,
     /// device time in APB cycles, as the bus last counted it
@@ -878,7 +880,7 @@ impl Peripherals {
             rtc: Rtc::default(), gpio, io_mux, spi0: RegMem::default(), spi1: Hspi::default(),
             dport: Dport { regs: RegMem::default(), otp: otp_words(mac) },
             wdev: Wdev { regs: RegMem::default(), rng: seed, timer1: None, origin: 0, txq: VecDeque::new(), tx: Tx::Waits, tx_until: u64::MAX },
-            rf: RegMem::default(), other: RegMem::default(), misc: Misc::new(),
+            rf: RegMem::default(), slc: crate::slc::Slc::default(), other: RegMem::default(), misc: Misc::new(),
             now: 0, reset: None, cpu_scale_half: 2, pulses: 0, presented: 0, seen: HashSet::new(),
         }
     }
@@ -935,6 +937,9 @@ impl Peripherals {
             0x6000_0800..0x6000_0900 => self.io_mux.read(addr),
             0x6000_0900..0x6000_0A00 => self.wdt.read(off - 0x900, now),
             DPORT_OTP..=DPORT_OTP_LAST => self.dport.otp[((addr - DPORT_OTP) / 4) as usize],
+            // Jumperly patch J77: the SLC TX path, including the last completed descriptor.
+            0x6000_0b04 | 0x6000_0b08 | 0x6000_0b0c | 0x6000_0b24 | 0x6000_0b48
+                | 0x6000_0e08 | 0x6000_0e20 => self.slc.read(off),
             UIS => u32::from(self.uart_irq(0)) | u32::from(self.uart_irq(1)) << 2,
             // Jumperly patch J43: counted from the last reboot
             WDEV_US | WDEV_TSF_LO => self.wdev.us(now) as u32,
@@ -969,6 +974,9 @@ impl Peripherals {
         if let Some((n, off)) = Self::uart_at(addr) { self.uart[n].write(off, v); return; }
         let off = addr.wrapping_sub(PERIPH_BASE);
         match addr {
+            // Jumperly patch J77: SLC CONF0 keeps unrelated control bits.
+            0x6000_0b00 => { self.other.write(addr, v); self.slc.write(off, v, now); }
+            0x6000_0b0c | 0x6000_0b10 | 0x6000_0b24 | 0x6000_0e08 | 0x6000_0e20 => self.slc.write(off, v, now),
             0x6000_0100..0x6000_0200 => self.spi1.write(off - 0x100, v),
             0x6000_0200..0x6000_0300 => self.spi0.write(addr, v),
             0x6000_0300..0x6000_0400 => self.gpio.write(off - 0x300, v, now),
@@ -1065,7 +1073,7 @@ impl Peripherals {
     /// The cycle of the next timer, watchdog or deep-sleep event (u64::MAX: none).
     pub fn next_event(&self) -> u64 {
         let sleep = self.rtc.sleep.and_then(|s| s.until).unwrap_or(u64::MAX);
-        self.frc1.next.min(self.frc2.next).min(self.wdt.next()).min(self.wdev.timer1.unwrap_or(u64::MAX)).min(self.wdev.tx_until).min(sleep)
+        self.frc1.next.min(self.frc2.next).min(self.wdt.next()).min(self.wdev.timer1.unwrap_or(u64::MAX)).min(self.wdev.tx_until).min(sleep).min(self.slc.next) // Jumperly patch J77
     }
 
     /// Device time is `now`: run the timers up to it. Whether an interrupt may have changed.
@@ -1105,6 +1113,7 @@ impl Peripherals {
         if self.uart_irq(0) || self.uart_irq(1) { level |= 1 << INUM_UART; }
         if self.gpio.status != 0 { level |= 1 << INUM_GPIO; }
         if self.wdev.irq() { level |= 1 << INUM_WDEV; }
+        if self.slc.irq() { level |= 1 << 1; } // Jumperly patch J77: ETS_SLC_INUM
         if self.frc1.status && self.frc1.ctrl & TCIT != 0 && self.dport.regs.read(DPORT_NMI) & 1 == 0 { level |= 1 << INUM_FRC1; }
         let edges = self.pulses & !self.presented;
         self.pulses &= !edges;
