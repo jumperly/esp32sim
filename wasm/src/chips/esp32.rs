@@ -26,6 +26,7 @@ impl JumperlyChip for ::esp32::Machine {
         self.console.raw = Some(Default::default());
         self.bus.pin_watch = Some(PinWatch::new(&self.bus.periph, ALL_PINS));
         self.bus.rmt_tap = Some(Vec::new());
+        self.bus.periph.rmt.timing = Some(Box::default()); // Jumperly patch J78
         self.bus.pwm_tap = Some(Default::default());
         self.bus.periph.adc.chip_temp.on = true; // Jumperly patch J30: 25 °C until the host sets another
     }
@@ -94,6 +95,18 @@ impl JumperlyChip for ::esp32::Machine {
         let n = data.len().min(self.bus.periph.uart[port as usize].rx_free());
         if n > 0 { self.bus.uart_input(port as usize, &data[..n]); }
         Some(n as u32)
+    }
+
+    // Jumperly patch J78. Mirror the TX routing in deliver_rmt_frames.
+    fn rmt_active(&self, pin: u8) -> bool {
+        let p = &self.bus.periph;
+        (0..8).any(|ch| p.rmt.transmitting(ch) &&
+            p.gpio.output_pin(esp32::rmt::SIGNAL0 + ch).is_some_and(|(output, _)| output == pin))
+    }
+
+    // Jumperly patch J78. Optional timings in the order of the RMT tap.
+    fn take_rmt_timing(&mut self) -> Vec<std::sync::Arc<[u16]>> {
+        self.bus.periph.rmt.timing.as_mut().map(|t| t.take()).unwrap_or_default()
     }
 
     fn take_rmt(&mut self) -> Vec<(u64, u8, Vec<bool>)> {

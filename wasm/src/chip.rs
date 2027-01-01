@@ -52,6 +52,9 @@ pub(crate) trait JumperlyChip {
     fn after_slice(&mut self) {}
     /// The RMT frames since the last call (cycle, pin, bits); empty outside Jumperly mode.
     fn take_rmt(&mut self) -> Vec<(u64, u8, Vec<bool>)>;
+    /// Jumperly patch J78. Empty on chips without an RMT host tap.
+    fn rmt_active(&self, _pin: u8) -> bool { false }
+    fn take_rmt_timing(&mut self) -> Vec<std::sync::Arc<[u16]>> { Vec::new() }
     /// The PWM output changes since the last call; empty outside Jumperly mode.
     fn take_pwm(&mut self) -> Vec<PwmEvent>;
     /// The pad voltage of ADC pin `gpio`; false for another pin or outside Jumperly mode.

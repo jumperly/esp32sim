@@ -663,7 +663,11 @@ impl SocBus {
     fn deliver_rmt_frames(&mut self) {
         for (ch, bits) in std::mem::take(&mut self.periph.rmt.rmt.done) {
             for pin in esp_soc::pins::ChipPins::C6.routes(&self.periph.gpio, &self.periph.io_mux).output_pins(RMT_SIG_OUT0 + ch as u32) {
-                if let Some(tap) = &mut self.rmt_tap { tap.push((self.cycles, pin, bits.clone())); self.slice_yield = true; }   // Jumperly patch J37 (J2)
+                if let Some(tap) = &mut self.rmt_tap { // Jumperly patch J78
+                    if let Some(t) = &mut self.periph.rmt.rmt.timing { t.route(ch, tap.len()); }
+                    tap.push((self.cycles, pin, bits.clone()));
+                    self.slice_yield = true;
+                }
                 self.board.rmt_frame(pin, &bits);
             }
         }

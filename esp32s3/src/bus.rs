@@ -1230,7 +1230,10 @@ impl SocBus {
             // Jumperly patch J2: the host sees every frame with its pin (255 when the channel is routed nowhere)
             if let Some(tap) = &mut self.rmt_tap {
                 if pins.is_empty() { tap.push((self.cycles, u8::MAX, bits.clone())); }
-                for &pin in &pins { tap.push((self.cycles, pin, bits.clone())); }
+                for &pin in &pins {
+                    if let Some(t) = &mut self.periph.rmt.timing { t.route(ch, tap.len()); } // Jumperly patch J78
+                    tap.push((self.cycles, pin, bits.clone()));
+                }
                 self.slice_yield = true;
             }
             for pin in pins { self.board.rmt_frame(pin, &bits); }

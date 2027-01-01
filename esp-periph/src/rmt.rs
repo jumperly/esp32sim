@@ -48,6 +48,43 @@ impl RmtTxCh {
 }
 /// Jumperly patch J71: what CHnSTATUS of a transmitter tells; the S3 and the C3/C6 place the fields differently.
 pub struct TxStatus { pub read: u32, pub write: u32, pub state: u32, pub mem_empty: u32 }
+/// Jumperly patch J78. The host can have two receivers with different pulse
+/// windows on one GPIO. Keep the high and low in 80 MHz ticks until the host
+/// knows the receivers. One byte per phase covers 3.1875 us. Zero means
+/// to use the old decoded bit (non-pair symbol, long phase or missing timing).
+/// Bounded by MAX_FRAME_BITS per channel. Mirrored outputs share the same copy.
+#[derive(Default)]
+pub struct TxTiming {
+    pending: [Vec<u16>; 8],
+    ready: [std::sync::Arc<[u16]>; 8],
+    routed: Vec<std::sync::Arc<[u16]>>,
+}
+
+impl TxTiming {
+    pub fn record(&mut self, channel: usize, index: usize, symbol: u32, div: u64) {
+        let Some(words) = self.pending.get_mut(channel) else { return };
+        if index == 0 { words.clear(); }
+        if index >= MAX_FRAME_BITS || words.len() != index { return; }
+        let high = u64::from(symbol & 0x7fff).saturating_mul(div);
+        let low = u64::from((symbol >> 16) & 0x7fff).saturating_mul(div);
+        let pair = symbol & 0x8000_8000 == 0x8000 && (1..=255).contains(&high) && (1..=255).contains(&low);
+        words.push(if pair { (high | low << 8) as u16 } else { 0 });
+    }
+    pub fn finish(&mut self, channel: usize, count: usize) {
+        let Some(words) = self.pending.get_mut(channel) else { return };
+        let captured = std::mem::take(words);
+        self.ready[channel] = if captured.len() == count { captured.into() } else { Default::default() };
+    }
+    /// The frame number in the host tap accounts for missing and unrouted pins.
+    pub fn route(&mut self, channel: usize, frame: usize) {
+        if let Some(words) = self.ready.get(channel) {
+            self.routed.resize_with(frame, Default::default);
+            self.routed.push(words.clone());
+        }
+    }
+    pub fn take(&mut self) -> Vec<std::sync::Arc<[u16]>> { std::mem::take(&mut self.routed) }
+}
+
 pub struct Rmt {
     pub ch: [RmtTxCh; 4],
     pub mem: [u32; RMT_MEM_WORDS * 8],
@@ -55,6 +92,7 @@ pub struct Rmt {
     ram: RegRam,
     /// completed transmissions: (channel, bits)
     pub done: Vec<(usize, Vec<bool>)>,
+    pub timing: Option<Box<TxTiming>>, // Jumperly patch J78
     pub tx_count: u64,
     /// S3 TX3 DMA symbols staged at MMIO boundaries; allocated on first use. It takes the
     /// slot of the former `i64` clock ratio (now a `u8` after `running`), so `Rmt` keeps its layout.
@@ -63,7 +101,13 @@ pub struct Rmt {
     cpu_per_apb: u8,
 }
 impl Rmt {
-    pub fn new(cpu_hz: u64) -> Self { Rmt { running: 0, dma_fifo: None, cpu_per_apb: u8::try_from(cpu_hz / crate::APB_HZ).expect("CPU clock ratio fits u8"), ch: Default::default(), mem: [0; RMT_MEM_WORDS * 8], int_raw: 0, int_ena: 0, sys_conf: 0, ram: RegRam::new(), done: Vec::new(), tx_count: 0 } }
+    pub fn new(cpu_hz: u64) -> Self { Rmt { running: 0, dma_fifo: None, cpu_per_apb: u8::try_from(cpu_hz / crate::APB_HZ).expect("CPU clock ratio fits u8"), ch: Default::default(), mem: [0; RMT_MEM_WORDS * 8], int_raw: 0, int_ena: 0, sys_conf: 0, ram: RegRam::new(), done: Vec::new(), timing: None, tx_count: 0 } }
+    /// Jumperly patch J78. A non-looping TX between symbols can still be
+    /// active. A starved GDMA channel is not supplying more pulses.
+    pub fn transmitting(&self, n: usize) -> bool {
+        self.ch.get(n).is_some_and(|c| c.running && c.conf0 & (1 << 3) == 0 &&
+            (n != 3 || c.conf0 & (1 << 25) == 0 || c.acc_cycles < 0))
+    }
     pub fn is_running(&self) -> bool { self.running != 0 }
     pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
     /// Jumperly patch J71: `read` is MEM_RADDR_EX, the word after the code the hardware read last, the one that ended
@@ -161,6 +205,7 @@ impl Rmt {
                 self.int_raw |= 1 << n;
                 self.tx_count += 1;
                 let bits = std::mem::take(&mut c.bits);
+                if let Some(t) = &mut self.timing { t.finish(n, bits.len()); } // Jumperly patch J78
                 if bits.len() <= MAX_FRAME_BITS { self.done.push((n, bits)); }
                 break;
             }
@@ -184,6 +229,8 @@ impl Rmt {
                 c.marker_read = true;
                 continue;
             }
+            // Jumperly patch J78. Use the same APB divider as the TX counter, including GDMA.
+            if let Some(t) = &mut self.timing { t.record(n, c.bits.len(), sym, div as u64); }
             if c.bits.len() <= MAX_FRAME_BITS { c.bits.push(ws2812_bit!(d0, l0, d1, l1)); }
             c.acc_cycles -= (d0 + d1) * cycles_per_tick;
             c.rd += 1;
@@ -270,6 +317,28 @@ mod tx_stop_tests {
     }
     /// The IDF 4.4 legacy driver stops a channel (TX_STOP = 1) and later starts it with a
     /// read-modify-write of CONF0: the stop must not come back and cancel the start.
+    // Jumperly patch J78. One 0.55 us high may be a one even though its low lasts longer.
+    #[test]
+    fn host_rmt_width_on_a_divided_clock_and_a_mirrored_pin() {
+        let mut r = Rmt::new(240_000_000);
+        r.timing = Some(Box::default());
+        r.write(0x800, 0x8000 | 11 | (14 << 16));
+        r.write(0x804, 0x8000 | 8 | (17 << 16));
+        r.write(0x808, 0);
+        r.write(0x20, (1 << 16) | (4 << 8) | 1);
+        assert!(r.transmitting(0));
+        assert!(!r.transmitting(1));
+        r.tick(800);
+        assert!(!r.transmitting(0));
+        assert_eq!(r.done, vec![(0, vec![false, false])]);
+        let timing = r.timing.as_mut().unwrap();
+        timing.route(0, 0);
+        timing.route(0, 1);
+        let widths = timing.take();
+        assert_eq!(&*widths[0], &[44 | 56 << 8, 32 | 68 << 8]);
+        assert_eq!(widths[0], widths[1]);
+        assert!(timing.take().is_empty());
+    }
     #[test]
     fn tx_stop_is_a_command_not_state() {
         let mut r = Rmt::new(240_000_000);

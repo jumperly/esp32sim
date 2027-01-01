@@ -37,6 +37,7 @@ pub struct ClassicRmt {
     pub clock_enabled: bool,
     pub outputs: Vec<(usize, bool)>,
     pub done: Vec<(usize, Vec<bool>)>,
+    pub timing: Option<Box<esp_periph::rmt::TxTiming>>, // Jumperly patch J78
     pub tx_count: u64,
     #[cfg(test)]
     pub(crate) tick_calls: u64,
@@ -67,9 +68,15 @@ impl ClassicRmt {
             clock_enabled: false,
             outputs: (0..CHANNELS).map(|n| (n, false)).collect(),
             done: Vec::new(),
+            timing: None,
             tx_count: 0,
             #[cfg(test)] tick_calls: 0,
         }
+    }
+
+    /// Jumperly patch J78. Pending host transfers only, not a looping buzzer.
+    pub fn transmitting(&self, n: usize) -> bool {
+        self.ch.get(n).is_some_and(|c| c.running && self.conf1(n) & CONTINUOUS == 0)
     }
 
     fn conf1(&self, n: usize) -> u32 {
@@ -108,6 +115,7 @@ impl ClassicRmt {
         self.tx_count += 1;
         self.done.retain(|(channel, _)| *channel != n);
         let bits = std::mem::take(&mut self.ch[n].bits);
+        if let Some(t) = &mut self.timing { t.finish(n, bits.len()); } // Jumperly patch J78
         if bits.len() <= MAX_FRAME_BITS { self.done.push((n, bits)); }
         self.idle(n);
         if self.conf1(n) & CONTINUOUS != 0 {
@@ -158,7 +166,12 @@ impl ClassicRmt {
                 }
                 self.ch[n].symbol = self.mem[(n * WORDS + self.ch[n].rd) % self.mem.len()];
                 let sym = self.ch[n].symbol;
-                if sym & 0x7fff != 0 && self.ch[n].bits.len() <= MAX_FRAME_BITS { self.ch[n].bits.push(esp_periph::rmt::symbol_bit(sym)); }
+                if sym & 0x7fff != 0 && self.ch[n].bits.len() <= MAX_FRAME_BITS {
+                    // Jumperly patch J78. The classic divider also accounts for the reference clock.
+                    let div = self.divider(n);
+                    if let Some(t) = &mut self.timing { t.record(n, self.ch[n].bits.len(), sym, div); }
+                    self.ch[n].bits.push(esp_periph::rmt::symbol_bit(sym));
+                }
             }
             let half = (self.ch[n].symbol >> (16 * self.ch[n].phase)) as u16;
             self.ch[n].phase += 1;
@@ -296,6 +309,24 @@ mod tests {
     fn start(r: &mut ClassicRmt, n: u32) {
         let conf = r.read(conf1(n));
         r.write(conf1(n), conf | 1 | (1 << 3) | (1 << 4));
+    }
+
+    // Jumperly patch J78. On the APB source a 10 MHz symbol clock has divider eight.
+    #[test]
+    fn host_rmt_width_uses_the_classic_divider() {
+        let mut r = model();
+        r.timing = Some(Box::default());
+        configure(&mut r, 0, 1, 8, true);
+        r.write(ram(0), item(6, 7));
+        r.write(ram(1), 0);
+        start(&mut r, 0);
+        assert!(r.transmitting(0));
+        assert!(!r.transmitting(1));
+        r.tick(500);
+        assert!(!r.transmitting(0));
+        let timing = r.timing.as_mut().unwrap();
+        timing.route(0, 0);
+        assert_eq!(&*timing.take()[0], &[48 | 56 << 8]);
     }
 
     #[test]
