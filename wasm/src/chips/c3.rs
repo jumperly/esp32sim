@@ -24,6 +24,7 @@ impl JumperlyChip for esp32c3::Machine {
         self.bus.reset_straps(true);   // Jumperly patch J76: before the pin watch looks at the pads
         self.bus.pin_watch = Some(PinWatch::new(&self.bus.periph, C3_ALL_PINS));
         self.bus.rmt_tap = Some(Vec::new());
+        self.bus.periph.rmt.rmt.timing = Some(Box::default()); // Jumperly patch J78
         self.bus.pwm_tap = Some(Default::default());   // Jumperly patch J4
         self.bus.periph.adc.chip_temp.on = true; // Jumperly patch J30: 25 °C until the host sets another
     }
@@ -86,6 +87,19 @@ impl JumperlyChip for esp32c3::Machine {
             crate::jumperly::USB_PORT => { self.bus.serial_input(data); Some(data.len() as u32) }
             _ => None,
         }
+    }
+
+    // Jumperly patch J78. Mirror the TX routing in deliver_rmt_frames.
+    fn rmt_active(&self, pin: u8) -> bool {
+        let p = &self.bus.periph;
+        let pins = esp_soc::pins::ChipPins::C3.routes(&p.gpio, &p.io_mux);
+        (0..2).any(|ch| p.rmt.rmt.transmitting(ch) &&
+            pins.output_pins(51 + ch as u32).any(|output| output == pin))
+    }
+
+    // Jumperly patch J78. Optional timings in the order of the RMT tap.
+    fn take_rmt_timing(&mut self) -> Vec<std::sync::Arc<[u16]>> {
+        self.bus.periph.rmt.rmt.timing.as_mut().map(|t| t.take()).unwrap_or_default()
     }
 
     fn take_rmt(&mut self) -> Vec<(u64, u8, Vec<bool>)> {

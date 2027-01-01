@@ -167,17 +167,53 @@ pub unsafe extern "C" fn esp32sim_uart_in(e: *mut Emu, port: u32, ptr: *const u8
 #[no_mangle]
 pub unsafe extern "C" fn esp32sim_rmt_take(e: *mut Emu) -> u32 {
     // SAFETY: the caller provides exclusive access to a live emulator.
+    rmt_frames(unsafe { &mut *e }, false)
+}
+
+/// Jumperly patch J78. A second transmission can already be keeping the
+/// receiver busy at the end of its reset interval, before the next TX_END.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_rmt_active(e: *mut Emu, gpio: u32) -> u32 {
+    // SAFETY: the caller provides exclusive access to a live emulator.
     let e = unsafe { &mut *e };
+    let Some(c) = e.m.chip_mut() else { return 0 };
+    u32::from(gpio < c.pins() && c.rmt_active(gpio as u8))
+}
+
+/// Jumperly patch J78: as esp32sim_rmt_take, with two bytes per symbol after
+/// the padded bit data. The high and low are in 80 MHz ticks, both zero for
+/// a symbol without timing. Pad the timing table to a multiple of four bytes.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_rmt_timed_take(e: *mut Emu) -> u32 {
+    // SAFETY: the caller provides exclusive access to a live emulator.
+    rmt_frames(unsafe { &mut *e }, true)
+}
+
+fn rmt_frames(e: &mut Emu, timed: bool) -> u32 {
     e.buf.clear();
     let Some(c) = e.m.chip_mut() else { return 0 };
     let frames = c.take_rmt();
-    for (cycle, pin, bits) in &frames {
+    let times = c.take_rmt_timing();
+    for (n, (cycle, pin, bits)) in frames.iter().enumerate() {
         e.buf.extend_from_slice(&(*cycle as f64).to_le_bytes());
         e.buf.extend_from_slice(&u32::from(*pin).to_le_bytes());
         e.buf.extend_from_slice(&(bits.len() as u32).to_le_bytes());
         let mut packed = vec![0u8; bits.len().div_ceil(8).next_multiple_of(4)];
         for (i, &bit) in bits.iter().enumerate() { if bit { packed[i / 8] |= 0x80 >> (i % 8); } }
         e.buf.extend_from_slice(&packed);
+        if timed {
+            let end = e.buf.len() + (bits.len() * 2).next_multiple_of(4);
+            if let Some(widths) = times.get(n).filter(|w| w.len() == bits.len()) {
+                for w in widths.iter() { e.buf.extend_from_slice(&w.to_le_bytes()); }
+            }
+            e.buf.resize(end, 0);
+        }
     }
     frames.len() as u32
 }
@@ -914,6 +950,51 @@ mod bus_host_tests {
     fn peek(e: *mut Emu, addr: u32) -> u32 {
         use xtensa_lx7::bus::Bus;
         on_bus!(e, bus => bus.read32(addr).unwrap())
+    }
+
+    // Jumperly patch J78. GPIO matrix setup as in the S3 SPI routes below.
+    #[test]
+    fn host_rmt_width_keeps_the_legacy_abi_and_tracks_tx_before_end() {
+        let e = emulator("none");
+        // SAFETY: this test owns the emulator until delete.
+        unsafe { &mut *e }.m.chip_mut().unwrap().jumperly_mode();
+        poke(e, &[(0x6000_9004 + 4 * 16, 1 << 12), (0x6000_4554 + 4 * 16, esp32s3::bus::RMT_SIG_OUT0)]);
+        // SAFETY: the live machine is exclusively owned by this test. Each
+        // borrow of a field ends before the next call through the pointer.
+        unsafe {
+            let tx = &mut (*e).m.s3_mut().unwrap().bus.periph.rmt;
+            tx.write(0x20, 1 << 16 | 4 << 8 | 1);
+            assert_eq!(esp32sim_rmt_active(e, 16), 1);
+            assert_eq!(esp32sim_rmt_active(e, 0xffff_ffff), 0);
+            let bus = &mut (*e).m.s3_mut().unwrap().bus;
+            bus.periph.rmt.write(0x20, 1 << 7);
+            assert_eq!(esp32sim_rmt_active(e, 16), 0);
+            for timed in [true, false, true] {
+                let bus = &mut (*e).m.s3_mut().unwrap().bus;
+                let timing = bus.periph.rmt.timing.as_mut().unwrap();
+                timing.record(0, 0, 0x8000 | 11 | (14 << 16), 4);
+                timing.finish(0, 1);
+                timing.route(0, 0);
+                let tap = bus.rmt_tap.as_mut().unwrap();
+                tap.push((800, 16, vec![false]));
+                tap.push((1600, 255, vec![true]));
+                let count = if timed { esp32sim_rmt_timed_take(e) } else { esp32sim_rmt_take(e) };
+                assert_eq!(count, 2);
+                let data = &(*e).buf;
+                let stride = if timed { 24 } else { 20 };
+                assert_eq!(data.len(), stride * 2);
+                assert_eq!(data[8], 16);
+                assert_eq!(data[16], 0);
+                assert_eq!(data[stride + 8], 255);
+                assert_eq!(data[stride + 16], 0x80);
+                if timed {
+                    assert_eq!(&data[20..24], &[44, 56, 0, 0]);
+                    assert_eq!(&data[44..48], &[0; 4]);
+                }
+                assert_eq!(esp32sim_rmt_timed_take(e), 0);
+            }
+            esp32sim_delete(e);
+        }
     }
 
     // Jumperly patch J77: the raw TX stream is independent of host RX support.

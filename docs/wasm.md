@@ -565,6 +565,32 @@ prints `w_flash` then), so those sectors are among the first taken.
 (NVS, spiffs and otadata[0], none in the apps), reads them, loads them into a new emulator with the
 same image before its boot, and the sketch's first line there is `boot=5 prefs=4 eeprom=4 spiffs=4`.
 
+## Timing the RMT output
+
+Jumperly patch J78 (`patch/rmt-timing`). With two different receivers on one pin,
+a packed bit alone is insufficient. A six-lead WS2812 accepts a high of 0.55 us
+as a one even when the following low is longer. Its high can encode a zero
+on a WS2812B. The host chooses how to read the pulses.
+
+- `esp32sim_rmt_timed_take(e)` drains the same queue as `esp32sim_rmt_take(e)`.
+  Choose one per slice. Both return the count, with a little-endian f64 cycle,
+  u32 GPIO, u32 symbol count and packed bits (MSB first, padded to four bytes)
+  for each frame. In the timed variant each frame additionally ends with two
+  bytes per symbol, high then low in 80 MHz ticks, followed by padding to four
+  bytes. A zero pair means to use the packed bit. This covers non-high/low
+  symbols, a phase longer than 255 ticks, an inverted classic ESP32 pad and
+  output without timing. A mirrored output reuses the captured symbols.
+- `esp32sim_rmt_active(e, gpio)` is one if a single-shot TX routed to that
+  output is still sending. A host about to latch after the reset-low interval
+  can defer until TX_END, even while the next packet is still being generated.
+  No RMT, a stopped channel and an out-of-range pad all return zero.
+
+The capture uses the transmitter model's clock and divider, including the
+reference clock on the classic ESP32. It covers the S3, C3, C6 and ESP32.
+It is limited to the transmitter's existing maximum frame size. Only a
+machine in Jumperly mode enables the capture. The timing is inferred from
+the model and test firmware, without physical scope measurements.
+
 ## Serial output on a data pad
 
 Jumperly patch J77 (`patch/ws2812-serial`). A host following a one-wire LED chain needs the

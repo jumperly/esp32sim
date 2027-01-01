@@ -1135,7 +1135,10 @@ impl Peripherals {
             self.ledc = ClassicLedc::new();
         }
         if addr == 0x3ff0_00c4 && v & (1 << 9) != 0 {
+            // Jumperly patch J78. Resetting the transmitter does not detach the host.
+            let timing = self.rmt.timing.take();
             self.rmt = ClassicRmt::new();
+            self.rmt.timing = timing;
         }
         if mmio::write32(self, addr, v).contains(WriteEffect::SPI_EXEC) {
             self.spi_exec = true;

@@ -517,7 +517,13 @@ impl SocBus {
         for (channel, mut bits) in std::mem::take(&mut self.periph.rmt.done) {
             if let Some((pin, inverted)) = self.periph.gpio.output_pin(crate::rmt::SIGNAL0 + channel) {
                 if inverted { for bit in &mut bits { *bit = !*bit; } }
-                if let Some(tap) = &mut self.rmt_tap { tap.push((self.cycles, pin, bits.clone())); self.slice_yield = true; }   // Jumperly patch J28
+                if let Some(tap) = &mut self.rmt_tap { // Jumperly patch J78
+                    if !inverted {
+                        if let Some(t) = &mut self.periph.rmt.timing { t.route(channel, tap.len()); }
+                    }
+                    tap.push((self.cycles, pin, bits.clone()));
+                    self.slice_yield = true;
+                }
                 if self.pins_active { self.board.rmt_frame(pin, &bits); }
             } else if let Some(tap) = &mut self.rmt_tap {
                 tap.push((self.cycles, u8::MAX, bits));   // Jumperly patch J28: a frame routed nowhere
